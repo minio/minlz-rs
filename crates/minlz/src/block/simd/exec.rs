@@ -74,6 +74,9 @@ use crate::pivco::kernel::Tier as PivcoTier;
 /// branch out of the loop for each escape (Go `simdEscBranch`).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 pub(super) const ESC_BRANCH: u8 = 0;
+/// For chunks without escapes: the loops have no escape checks (Go `simdEscNone`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) const ESC_NONE: u8 = 1;
 /// AVX-512 only, for chunks with many escapes, see [`Tier::many_esc`] (Go `simdEscWide`).
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 pub(super) const ESC_WIDE: u8 = 2;
@@ -363,11 +366,13 @@ impl Tier {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx512 | Tier::Avx512Esc => {
                 use super::exec_avx512::{exec_avx512, exec_delta_avx512};
-                let f: ExecRawFn = match (self.many_esc(c), c.delta) {
-                    (true, true) => exec_delta_avx512::<ESC_WIDE>,
-                    (true, false) => exec_avx512::<ESC_WIDE>,
-                    (false, true) => exec_delta_avx512::<ESC_BRANCH>,
-                    (false, false) => exec_avx512::<ESC_BRANCH>,
+                let f: ExecRawFn = match (self.many_esc(c), c.n_esc == 0, c.delta) {
+                    (true, _, true) => exec_delta_avx512::<ESC_WIDE>,
+                    (true, _, false) => exec_avx512::<ESC_WIDE>,
+                    (false, true, true) => exec_delta_avx512::<ESC_NONE>,
+                    (false, true, false) => exec_avx512::<ESC_NONE>,
+                    (false, false, true) => exec_delta_avx512::<ESC_BRANCH>,
+                    (false, false, false) => exec_avx512::<ESC_BRANCH>,
                 };
                 // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
                 unsafe { exec_raw_vec(f, dst, lits, c, n, st) }
@@ -376,7 +381,12 @@ impl Tier {
             Tier::Avx512 | Tier::Avx512Esc => exec_go(dst, lits, c, n, st),
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx2 => {
-                let f: ExecFn = if c.delta { exec_delta_avx2 } else { exec_avx2 };
+                let f: ExecFn = match (c.n_esc == 0, c.delta) {
+                    (true, true) => exec_delta_avx2::<ESC_NONE>,
+                    (true, false) => exec_avx2::<ESC_NONE>,
+                    (false, true) => exec_delta_avx2::<ESC_BRANCH>,
+                    (false, false) => exec_avx2::<ESC_BRANCH>,
+                };
                 // SAFETY: as for Avx512.
                 unsafe { exec_vec(f, dst, lits, c, n, st) }
             }
@@ -422,11 +432,13 @@ impl Tier {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx512 | Tier::Avx512Esc => {
                 use super::exec_avx512::{exec_flat_avx512, exec_flat_delta_avx512};
-                let f: ExecFlatRawFn = match (self.many_esc(c), c.delta) {
-                    (true, true) => exec_flat_delta_avx512::<ESC_WIDE>,
-                    (true, false) => exec_flat_avx512::<ESC_WIDE>,
-                    (false, true) => exec_flat_delta_avx512::<ESC_BRANCH>,
-                    (false, false) => exec_flat_avx512::<ESC_BRANCH>,
+                let f: ExecFlatRawFn = match (self.many_esc(c), c.n_esc == 0, c.delta) {
+                    (true, _, true) => exec_flat_delta_avx512::<ESC_WIDE>,
+                    (true, _, false) => exec_flat_avx512::<ESC_WIDE>,
+                    (false, true, true) => exec_flat_delta_avx512::<ESC_NONE>,
+                    (false, true, false) => exec_flat_avx512::<ESC_NONE>,
+                    (false, false, true) => exec_flat_delta_avx512::<ESC_BRANCH>,
+                    (false, false, false) => exec_flat_avx512::<ESC_BRANCH>,
                 };
                 // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
                 unsafe { exec_flat_raw_vec(f, dst, lits, c, k0, k, cur, st) }
@@ -435,10 +447,11 @@ impl Tier {
             Tier::Avx512 | Tier::Avx512Esc => exec_flat_go(dst, lits, c, k0, k, cur, st),
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx2 => {
-                let f: ExecFlatFn = if c.delta {
-                    exec_flat_delta_avx2
-                } else {
-                    exec_flat_avx2
+                let f: ExecFlatFn = match (c.n_esc == 0, c.delta) {
+                    (true, true) => exec_flat_delta_avx2::<ESC_NONE>,
+                    (true, false) => exec_flat_avx2::<ESC_NONE>,
+                    (false, true) => exec_flat_delta_avx2::<ESC_BRANCH>,
+                    (false, false) => exec_flat_avx2::<ESC_BRANCH>,
                 };
                 // SAFETY: as in exec.
                 unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }

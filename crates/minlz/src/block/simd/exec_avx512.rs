@@ -25,7 +25,7 @@ use core::arch::asm;
 use core::arch::x86_64::*;
 
 use super::MAX_LEN;
-use super::exec::ESC_WIDE;
+use super::exec::{ESC_BRANCH, ESC_WIDE};
 
 /// How many operations the loops expand at a time (Go `simdBatch`).
 const BATCH: usize = 64;
@@ -257,9 +257,9 @@ unsafe fn pattern(r: usize, dst: *const u8, i: usize) -> __m256i {
 /// bookkeeping. With DELTA, the first 32 literals of each operation are added to their delta
 /// references. With FLAT, the chunk has the no-overlap flag, see
 /// [`exec_flat_go`](super::exec::exec_flat_go), and its offset bits start at bit pos. ESC
-/// selects how escaped lengths are handled: with [`ESC_WIDE`], for chunks with many escapes,
-/// the expansion also resolves them, and the loop copies 64 literals and 64 match bytes at
-/// once, so only lengths above 64 branch.
+/// selects how escaped lengths are handled: [`ESC_BRANCH`], none for chunks without escapes, or
+/// with [`ESC_WIDE`], for chunks with many escapes, the expansion also resolves them, and the
+/// loop copies 64 literals and 64 match bytes at once, so only lengths above 64 branch.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
@@ -494,7 +494,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                             // have SLACK bytes of slack.
                             unsafe { steps::<64>(dst.add(d + 64), litp.add(64), llv - 64) };
                         }
-                    } else if llv == MAX_LEN + 1 {
+                    } else if ESC == ESC_BRANCH && llv == MAX_LEN + 1 {
                         cold();
                         // Escaped literal lengths are 33 plus an escape byte; the first 32
                         // literals are stored.
@@ -572,7 +572,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                             unsafe { load32(dst.add(src)) }
                         };
                         unsafe { store32(dst.add(d), v) };
-                        if t == MAX_LEN + 1 {
+                        if ESC == ESC_BRANCH && t == MAX_LEN + 1 {
                             cold();
                             // Matches longer than 32 bytes need an offset of at least 32.
                             if !FLAT && d - src < MAX_LEN {
@@ -616,8 +616,8 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     };
 }
 
-/// Runs the first n operations of a chunk (Go `simdExecAVX512`, and `simdExecAVX512Esc` with
-/// [`ESC_WIDE`]).
+/// Runs the first n operations of a chunk (Go `simdExecAVX512`, and `simdExecAVX512NoEsc` and
+/// `simdExecAVX512Esc` with [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
 ///
 /// # Safety
 /// As for [`ExecRawFn`](super::exec::ExecRawFn).
@@ -640,7 +640,8 @@ pub(super) unsafe fn exec_avx512<const ESC: u8>(
 }
 
 /// Runs the first n operations of a chunk with delta literals (Go `simdExecDeltaAVX512`, and
-/// `simdExecDeltaAVX512Esc` with [`ESC_WIDE`]).
+/// `simdExecDeltaAVX512NoEsc` and `simdExecDeltaAVX512Esc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
 ///
 /// # Safety
 /// As for [`ExecRawFn`](super::exec::ExecRawFn).
@@ -663,8 +664,9 @@ pub(super) unsafe fn exec_delta_avx512<const ESC: u8>(
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag, from bit pos of raw (Go
-/// `simdExecFlatAVX512`, and `simdExecFlatAVX512Esc` with [`ESC_WIDE`]). The operations start
-/// at position 32 or later.
+/// `simdExecFlatAVX512`, and `simdExecFlatAVX512NoEsc` and `simdExecFlatAVX512Esc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]). The operations start at position 32
+/// or later.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
@@ -688,8 +690,9 @@ pub(super) unsafe fn exec_flat_avx512<const ESC: u8>(
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag and delta literals, from
-/// bit pos of raw (Go `simdExecFlatDeltaAVX512`, and `simdExecFlatDeltaAVX512Esc` with
-/// [`ESC_WIDE`]). The operations start at position 32 or later.
+/// bit pos of raw (Go `simdExecFlatDeltaAVX512`, and `simdExecFlatDeltaAVX512NoEsc` and
+/// `simdExecFlatDeltaAVX512Esc` with [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
+/// The operations start at position 32 or later.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
@@ -809,7 +812,7 @@ pub(super) unsafe fn off_stats_avx512(b: &[u8]) -> (usize, usize, bool) {
 mod tests {
     use super::*;
     use crate::block::simd::decode::Chunk;
-    use crate::block::simd::exec::{ESC_BRANCH, ExecFlatRawFn, exec_flat_go, exec_go};
+    use crate::block::simd::exec::{ESC_NONE, ExecFlatRawFn, exec_flat_go, exec_go};
     use crate::block::simd::{OFF_TAB, PAD, SLACK};
     use crate::guard::Buffer;
 
@@ -836,6 +839,8 @@ mod tests {
             let (delta, flat) = (i & 1 != 0, i & 2 != 0);
             // Wide chunks: mostly new offsets with 20 raw bits.
             let wide = i % 3 == 1;
+            // Chunks without escapes run loops without escape checks.
+            let no_esc = i % 7 == 3;
             let d0 = MAX_LEN + rng(5000);
             let (l0, mut last) = (rng(1000), 1 + rng(1 << 24));
             let mut v: [Vec<u8>; 5] = Default::default();
@@ -852,7 +857,10 @@ mod tests {
                     t &= !1;
                 }
                 if t & 2 != 0 {
-                    let n = 1 + rng(MAX_LEN + 1);
+                    let mut n = 1 + rng(MAX_LEN + 1);
+                    if no_esc {
+                        n = n.min(MAX_LEN);
+                    }
                     v[1].push(n as u8);
                     d += n;
                     if n > MAX_LEN {
@@ -875,6 +883,9 @@ mod tests {
                     }
                 }
                 let mut ml = rng(MAX_LEN + 2);
+                if no_esc {
+                    ml = ml.min(MAX_LEN);
+                }
                 let r = if flat { last.max(MAX_LEN) } else { last }.min(d);
                 if ml > MAX_LEN && r < MAX_LEN {
                     ml = MAX_LEN;
@@ -927,10 +938,13 @@ mod tests {
                     g.as_ptr()
                 })
                 .collect();
-            let fs = [
+            let mut fs = vec![
                 ("branch", kernel::<ESC_BRANCH>(delta, flat)),
                 ("wide", kernel::<ESC_WIDE>(delta, flat)),
             ];
+            if v[3].is_empty() {
+                fs.push(("none", kernel::<ESC_NONE>(delta, flat)));
+            }
             for (name, f) in fs {
                 let (mut got, mut sg) = (got.clone(), st0);
                 if k0 > 0 {

@@ -226,6 +226,8 @@ fn simd_exec_random() {
             let (delta, flat) = (i & 1 != 0, i % 5 == 2);
             // Mostly new offsets with 20 raw bits span the most raw bytes per 16 operations.
             let wide = i % 3 == 1;
+            // Chunks without escapes run loops without escape checks.
+            let no_esc = i % 7 == 3;
             let (mut d0, l0, mut last) = (hist, rng.intn(1000), 1 + rng.intn(hist - 1));
             if i % 4 == 0 {
                 d0 = 1 + rng.intn(100);
@@ -242,6 +244,9 @@ fn simd_exec_random() {
                 }
                 if t & 2 != 0 {
                     let mut n = 1 + rng.intn(MAX_LEN + 1);
+                    if no_esc {
+                        n = n.min(MAX_LEN);
+                    }
                     ll.push(n as u8);
                     if n > MAX_LEN {
                         let e = rng.intn(256);
@@ -270,6 +275,9 @@ fn simd_exec_random() {
                     }
                 }
                 let mut ml = rng.intn(MAX_LEN + 2);
+                if no_esc {
+                    ml = ml.min(MAX_LEN);
+                }
                 if ml > MAX_LEN {
                     let r = if flat {
                         last.max(MAX_LEN).min(d)
