@@ -281,6 +281,11 @@ fn simd_encode_short() {
     src.extend_from_within(100..900);
     for n in [MIN_SAVING + 1, MIN_SAVING + 9, 700, src.len()] {
         for l in LEVELS.into_iter().chain([8]) {
+            // Under Miri, the ultra levels take one size, for the code around their parser:
+            // ultra_match_to_end checks the parser, whose Miri time grows with the input.
+            if cfg!(miri) && (l == 8 || l == LEVEL_ULTRA) && n != 700 {
+                continue;
+            }
             let b = encode_level(&src[..n], l);
             assert!(
                 decode_block(&b).unwrap() == src[..n],
