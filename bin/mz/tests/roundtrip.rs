@@ -139,10 +139,13 @@ fn block_offset_tail() {
     );
     let n = payload.len();
     let nl = |i: usize| i + payload[i..].iter().position(|&b| b == b'\n').unwrap() + 1;
+    assert!(!payload[n - 10..].contains(&b'\n'));
     for (args, want) in [
         (&["d", "-c", "--offset=1000"][..], &payload[1000..]),
         (&["d", "-c", "--offset=1000+nl"], &payload[nl(1000)..]),
         (&["d", "-c", "--tail=1000"], &payload[n - 1000..]),
+        // No newline follows: +nl keeps everything, as in Go.
+        (&["d", "-c", "--tail=10+nl"], &payload[n - 10..]),
         (
             &["d", "-c", "--offset=1000", "--tail=500"],
             &payload[1000..1500],
