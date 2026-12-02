@@ -19,7 +19,9 @@ use std::cell::Cell;
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table};
-use crate::block::encode_ultra::{self, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after};
+use crate::block::encode_ultra::{
+    self, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
+};
 
 /// The largest SIMD block that is parsed twice, to find the streams that are stored.
 const TWO_PASS_MAX: usize = 16 << 10;
@@ -32,7 +34,8 @@ const SAMPLED: usize = 1 << 20;
 const FALLBACK_ALL: usize = 1 << 20;
 
 thread_local! {
-    /// Go's `ultraBufs`: the blocks of the samples and of the fallback.
+    /// Go's `ultraBufs`: the blocks of the samples and of the fallback, kept after blocks of up
+    /// to KEEP_MAX bytes.
     static BUFS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
@@ -46,11 +49,14 @@ pub(super) fn encode(dst: &mut [u8], src: &[u8], s: Box<Scratch>) -> (Box<Scratc
     } else {
         (s, true)
     };
-    let (mut s, n) = run(dst, src, LEVEL_ULTRA, long, s);
-    if !try_fallback(&mut s.c, src, n) {
-        return (s, n);
+    let (mut s, mut n) = run(dst, src, LEVEL_ULTRA, long, s);
+    if try_fallback(&mut s.c, src, n) {
+        (s, n) = fallback(dst, src, n, s);
     }
-    fallback(dst, src, n, s)
+    if src.len() > KEEP_MAX {
+        drop(BUFS.take());
+    }
+    (s, n)
 }
 
 /// Encodes src to out at level with the state s and LevelUltraSIMD's free tables, without short
@@ -194,7 +200,7 @@ impl<'a> Encoder<'a> {
         let mut u = encode_ultra::get();
         parse_simd(&mut u, src, !self.ultra_long);
         self.emit_ultra(src, &u.seqs);
-        encode_ultra::put(u);
+        encode_ultra::put(u, src.len());
     }
 
     /// Adds seqs and the literals after them. Go's `ultraEmitSIMD`.
@@ -290,7 +296,20 @@ fn stored_streams(cur: &Stats, first: &Stats) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::go_log2;
+    use super::{BUFS, KEEP_MAX, go_log2};
+
+    /// A thread keeps the buffer of the samples and the fallback after blocks of up to KEEP_MAX
+    /// bytes only. The fallback runs on all of them, as zeros code below 1/32.
+    #[test]
+    #[cfg_attr(miri, ignore = "MiB tables")]
+    fn keeps_small_buffers() {
+        let src = vec![0; KEEP_MAX + 1];
+        let mut dst = Vec::new();
+        for (n, keep) in [(KEEP_MAX, true), (KEEP_MAX + 1, false)] {
+            crate::encode(&mut dst, &src[..n], crate::Level::UltraSimd).unwrap();
+            assert_eq!(BUFS.take().capacity() > 0, keep, "{n} bytes");
+        }
+    }
 
     /// go_log2 is Go's `math.Log2` on amd64 bit for bit: the FNV-1a hash of the bits of
     /// `Log2(n/c)` for 200000 block sizes n and counts c, and a few values, from Go 1.26.1 amd64.

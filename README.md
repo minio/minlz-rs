@@ -278,8 +278,9 @@ decompressed many times.  They write the same bytes as Go's
   and more.  `UltraSimd` codes more of a block with Huffman tables, so
   its blocks of 64 KiB and less decompress slower.
 - Compressing a block of 8 MiB takes about 90 MB of memory with `Ultra`
-  and 150 MB with `UltraSimd`.  Each thread that compresses keeps most
-  of it for its next block.
+  and 150 MB with `UltraSimd`.  Only after blocks of up to 1 MiB does a
+  thread keep the ultra parser for its next block: up to 12 MiB of
+  tables, and the sequences.
 - `UltraSimd` blocks are practically never larger than `SmallestSimd`
   blocks of the same data.
 

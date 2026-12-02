@@ -132,12 +132,13 @@ pub enum Level {
     /// matches and literals that codes smallest. Output is on average 1-11% smaller than
     /// [`Level::Smallest`], more with larger blocks. Compressing blocks of 2 MiB and more is about
     /// 20 times slower, and up to 75 times on very compressible data, such as logs. Compressing a
-    /// block of 8 MiB takes about 90 MB of memory, most of which the thread keeps for its next
-    /// block. Go's `LevelUltra` (8).
+    /// block of 8 MiB takes about 90 MB of memory. Only after blocks of up to 1 MiB does the
+    /// thread keep the parser for its next block: up to 12 MiB of tables, and the sequences.
+    /// Go's `LevelUltra` (8).
     Ultra = 8,
     /// [`Level::Ultra`] for SIMD blocks. Output is on average 4-13% smaller than
     /// [`Level::SmallestSimd`], and practically never larger. Compressing a block of 8 MiB takes
-    /// about 150 MB of memory, most of which the thread keeps for its next block.
+    /// about 150 MB of memory. The thread keeps the parser as [`Level::Ultra`] does.
     /// Go's `LevelUltraSIMD` (9).
     UltraSimd = 9,
     /// [`Level::SuperFastSimd`] with delta literals, which are mainly useful for binary encoded

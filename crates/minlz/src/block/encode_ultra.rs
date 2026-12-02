@@ -136,9 +136,15 @@ pub(super) struct Parser {
     pub(super) st: Stats,
 }
 
+/// The largest block after which a thread keeps its parser, and LevelUltraSIMD's buffer of the
+/// samples and the fallback, for its next block. Unlike Go's pools, which the garbage collector
+/// empties, a thread would keep them until it exits: after an 8 MiB block, a tree of 32 MiB
+/// (classic) or 64 MiB (SIMD). Allocating the tables again takes 2-3 ms for a 2 MiB block and
+/// 3-9 ms for an 8 MiB one, up to 1% of encoding it.
+pub(super) const KEEP_MAX: usize = 1 << 20;
+
 thread_local! {
-    /// Go's `ultraPool`. The tree of a parser of 8 MiB blocks takes 32 MiB (classic) or 64 MiB
-    /// (SIMD), which the thread keeps for its next block.
+    /// Go's `ultraPool`, for blocks of up to KEEP_MAX bytes.
     static PARSERS: Cell<Option<Box<Parser>>> = const { Cell::new(None) };
 }
 
@@ -147,9 +153,11 @@ pub(super) fn get() -> Box<Parser> {
     PARSERS.take().unwrap_or_else(Parser::new)
 }
 
-/// Returns u to the thread.
-pub(super) fn put(u: Box<Parser>) {
-    PARSERS.set(Some(u));
+/// Returns u, which parsed a block of n bytes, to the thread, if n is at most KEEP_MAX.
+pub(super) fn put(u: Box<Parser>, n: usize) {
+    if n <= KEEP_MAX {
+        PARSERS.set(Some(u));
+    }
 }
 
 /// Encodes src as `encode_l3::encode_block` does, and shares its assumptions, except that src
@@ -162,7 +170,7 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     (u.short, u.op_cost) = (false, 0);
     u.parse(src);
     let n = emit_classic(dst, src, &u.seqs);
-    put(u);
+    put(u, src.len());
     n
 }
 
@@ -999,6 +1007,17 @@ fn emit_op(dst: &mut [u8], lits: &[u8], off: usize, ml: usize, rep: usize) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread keeps its parser after blocks of up to KEEP_MAX bytes only.
+    #[test]
+    #[cfg_attr(miri, ignore = "MiB tables")]
+    fn keeps_small_parsers() {
+        let (src, mut dst) = (vec![0; KEEP_MAX + 1], vec![0; KEEP_MAX + 32]);
+        for (n, keep) in [(KEEP_MAX, true), (KEEP_MAX + 1, false), (100, true)] {
+            encode_block(&mut dst, &src[..n]);
+            assert_eq!(PARSERS.take().is_some(), keep, "{n} bytes");
+        }
+    }
 
     /// TestUltraClassicPrices: every operation Level::Ultra emits takes the bytes its parser
     /// priced.
