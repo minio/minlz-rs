@@ -226,12 +226,19 @@ impl<'a> Loop<'a> {
         }
     }
 
+    /// Returns the raw bits from POS on, at least 57 of them.
+    #[inline(always)]
+    unsafe fn raw_word(&self) -> u64 {
+        // SAFETY: rule 3: raw is readable 8 bytes from byte pos >> 3.
+        let r = unsafe { self.raw.add(self.pos >> 3).cast::<u64>().read_unaligned() };
+        r >> (self.pos & 7)
+    }
+
     /// Returns the raw bits at POS of the symbol with table entry e.
     #[inline(always)]
     unsafe fn raw_bits(&self, e: u64) -> u64 {
-        // SAFETY: rule 3: raw is readable 8 bytes from byte pos >> 3.
-        let r = unsafe { self.raw.add(self.pos >> 3).cast::<u64>().read_unaligned() };
-        u64::from((r >> (self.pos & 7)) as u32 & e as u32)
+        // SAFETY: as the caller guarantees.
+        u64::from(unsafe { self.raw_word() } as u32 & e as u32)
     }
 
     /// Reports whether LAST reaches before dst (Go's SUBS, CCMP and BLO to clamp).
@@ -307,21 +314,29 @@ impl<'a> Loop<'a> {
     }
 
     /// Runs an operation of a batch with match length code ml, literal length len (0 without
-    /// literals) and offset symbol sym (0 for a repeat).
+    /// literals) and offset symbol sym (0 for a repeat). It takes its raw bits from the bottom
+    /// of w, after loading w with load, and leaves the bits past them in w: a symbol has at
+    /// most 20 raw bits and a load holds 57, so an even operation loads the next one's too.
     #[inline(always)]
     unsafe fn op<const DELTA: bool, const FLAT: bool>(
         &mut self,
         ml: usize,
         len: usize,
         sym: usize,
+        load: bool,
+        w: &mut u64,
     ) {
         // SAFETY: as for the loops.
         unsafe {
             self.lits::<DELTA, FLAT>();
             self.lit_len(len);
             let e = OFF_TAB_NEON[sym];
-            let r = self.raw_bits(e);
-            self.pos = reg((self.pos + (e >> 32) as u8 as usize) as u64) as usize;
+            if load {
+                *w = self.raw_word();
+            }
+            let (r, nb) = (u64::from(*w as u32 & e as u32), (e >> 32) as u8 as usize);
+            *w >>= nb;
+            self.pos = reg((self.pos + nb) as u64) as usize;
             // Only symbol 0 decodes to offset 0.
             // SAFETY: the instructions only use registers.
             core::arch::asm!(
@@ -483,6 +498,7 @@ unsafe fn batch<const DELTA: bool, const FLAT: bool>(
             return s.done();
         }
         let ones = reg(ONES);
+        let mut rw = 0;
         let (mut lwn, mut swn) = expand2(tokp, ones, &mut llp, &mut offp);
         // left is the number of operations left, from tokp on.
         while left >= 8 {
@@ -494,14 +510,23 @@ unsafe fn batch<const DELTA: bool, const FLAT: bool>(
                 (lwn, swn) = expand2(tokp, ones, &mut llp, &mut offp);
             }
             let b = |w: u64, k: usize| (w >> (8 * k)) as u8 as usize;
-            unroll8!(k => s.op::<DELTA, FLAT>(b(tw, k) >> 2, b(lw, k), b(sw, k)));
+            unroll8!(k => {
+                let load = k % 2 == 0;
+                s.op::<DELTA, FLAT>(b(tw, k) >> 2, b(lw, k), b(sw, k), load, &mut rw)
+            });
         }
         if left != 0 {
-            // The tail takes byte 0 and shifts the words down.
+            // The tail takes byte 0 and shifts the words down; each operation loads its raw bits.
             let (mut tw, mut lw, mut sw) =
                 (tokp.cast::<u64>().read_unaligned(), word(lwn), word(swn));
             loop {
-                s.op::<DELTA, FLAT>(tw as u8 as usize >> 2, lw as u8 as usize, sw as u8 as usize);
+                s.op::<DELTA, FLAT>(
+                    tw as u8 as usize >> 2,
+                    lw as u8 as usize,
+                    sw as u8 as usize,
+                    true,
+                    &mut rw,
+                );
                 (tw, lw, sw) = (tw >> 8, lw >> 8, sw >> 8);
                 left -= 1;
                 if left == 0 {
