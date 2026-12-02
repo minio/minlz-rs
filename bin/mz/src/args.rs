@@ -39,7 +39,7 @@ pub enum Subcommand {
 pub struct Options {
     /// The level to write, set by [`parse`]: a SIMD level unless `--classic`; `None` with `-0`.
     pub level: Option<Level>,
-    /// `-1/-2/-3/--level/-xfast`; [`parse`] resolves it into `level`.
+    /// `-1/-2/-3/--ultra/--level/-xfast`; [`parse`] resolves it into `level`.
     base: Option<Level>,
     uncompressed: bool,
     /// `--classic`: write classic MinLZ blocks (Go `-classic`).
@@ -253,10 +253,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, ParseError
 /// The level Go's `mainCompress` writes: SIMD blocks unless `--classic`.
 fn write_level(opts: &Options) -> Result<Level, ParseError> {
     let level = opts.base.unwrap_or(Level::Balanced);
-    if opts.simd_delta && (opts.classic || opts.uncompressed || level == Level::Smallest) {
+    if opts.simd_delta
+        && (opts.classic || opts.uncompressed || level == Level::Smallest || level == Level::Ultra)
+    {
         return Err(ParseError::InvalidValue(
             "--simd.delta".into(),
-            "cannot be used with --classic, -0 or -3".into(),
+            "cannot be used with --classic, -0, -3 or --ultra".into(),
         ));
     }
     if opts.classic {
@@ -270,6 +272,7 @@ fn write_level(opts: &Options) -> Result<Level, ParseError> {
         (Level::Balanced, false) => Level::BalancedSimd,
         (Level::Balanced, true) => Level::BalancedSimdDelta,
         (Level::Smallest, _) => Level::SmallestSimd,
+        (Level::Ultra, _) => Level::UltraSimd,
         (simd, _) => unreachable!("level flags set only classic levels, not {simd:?}"),
     })
 }
@@ -347,12 +350,13 @@ fn apply_long_flag<I: Iterator<Item = OsString>>(
     let on = || val.map_or(Ok(true), |v| parse_bool(name, v));
     match name {
         // Go's level flags are bools too; `=false` undoes the same flag given earlier.
-        "xfast" | "1" | "2" | "3" => {
+        "xfast" | "1" | "2" | "3" | "ultra" => {
             let level = Some(match name {
                 "xfast" => Level::SuperFast,
                 "1" => Level::Fastest,
                 "2" => Level::Balanced,
-                _ => Level::Smallest,
+                "3" => Level::Smallest,
+                _ => Level::Ultra,
             });
             if on()? {
                 opts.base = level;
@@ -531,6 +535,8 @@ mod tests {
         assert_eq!(cli.options.level, Some(Level::Fastest));
         let cli = parse_argv(&["-3", "-classic", "x"]).unwrap();
         assert_eq!(cli.options.level, Some(Level::Smallest));
+        let cli = parse_argv(&["--ultra", "--classic", "x"]).unwrap();
+        assert_eq!(cli.options.level, Some(Level::Ultra));
         let cli = parse_argv(&["--level", "2", "--classic=true", "x"]).unwrap();
         assert_eq!(cli.options.level, Some(Level::Balanced));
         let cli = parse_argv(&["--classic", "x"]).unwrap();
@@ -546,6 +552,8 @@ mod tests {
             (&["-1"], Level::FastestSimd),
             (&["-2"], Level::BalancedSimd),
             (&["-3"], Level::SmallestSimd),
+            (&["--ultra"], Level::UltraSimd),
+            (&["-ultra"], Level::UltraSimd),
             (&["--level", "1"], Level::FastestSimd),
             (&["--classic=false", "-1"], Level::FastestSimd),
             (&["--simd.delta"], Level::BalancedSimdDelta),
@@ -565,6 +573,7 @@ mod tests {
             &["--simd.delta", "--classic"][..],
             &["--simd.delta", "-0"],
             &["--simd.delta", "-3"],
+            &["--simd.delta", "--ultra"],
         ] {
             let err = parse_argv(&[&["c"], args, &["x"]].concat()).unwrap_err();
             assert!(
@@ -600,6 +609,8 @@ mod tests {
             (&["-xfast", "-xfast=false"], Level::BalancedSimd),
             (&["-1", "-1=false"], Level::BalancedSimd),
             (&["-3=1"], Level::SmallestSimd),
+            (&["-3", "-ultra=true"], Level::UltraSimd),
+            (&["-ultra", "-ultra=false"], Level::BalancedSimd),
         ] {
             let cli = parse_argv(&[&["c"], args, &["x"]].concat()).unwrap();
             assert_eq!(cli.options.level, Some(want), "{args:?}");
