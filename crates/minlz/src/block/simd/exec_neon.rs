@@ -605,37 +605,47 @@ exec_flat_fn!(
 );
 
 // The stream checks of chunks take 16 bytes at a time. They keep the largest byte, or
-// byte - 1, in a vector, and sum bytes into u16 lanes with UADALP. Go sums each vector with
-// UADDLV into a D lane, which LLVM moves to a general register and back.
+// byte - 1, in a vector, sum bytes into u16 lanes with UADALP and count flags in u8 lanes, and
+// add up the lanes once per 2016 bytes, which can't overflow them. Go sums bytes with UADDW
+// and UADDW2, two dependent adds.
 
 const _: (TokStatsFn, LLStatsFn, OffStatsFn) = (tok_stats_neon, ll_stats_neon, off_stats_neon);
 
-/// Returns the largest byte of the first vector f makes of each 16 bytes of b, and the sums of
-/// the others. b.len() is a multiple of 16.
+/// Returns the largest byte of the first vector f makes of each 16 bytes of b, the sums of the
+/// N vectors after it, and the sums of the last M, whose bytes are at most 2. b.len() is a
+/// multiple of 16.
 #[inline(always)]
-unsafe fn sums<const N: usize>(
+unsafe fn sums<const N: usize, const M: usize>(
     b: &[u8],
-    f: impl Fn(uint8x16_t) -> (uint8x16_t, [uint8x16_t; N]),
-) -> (u8, [usize; N]) {
+    f: impl Fn(uint8x16_t) -> (uint8x16_t, [uint8x16_t; N], [uint8x16_t; M]),
+) -> (u8, [usize; N], [usize; M]) {
     // SAFETY: the CPU has NEON; the loads read b.
     unsafe {
         let mut mx = vdupq_n_u8(0);
         let mut tot = [vdupq_n_u32(0); N];
-        // A u16 lane takes 128 pair sums up to 510.
-        for run in b.chunks(16 * 128) {
+        let mut cnt = [0; M];
+        // A u16 lane takes 126 pair sums up to 510, a u8 lane 126 flags up to 2.
+        for run in b.chunks(16 * 126) {
             let mut acc = [vdupq_n_u16(0); N];
+            let mut fl = [vdupq_n_u8(0); M];
             for c in run.as_chunks::<16>().0 {
-                let (m, v) = f(vld1q_u8(c.as_ptr()));
+                let (m, v, g) = f(vld1q_u8(c.as_ptr()));
                 mx = vmaxq_u8(m, mx);
                 for (a, v) in acc.iter_mut().zip(v) {
                     *a = vpadalq_u8(*a, v);
+                }
+                for (a, g) in fl.iter_mut().zip(g) {
+                    *a = vaddq_u8(*a, g);
                 }
             }
             for (t, a) in tot.iter_mut().zip(acc) {
                 *t = vpadalq_u16(*t, a);
             }
+            for (c, a) in cnt.iter_mut().zip(fl) {
+                *c += usize::from(vaddlvq_u8(a));
+            }
         }
-        (vmaxvq_u8(mx), tot.map(|t| vaddlvq_u32(t) as usize))
+        (vmaxvq_u8(mx), tot.map(|t| vaddlvq_u32(t) as usize), cnt)
     }
 }
 
@@ -650,14 +660,12 @@ unsafe fn sums<const N: usize>(
 pub(super) unsafe fn tok_stats_neon(b: &[u8]) -> (usize, usize, usize, usize, bool) {
     // SAFETY: the CPU has NEON.
     unsafe {
-        let (c1, c2, c4) = (vdupq_n_u8(1), vdupq_n_u8(2), vdupq_n_u8(4));
-        let (mx, [out, lit, rep, esc]) = sums(b, |v| {
-            // Match length code 33 has bits 7 and 2.
-            let e = vandq_u8(vandq_u8(v, vshrq_n_u8::<5>(v)), c4);
-            let (l, r) = (vandq_u8(v, c2), vandq_u8(v, c1));
-            (v, [vshrq_n_u8::<2>(v), l, r, e])
+        let (c1, c2, c33) = (vdupq_n_u8(1), vdupq_n_u8(2), vdupq_n_u8(33));
+        let (mx, [out], [lit, rep, esc]) = sums(b, |v| {
+            let (ml, l, r) = (vshrq_n_u8::<2>(v), vandq_u8(v, c2), vandq_u8(v, c1));
+            (v, [ml], [l, r, vandq_u8(vceqq_u8(ml, c33), c1)])
         });
-        (out, lit >> 1, rep, esc >> 2, mx <= 135)
+        (out, lit >> 1, rep, esc, mx <= 135)
     }
 }
 
@@ -673,8 +681,8 @@ pub(super) unsafe fn ll_stats_neon(b: &[u8]) -> (usize, usize, bool) {
     unsafe {
         let (c1, c33) = (vdupq_n_u8(1), vdupq_n_u8(33));
         // 0 wraps to 255, so 1-33 is at most 32.
-        let (mx, [sum, esc]) = sums(b, |v| {
-            (vsubq_u8(v, c1), [v, vandq_u8(vceqq_u8(v, c33), c1)])
+        let (mx, [sum], [esc]) = sums(b, |v| {
+            (vsubq_u8(v, c1), [v], [vandq_u8(vceqq_u8(v, c33), c1)])
         });
         (sum, esc, mx <= 32)
     }
@@ -693,7 +701,9 @@ pub(super) unsafe fn off_stats_neon(b: &[u8]) -> (usize, usize, bool) {
     unsafe {
         let c1 = vdupq_n_u8(1);
         // The raw bits of symbol s are max(s>>3, 1) - 1.
-        let (mx, [sum]) = sums(b, |v| (vsubq_u8(v, c1), [vmaxq_u8(vshrq_n_u8::<3>(v), c1)]));
+        let (mx, [sum], []) = sums(b, |v| {
+            (vsubq_u8(v, c1), [vmaxq_u8(vshrq_n_u8::<3>(v), c1)], [])
+        });
         (sum - b.len(), 0, mx <= 174)
     }
 }
@@ -745,12 +755,12 @@ mod tests {
         s
     }
 
-    /// The sums are exact over many runs of 128 vectors, at the largest bytes. The lengths
+    /// The sums are exact over many runs of 126 vectors, at the largest bytes. The lengths
     /// are multiples of 16.
     #[test]
     fn simd_stats_neon_long() {
         let mut rng = Rng(10);
-        for n in [2032, 2048, 2064, 4112, 1 << 16, 70000, 1 << 17] {
+        for n in [2000, 2016, 2032, 4048, 1 << 16, 70000, 1 << 17] {
             for fill in [0xff, 135, 33, 175, 1, 0] {
                 let mut b = vec![fill; n];
                 if fill == 0 {
