@@ -241,7 +241,12 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
                     ml
                 };
             }
-            let r = r.min(d);
+            if r > d {
+                // Offsets beyond the position clamp to it, in a branch out of the loop: valid,
+                // but our encoders never emit them.
+                cold();
+                r = d;
+            }
             // Pinned, so the error check below stays d - src, as Go's, and the pattern path may
             // overwrite r (LLVM otherwise keeps r and spills).
             let src = if FLAT { d - r } else { pin(d - r) };

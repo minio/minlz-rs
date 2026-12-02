@@ -218,6 +218,8 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
         offx: [0; BATCH],
     };
     loop {
+        // The largest offset of the batch, and of the one in effect before it, in each lane.
+        let mut omax = carry;
         let m = (end as usize - tok as usize).min(BATCH);
         let kv = _bzhi_u64(u64::MAX, m as u32);
         // SAFETY: kv selects the next m tokens of the run.
@@ -287,6 +289,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
                 let base = _mm512_ternarylogic_epi32::<0xd8>(_mm512_min_epu32(c8, s), s, c7);
                 w = _mm512_add_epi32(_mm512_sllv_epi32(base, nb), w);
                 let from = _mm512_permutex2var_epi32(w, from, carry);
+                omax = _mm512_max_epu32(from, omax);
                 let o = if raise {
                     // The copy loop uses the offsets raised to min(ml, 32); the carry stays
                     // the repeat offset.
@@ -312,99 +315,123 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
             }
         }
 
+        // Runs the operations of the batch (Go's copyLoop). With check, offsets beyond the
+        // position are clamped to it: in a branch out of the loop, which our encoders never
+        // need, and for delta references with a move.
+        //
         // The operations keep the memory rules: they end SLACK bytes before the end of dst,
         // each 32-byte store ends at most 32 bytes past its operation, literals are readable
-        // 32 bytes past those they use, the escapes are the run's, and offsets are clamped to
-        // the position, so sources are inside dst.
-        for j in 0..m {
-            // SAFETY: j < m, so this is a token of the run, and literals are readable 32
-            // bytes from the next one.
-            let mut t = unsafe { *tok.add(j) } as usize;
-            let mut lv = unsafe { load32(litp) };
-            if DELTA {
-                // The references use the offset from before this operation, clamped to the
-                // position.
-                let mut dr = last;
-                if FLAT {
-                    // Raised to 32 first. The position is at least 32, so the references
-                    // don't repeat.
-                    dr = dr.max(MAX_LEN);
+        // 32 bytes past those they use, the escapes are the run's, and offsets are at most the
+        // position, so sources are inside dst.
+        macro_rules! copy_loop {
+            ($check:literal) => {
+                for j in 0..m {
+                    // SAFETY: j < m, so this is a token of the run, and literals are readable
+                    // 32 bytes from the next one.
+                    let mut t = unsafe { *tok.add(j) } as usize;
+                    let mut lv = unsafe { load32(litp) };
+                    if DELTA {
+                        // The references use the offset from before this operation, clamped to
+                        // the position.
+                        let mut dr = last;
+                        if FLAT {
+                            // Raised to 32 first. The position is at least 32, so the
+                            // references don't repeat.
+                            dr = dr.max(MAX_LEN);
+                        }
+                        if $check {
+                            dr = opaque(dr.min(d));
+                        }
+                        let rs = d - dr;
+                        // SAFETY: rs is at most d, and the operation's 32 bytes at d are inside
+                        // dst.
+                        let rv = if !FLAT && dr < MAX_LEN {
+                            cold();
+                            unsafe { pattern(dr, dst, rs) }
+                        } else {
+                            unsafe { load32(dst.add(rs)) }
+                        };
+                        lv = _mm256_add_epi8(lv, rv);
+                    }
+                    // SAFETY: the operation's 32 bytes at d are inside dst.
+                    unsafe { store32(dst.add(d), lv) };
+                    let mut llv = x.llx[j] as usize;
+                    let mut o = x.offx[j] as usize;
+                    if llv == MAX_LEN + 1 {
+                        cold();
+                        // Escaped literal lengths are 33 plus an escape byte; the first 32
+                        // literals are stored.
+                        // SAFETY: the run has an escape for each literal length of 33, and the
+                        // literals and output of the operation, 33+e bytes, have 32 bytes of
+                        // slack.
+                        let e = unsafe { *esc } as usize;
+                        esc = unsafe { esc.add(1) };
+                        llv = e + MAX_LEN + 1;
+                        unsafe { copy_tail(dst.add(d), litp, e) };
+                    }
+                    d += llv;
+                    // SAFETY: the operation's literals are inside lits.
+                    litp = unsafe { litp.add(llv) };
+                    if DELTA {
+                        last = o;
+                    }
+                    if FLAT && DELTA {
+                        // Without delta, the expansion raised the offset. Encoders only take it
+                        // with an escaped match (code 33) at offset 32, which keeps o: escaped
+                        // matches only raise it to 32.
+                        t >>= 2;
+                        if o < t {
+                            cold();
+                            o = if t == MAX_LEN + 1 { o.max(MAX_LEN) } else { t };
+                        }
+                    }
+                    if $check && o > d {
+                        // Matches copy from the offset clamped to the position.
+                        cold();
+                        o = d;
+                    }
+                    // Without the barrier, LLVM keeps o for the check of long matches instead of
+                    // taking d - src, as Go does, which costs a register on the pattern path.
+                    let src = opaque(d - o);
+                    if !(FLAT && DELTA) {
+                        t >>= 2;
+                    }
+                    // SAFETY: src is at most d, and the match's first 32 bytes at d are inside
+                    // dst.
+                    let v = if !FLAT && o < t {
+                        // Taken when the offset is below min(ml, 33). Row 32 is a plain copy.
+                        cold();
+                        unsafe { pattern(o, dst, src) }
+                    } else {
+                        unsafe { load32(dst.add(src)) }
+                    };
+                    unsafe { store32(dst.add(d), v) };
+                    if t == MAX_LEN + 1 {
+                        cold();
+                        // Matches longer than 32 bytes need an offset of at least 32.
+                        if !FLAT && d - src < MAX_LEN {
+                            st[3] = 1;
+                        }
+                        // SAFETY: the run has an escape for each match length code of 33, and
+                        // the match, 33+e bytes from d, has 32 bytes of slack; src is before d.
+                        let e = unsafe { *esc } as usize;
+                        esc = unsafe { esc.add(1) };
+                        unsafe { copy_tail(dst.add(d), dst.add(src), e) };
+                        // Added here, so the loop adds the length code without a merge.
+                        d += e;
+                    }
+                    d += t;
                 }
-                dr = opaque(dr.min(d));
-                let rs = d - dr;
-                // SAFETY: rs is at most d, and the operation's 32 bytes at d are inside dst.
-                let rv = if !FLAT && dr < MAX_LEN {
-                    cold();
-                    unsafe { pattern(dr, dst, rs) }
-                } else {
-                    unsafe { load32(dst.add(rs)) }
-                };
-                lv = _mm256_add_epi8(lv, rv);
-            }
-            // SAFETY: the operation's 32 bytes at d are inside dst.
-            unsafe { store32(dst.add(d), lv) };
-            let mut llv = x.llx[j] as usize;
-            let mut o = x.offx[j] as usize;
-            if llv == MAX_LEN + 1 {
-                cold();
-                // Escaped literal lengths are 33 plus an escape byte; the first 32 literals
-                // are stored.
-                // SAFETY: the run has an escape for each literal length of 33, and the
-                // literals and output of the operation, 33+e bytes, have 32 bytes of slack.
-                let e = unsafe { *esc } as usize;
-                esc = unsafe { esc.add(1) };
-                llv = e + MAX_LEN + 1;
-                unsafe { copy_tail(dst.add(d), litp, e) };
-            }
-            d += llv;
-            // SAFETY: the operation's literals are inside lits.
-            litp = unsafe { litp.add(llv) };
-            if DELTA {
-                last = o;
-            }
-            if FLAT && DELTA {
-                // Without delta, the expansion raised the offset. Encoders only take it with an
-                // escaped match (code 33) at offset 32, which keeps o: escaped matches only raise
-                // it to 32.
-                t >>= 2;
-                if o < t {
-                    cold();
-                    o = if t == MAX_LEN + 1 { o.max(MAX_LEN) } else { t };
-                }
-            }
-            // Matches copy from the offset clamped to the position. Without the barriers, LLVM
-            // turns the flat loops' d - min(o, d) into a saturating subtract, which costs a
-            // register and a zeroing move, and keeps o for the check of long matches instead
-            // of taking d - src, as Go does, which costs a register on the pattern path.
-            o = opaque(o.min(d));
-            let src = opaque(d - o);
-            if !(FLAT && DELTA) {
-                t >>= 2;
-            }
-            // SAFETY: src is at most d, and the match's first 32 bytes at d are inside dst.
-            let v = if !FLAT && o < t {
-                // Taken when the clamped offset is below min(ml, 33). Row 32 is a plain copy.
-                cold();
-                unsafe { pattern(o, dst, src) }
-            } else {
-                unsafe { load32(dst.add(src)) }
             };
-            unsafe { store32(dst.add(d), v) };
-            if t == MAX_LEN + 1 {
-                cold();
-                // Matches longer than 32 bytes need an offset of at least 32.
-                if !FLAT && d - src < MAX_LEN {
-                    st[3] = 1;
-                }
-                // SAFETY: the run has an escape for each match length code of 33, and the
-                // match, 33+e bytes from d, has 32 bytes of slack; src is before d.
-                let e = unsafe { *esc } as usize;
-                esc = unsafe { esc.add(1) };
-                unsafe { copy_tail(dst.add(d), dst.add(src), e) };
-                // Added here, so the loop adds the length code without a merge.
-                d += e;
-            }
-            d += t;
+        }
+        // Positions only grow, so when neither the offsets of the batch nor the one in effect
+        // before it are beyond the position at its start, no operation of the batch clamps,
+        // and it runs without the checks. Valid encoders never need the clamp, so outside the
+        // start of a block this is the common case.
+        if _mm512_reduce_max_epu32(omax) as usize <= d {
+            copy_loop!(false);
+        } else {
+            copy_loop!(true);
         }
         // SAFETY: the batch's m tokens are the run's.
         tok = unsafe { tok.add(m) };
