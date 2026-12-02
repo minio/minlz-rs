@@ -22,7 +22,13 @@ use std::path::{Path, PathBuf};
 mod unzip;
 
 /// Go's int levels of the fixtures: the SIMD levels, then the delta ones (`LevelSIMDDelta` = 256).
+/// Some inputs also have a block of `LevelUltraSIMD`, [`ULTRA`], after them.
 const LEVELS: [i32; 7] = [4, 5, 6, 7, 260, 261, 262];
+const ULTRA: i32 = 9;
+
+/// The levels of the Go cross checks: the fixtures' and the ultra levels, `LevelUltraSIMD` and
+/// `LevelUltra` (8), whose classic blocks no other test compares with Go's.
+const CROSS_LEVELS: [i32; 9] = [4, 5, 6, 7, ULTRA, 260, 261, 262, 8];
 
 /// An input and the block Go encoded it to at a level.
 struct Fixture {
@@ -144,10 +150,19 @@ fn fixture_inputs() {
             "{name} is not in the manifest"
         );
     }
-    assert!(
-        fx.chunks(LEVELS.len())
-            .all(|c| c.iter().map(|f| f.level).eq(LEVELS))
-    );
+    let (mut i, mut ultra) = (0, 0);
+    while i < fx.len() {
+        let n = fx[i..].iter().take_while(|f| f.name == fx[i].name).count();
+        let levels: Vec<i32> = fx[i..i + n].iter().map(|f| f.level).collect();
+        assert!(
+            levels == LEVELS || levels == [&LEVELS[..], &[ULTRA]].concat(),
+            "{}: levels {levels:?}",
+            fx[i].name
+        );
+        ultra += usize::from(n > LEVELS.len());
+        i += n;
+    }
+    assert!(ultra > 20, "{ultra} inputs at level {ULTRA}");
     assert!(names.len() > 200, "{} SIMD blocks", names.len());
 }
 
@@ -383,7 +398,7 @@ mod reference {
         src.truncate(size);
 
         let enc = GoEncoder::new(go, "random");
-        for level in LEVELS {
+        for level in LEVELS.into_iter().chain([ULTRA]) {
             let block = enc.encode(&src, level);
             let got = match block.get(1) {
                 _ if src.is_empty() => Ok(block[1..].to_vec()),
@@ -665,8 +680,8 @@ fn cross_inputs() -> Vec<(String, Vec<u8>)> {
     v
 }
 
-/// The Rust encoder writes the blocks of the Go helper, when `MINLZ_SIMDGO` is set, for the
-/// inputs of [`cross_inputs`].
+/// The Rust encoder writes the blocks of the Go helper at [`CROSS_LEVELS`], when `MINLZ_SIMDGO` is
+/// set, for the inputs of [`cross_inputs`].
 #[test]
 fn rust_encodes_as_go() {
     let Some(go) = go_helper() else {
@@ -677,7 +692,7 @@ fn rust_encodes_as_go() {
     let mut bad = Vec::new();
     let inputs = cross_inputs();
     for (name, src) in &inputs {
-        for level in LEVELS {
+        for level in CROSS_LEVELS {
             let (got, want) = (rust_encode(src, level), enc.encode(src, level));
             if got != want {
                 bad.push(format!("{name} L{level}: {}", block_diff(&got, &want)));

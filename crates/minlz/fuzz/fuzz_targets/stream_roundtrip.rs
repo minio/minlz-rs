@@ -28,7 +28,8 @@
 //!   - bit 7:    1 KiB padding and an appended index
 //!
 //! The second byte picks the compression level from [`LEVELS`], the classic
-//! and the SIMD levels.
+//! and the SIMD levels.  The slow ultra levels only take payloads of up to
+//! [`ULTRA_MAX`].
 //!
 //! Cap is 9 MiB so the payload crosses ≥ 1 block boundary at
 //! `MAX_BLOCK_SIZE` (8 MiB), exercising the multi-block path.
@@ -42,8 +43,8 @@ use libfuzzer_sys::fuzz_target;
 use minlz::Level;
 use minlz::stream::{ConcurrentDecode, MtWriterBuilder, Reader, WriterBuilder};
 
-// SuperFast is last, so the level bytes of existing seeds below 10 keep their level.
-const LEVELS: [Level; 11] = [
+// The levels added later are last, so seeds whose level byte is below 11 keep their level.
+const LEVELS: [Level; 13] = [
     Level::Fastest,
     Level::Balanced,
     Level::Smallest,
@@ -55,7 +56,12 @@ const LEVELS: [Level; 11] = [
     Level::FastestSimdDelta,
     Level::BalancedSimdDelta,
     Level::SuperFast,
+    Level::Ultra,
+    Level::UltraSimd,
 ];
+
+/// The largest payload of the ultra levels, as the `roundtrip` target's.
+const ULTRA_MAX: usize = 64 << 10;
 
 /// A sink whose length can be read while a `Writer` owns it.
 struct Sink<'a>(Vec<u8>, &'a Cell<u64>);
@@ -100,6 +106,9 @@ fuzz_target!(|data: &[u8]| {
     let mode = data[0];
     let level = LEVELS[data[1] as usize % LEVELS.len()];
     let payload = &data[2..];
+    if matches!(level, Level::Ultra | Level::UltraSimd) && payload.len() > ULTRA_MAX {
+        return;
+    }
 
     let enc_conc = (mode & 0x3) as usize + 1;
     let dec_conc = ((mode >> 2) & 0x3) as usize + 1;

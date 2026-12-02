@@ -33,7 +33,8 @@ fn roundtrip_at(input: &[u8], level: Level) -> Result<(), String> {
     Ok(())
 }
 
-/// Run a round-trip at levels 1-7, as Go's `roundtrip`, and at -1.
+/// Run a round-trip at levels 1-9, as Go's `roundtrip`, and at -1. As in Go, the ultra levels
+/// only take inputs of up to 4 KiB: they are slow, and small inputs are what these tests are for.
 ///
 /// Under miri, L3 and the SIMD levels are skipped: L3's only unsafe code
 /// (`load32`/`load64`) is shared with L1+L2, while the L3 entry zeros 1.25M
@@ -52,9 +53,14 @@ fn roundtrip(input: &[u8]) -> Result<(), String> {
             Level::FastestSimd,
             Level::BalancedSimd,
             Level::SmallestSimd,
+            Level::Ultra,
+            Level::UltraSimd,
         ]
     };
     for &level in levels {
+        if matches!(level, Level::Ultra | Level::UltraSimd) && input.len() > 4 << 10 {
+            continue;
+        }
         roundtrip_at(input, level).map_err(|e| format!("lvl {level:?}: {e}"))?;
     }
     Ok(())
@@ -75,7 +81,7 @@ fn max_encoded_len_matches_go() {
 
 #[test]
 fn level_discriminants_match_go() {
-    for v in [-1, 1, 2, 3, 4, 5, 6, 7, 260, 261, 262] {
+    for v in [-1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 260, 261, 262] {
         let l = Level::try_from(v).unwrap();
         assert_eq!(l as i32, v, "{l:?}");
         assert_eq!(i32::from(l), v, "{l:?}");
@@ -85,7 +91,11 @@ fn level_discriminants_match_go() {
 #[test]
 fn level_is_simd() {
     for level in ALL_LEVELS {
-        assert_eq!(level.is_simd(), i32::from(level) >= 4, "{level:?}");
+        assert_eq!(
+            level.is_simd(),
+            i32::from(level) >= 4 && level != Level::Ultra,
+            "{level:?}"
+        );
     }
 }
 
@@ -405,7 +415,7 @@ fn encode_noise_then_repeats() {
 /// Ports `TestEncodeHuge` from `encode_test.go:26`.
 /// Encode + decode at MAX_BLOCK_SIZE for every level.
 #[test]
-#[cfg_attr(miri, ignore = "8 MiB input × 4 levels is impractical under miri")]
+#[cfg_attr(miri, ignore = "8 MiB input × 5 levels is impractical under miri")]
 fn encode_huge() {
     let data = vec![0u8; MAX_BLOCK_SIZE];
     for &level in &[
@@ -413,6 +423,7 @@ fn encode_huge() {
         Level::Fastest,
         Level::Balanced,
         Level::Smallest,
+        Level::Ultra,
     ] {
         let mut enc = Vec::new();
         encode(&mut enc, &data, level).unwrap();
@@ -1159,22 +1170,24 @@ fn border_mix(seed: u64, n: usize) -> Vec<u8> {
     b
 }
 
-/// Pins L0-L3 output to Go's (`-tags noasm`). The L3 border re-matching
+/// Pins L0-L3 and Ultra output to Go's (`-tags noasm`). The L3 border re-matching
 /// (minio/minlz#53) and candidate checks change the parse but not its
 /// validity, so only exact output catches a drift. Each row: seed, size and
-/// XXH3 of the input, then size and XXH3 of the L0, L1, L2 and L3 blocks.
-/// The L0 column is `simdgo enc -level -1` (`_helpers/simdgo` built with
-/// `-tags noasm`) of the same inputs.
+/// XXH3 of the input, then size and XXH3 of the L0, L1, L2, L3 and Ultra blocks.
+/// The L0 and Ultra columns are `simdgo enc -level -1` and `-level 8` of the same
+/// inputs (`_helpers/simdgo` built with `-tags noasm`; Ultra from Go e97bd7a, where
+/// the default build writes the same).
 #[test]
 #[cfg_attr(miri, ignore = "L3 on 100 KB inputs too slow for miri")]
 fn encode_matches_go() {
-    type Golden = [(usize, u64); 4];
+    type Golden = [(usize, u64); 5];
     let check = |what: &str, src: &[u8], want: Golden| {
         let levels = [
             Level::SuperFast,
             Level::Fastest,
             Level::Balanced,
             Level::Smallest,
+            Level::Ultra,
         ];
         for (level, want) in levels.into_iter().zip(want) {
             let mut enc = Vec::new();
@@ -1190,22 +1203,28 @@ fn encode_matches_go() {
     let rows: [(u64, usize, u64, Golden); 6] = [
         (1, 3000, 0x697d_1b8e_435e_602f,
          [(2100, 0xe5e2_4e27_04e5_892b), (1900, 0x516e_5924_8f03_2488),
-          (1841, 0xf45e_d3fc_1105_4f51), (1838, 0x2d1c_3b3d_381c_b9b6)]),
+          (1841, 0xf45e_d3fc_1105_4f51), (1838, 0x2d1c_3b3d_381c_b9b6),
+          (1821, 0xd4c6_cf8c_47d0_0dea)]),
         (2, 5000, 0x9219_c182_3284_54e8,
          [(2987, 0xe70b_e55a_b5d4_795d), (2459, 0xe322_ab1c_ca55_f457),
-          (2369, 0x4b0e_0a37_6c02_5342), (2348, 0x69b1_5c20_9c4b_be16)]),
+          (2369, 0x4b0e_0a37_6c02_5342), (2348, 0x69b1_5c20_9c4b_be16),
+          (2343, 0x27dc_2409_bf36_9726)]),
         (4, 9000, 0xe50b_16b4_a15a_70c6,
          [(5594, 0xe9fb_3b57_3b02_986b), (4932, 0x58ee_ec80_2766_c5e6),
-          (4800, 0xff67_6f4c_aaab_91ac), (4731, 0x23a2_4a19_43a7_caa6)]),
+          (4800, 0xff67_6f4c_aaab_91ac), (4731, 0x23a2_4a19_43a7_caa6),
+          (4702, 0xe098_12d0_7875_cfba)]),
         (1102, 5000, 0x679b_ade3_4ce4_fadd,
          [(1780, 0xd28f_7747_3d6e_117f), (1657, 0x2008_3de1_0682_12b3),
-          (1669, 0x2821_9ec3_57f5_b8de), (1621, 0x1c3d_2075_8d4a_0676)]),
+          (1669, 0x2821_9ec3_57f5_b8de), (1621, 0x1c3d_2075_8d4a_0676),
+          (1604, 0x38b6_e02b_f9e7_0c84)]),
         (0, 100_000, 0xd6d6_510d_1e34_5737,
          [(44093, 0x326f_2c96_acf0_264c), (41032, 0x892a_20fc_9488_d471),
-          (40848, 0x78ae_eb66_eba1_edca), (39780, 0xf00d_14d4_3ed2_37b9)]),
+          (40848, 0x78ae_eb66_eba1_edca), (39780, 0xf00d_14d4_3ed2_37b9),
+          (39464, 0xa7f5_e6df_4ff2_4077)]),
         (3, 100_000, 0x9cc4_f824_4875_c653,
          [(41217, 0x3ec6_24f2_e7f3_d23d), (38375, 0x5e85_d7dc_d338_9385),
-          (38132, 0x7a01_abdb_dd60_ac49), (37032, 0x9984_13ca_707d_1411)]),
+          (38132, 0x7a01_abdb_dd60_ac49), (37032, 0x9984_13ca_707d_1411),
+          (36755, 0x131a_5395_6e37_2188)]),
     ];
     for (seed, n, src_hash, want) in rows {
         let src = border_mix(seed, n);
@@ -1222,6 +1241,7 @@ fn encode_matches_go() {
             (10337, 0xdeaf_18b8_501d_3beb),
             (9301, 0x7c75_f53d_b2a8_7f17),
             (8874, 0x0d8f_7ffb_1d66_e78c),
+            (8623, 0x8010_fdf6_f78f_5b69),
         ];
         check("twain", &twain, want);
     }
@@ -1412,6 +1432,7 @@ fn encode_random_stored() {
             Level::Fastest,
             Level::Balanced,
             Level::Smallest,
+            Level::Ultra,
         ] {
             let mut got = Vec::new();
             encode(&mut got, &src, level).unwrap();
@@ -1606,15 +1627,17 @@ fn mixed_inputs() -> Vec<Vec<u8>> {
     v
 }
 
-const ALL_LEVELS: [Level; 11] = [
+const ALL_LEVELS: [Level; 13] = [
     Level::SuperFast,
     Level::Fastest,
     Level::Balanced,
     Level::Smallest,
+    Level::Ultra,
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
     Level::SmallestSimd,
+    Level::UltraSimd,
     Level::SuperFastSimdDelta,
     Level::FastestSimdDelta,
     Level::BalancedSimdDelta,
@@ -1959,5 +1982,42 @@ fn decode_writes_nothing_past_the_decoded_length() {
             buf[dlen..].iter().all(|&b| b == SENTINEL),
             "block {i}, byte {at} changed: the decoder wrote past dlen = {dlen}"
         );
+    }
+}
+
+/// TestUltraOffsets: the ultra levels on matches at the offsets where classic copies change, and
+/// past the largest.
+#[test]
+#[cfg_attr(miri, ignore = "the ultra levels on 64 KiB and more")]
+fn ultra_offsets() {
+    use super::format::MAX_COPY3_OFFSET;
+    let mut rng = Xor64::new(1);
+    for off in [
+        63,
+        64,
+        1024,
+        1025,
+        65599,
+        65600,
+        MAX_COPY3_OFFSET,
+        MAX_COPY3_OFFSET + 1,
+    ] {
+        let mut src: Vec<u8> = (0..off).map(|_| rng.next() as u8).collect();
+        for i in off..off + (64 << 10) {
+            src.push(src[i - off]);
+        }
+        for level in [Level::Ultra, Level::UltraSimd] {
+            let mut enc = Vec::new();
+            encode(&mut enc, &src, level).unwrap();
+            let mut dec = Vec::new();
+            decode(&mut dec, &enc).unwrap();
+            assert!(dec == src, "{level:?} offset {off}: roundtrip mismatch");
+            assert!(
+                !(level == Level::UltraSimd || off <= MAX_COPY3_OFFSET)
+                    || enc.len() <= src.len() - (32 << 10),
+                "{level:?} offset {off}: {} bytes, the match was not taken",
+                enc.len()
+            );
+        }
     }
 }

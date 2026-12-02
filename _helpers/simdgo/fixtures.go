@@ -16,6 +16,13 @@ import (
 // fixtureLevels are Go's int levels: the SIMD levels, then the delta ones (LevelSIMDDelta = 256).
 var fixtureLevels = []int{4, 5, 6, 7, 260, 261, 262}
 
+// ultraFixture reports whether the fixtures have LevelUltraSIMD blocks of input name of size bytes, after those of
+// fixtureLevels: the inputs of up to 64KB, and mixed, the one of more than 1MB, where the parse samples short
+// matches. The ultra parse is slow, more so in the Rust tests' debug builds.
+func ultraFixture(name string, size int) bool {
+	return size <= 64<<10 || strings.HasPrefix(name, "mixed-")
+}
+
 // fixtureNames are the inputs, "kind-size". crates/minlz/tests/simd_fixtures.rs regenerates them from the name.
 func fixtureNames() (names []string) {
 	add := func(kind string, sizes ...int) {
@@ -42,6 +49,7 @@ const manifestHeader = `# SIMD block fixtures of the Go encoder (github.com/mini
 #   cd _helpers/simdgo && go run . fixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/simd.zip
 # Inputs are regenerated from their names, see crates/minlz/tests/simd_fixtures.rs.
 # Blocks of kind simd are in <input>.L<level>.mzb; stored blocks (0, 0, input; 0 if empty) have no file.
+# Level 9, LevelUltraSIMD, follows the others on some inputs.
 # input level insize encsize kind fnv1a64(input)
 `
 
@@ -65,7 +73,11 @@ func fixtures(path string, text []byte) error {
 		}
 		h := fnv.New64a()
 		h.Write(src)
-		for _, level := range fixtureLevels {
+		levels := fixtureLevels
+		if ultraFixture(name, len(src)) {
+			levels = append(levels[:len(levels):len(levels)], minlz.LevelUltraSIMD)
+		}
+		for _, level := range levels {
 			enc, err := minlz.Encode(nil, src, level)
 			if err != nil {
 				return err

@@ -526,7 +526,7 @@ impl<W: Write> Write for Writer<W> {
 }
 
 /// Reports whether a stream written at `level` has SIMD chunks, and so the flag in its
-/// identifier (Go `w.level >= LevelSuperFastSIMD`).
+/// identifier (Go `isSIMDLevel(w.level)`).
 pub(super) fn simd_stream(level: block::Level, uncompressed: bool) -> bool {
     !uncompressed && level.is_simd()
 }

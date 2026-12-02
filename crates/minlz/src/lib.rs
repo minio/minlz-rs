@@ -43,14 +43,15 @@
 //!
 //! # What's here
 //!
-//! * Block codec — encode at four classic levels ([`Level::SuperFast`],
-//!   [`Level::Fastest`], [`Level::Balanced`], [`Level::Smallest`]) or as
-//!   SIMD blocks at the `*Simd` levels, and a safe decoder for both.  See
-//!   [`mod@block`], and [SIMD blocks](block#simd-blocks) for when the SIMD
-//!   levels pay off and who can read them.
+//! * Block codec — encode at five classic levels ([`Level::SuperFast`],
+//!   [`Level::Fastest`], [`Level::Balanced`], [`Level::Smallest`],
+//!   [`Level::Ultra`]) or as SIMD blocks at the `*Simd` levels, and a safe
+//!   decoder for both.  See [`mod@block`], and [SIMD blocks](block#simd-blocks)
+//!   for when the SIMD levels pay off and who can read them.
 //! * SIMD decoding with AVX-512 or AVX2 on x86-64 and NEON on aarch64,
 //!   picked at runtime by CPU feature detection, with portable code
-//!   everywhere else.  The SIMD encoders write the same bytes as Go's.
+//!   everywhere else.  The SIMD encoders and both ultra levels write the
+//!   same bytes as Go's.
 //! * Streaming codec — [`stream::Reader`] / [`stream::Writer`] over any
 //!   [`Read`](std::io::Read) / [`Write`](std::io::Write), with a
 //!   multi-threaded variant ([`stream::MtWriter`],
