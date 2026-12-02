@@ -17,9 +17,9 @@
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Encoder, TABLE_BITS, match_back};
+use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
 use crate::block::load_store::{load8, load32, load64};
-use crate::block::table_pool::{self, U64_18, U64_20};
 
 /// Long hash matches.
 const L_TABLE_BITS: u32 = 20;
@@ -209,11 +209,9 @@ impl<'a> Encoder<'a> {
     /// Parses src like Go's function `encodeBlockBest`, without its size and offset limits, scoring
     /// matches by their estimated size in a SIMD block.
     pub(super) fn encode_block_best(&mut self, src: &'a [u8]) {
-        let mut l_table = table_pool::get(&U64_20);
-        let mut s_table = table_pool::get(&U64_18);
+        let (mut l_table, mut s_table) = encode_l3::get_tables();
         self.parse_best(src, &mut l_table, &mut s_table);
-        table_pool::put(&U64_20, l_table);
-        table_pool::put(&U64_18, s_table);
+        encode_l3::put_tables(l_table, s_table, src);
     }
 
     /// The body of encode_block_best.

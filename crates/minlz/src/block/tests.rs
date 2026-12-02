@@ -36,9 +36,7 @@ fn roundtrip_at(input: &[u8], level: Level) -> Result<(), String> {
 /// Run a round-trip at levels 1-7, as Go's `roundtrip`, and at -1.
 ///
 /// Under miri, L3 and the SIMD levels are skipped: L3's only unsafe code
-/// (`load32`/`load64`) is shared with L1+L2, while the L3 entry zeros 1.25M
-/// `u64`s of thread-local tables on every call — the dominant cost of miri
-/// runs on this crate.  Native builds hit every level.
+/// (`load32`/`load64`) is shared with L1+L2.  Native builds hit every level.
 fn roundtrip(input: &[u8]) -> Result<(), String> {
     let levels: &[Level] = if cfg!(miri) {
         &[Level::SuperFast, Level::Fastest, Level::Balanced]
@@ -531,6 +529,60 @@ fn roundtrip_twain_corpus() {
         let mut dec = Vec::new();
         decode(&mut dec, &enc).unwrap();
         assert_eq!(dec, plain, "level {level:?}");
+    }
+}
+
+/// The Twain corpus repeated to n bytes, each copy XORed with its count, as Go's `expand`.
+fn twain_expanded(n: usize) -> Option<Vec<u8>> {
+    let src = locate_testdata("Mark.Twain-Tom.Sawyer.txt")?;
+    let copies = src.iter().cycle().enumerate().take(n);
+    Some(copies.map(|(i, &b)| b ^ (i / src.len()) as u8).collect())
+}
+
+/// Ports `TestEncodeBestTablesClean` (minio/minlz#119): the Smallest encoders return their
+/// tables clean. `put_tables` zeroes only the slots of the block, and a slot left behind would
+/// change the next block. The pools are per thread, so after an encode they hold its tables.
+#[test]
+#[cfg_attr(miri, ignore = "10 MiB tables and 1 MiB inputs too slow for miri")]
+fn best_tables_clean() {
+    use super::encode_l3::REHASH_MAX as R;
+    use super::table_pool::{self, U64_18, U64_20};
+    let Some(text) = twain_expanded(1 << 20) else {
+        eprintln!("skip: testdata Mark.Twain-Tom.Sawyer.txt not found");
+        return;
+    };
+    for n in [100, 512, 513, 4 << 10, 64 << 10, R, R + 1, 1 << 20] {
+        for level in [Level::Smallest, Level::SmallestSimd] {
+            encode(&mut Vec::new(), &text[text.len() - n..], level).unwrap();
+            let l = U64_20.take().expect("the encoder returns the long table");
+            let s = U64_18.take().expect("the encoder returns the short table");
+            assert!(
+                l.iter().chain(s.iter()).all(|&v| v == 0),
+                "size {n} {level:?}: tables not clean"
+            );
+            table_pool::put(&U64_20, l);
+            table_pool::put(&U64_18, s);
+        }
+    }
+}
+
+/// Ports `TestEncodeBetterLTableClean` (minio/minlz#119): Balanced returns the long table of
+/// blocks up to 64 KiB clean, as in [`best_tables_clean`]. A slot left behind could point past
+/// the end of the next block.
+#[test]
+#[cfg_attr(miri, ignore = "filesystem I/O + 64 KiB input too slow for miri")]
+fn better_l_table_64k_clean() {
+    use super::encode_l2::REHASH_MAX_64K;
+    use super::table_pool::{self, U16_15};
+    let Some(text) = twain_expanded(64 << 10) else {
+        eprintln!("skip: testdata Mark.Twain-Tom.Sawyer.txt not found");
+        return;
+    };
+    for n in [100, REHASH_MAX_64K, REHASH_MAX_64K + 1, 64 << 10] {
+        encode(&mut Vec::new(), &text[text.len() - n..], Level::Balanced).unwrap();
+        let t = U16_15.take().expect("the encoder returns the long table");
+        assert!(t.iter().all(|&v| v == 0), "size {n}: long table not clean");
+        table_pool::put(&U16_15, t);
     }
 }
 

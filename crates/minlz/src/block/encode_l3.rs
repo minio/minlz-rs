@@ -38,6 +38,39 @@ const L_TABLE_SIZE: usize = 1 << L_TABLE_BITS;
 const S_TABLE_BITS: u32 = 18;
 const S_TABLE_SIZE: usize = 1 << S_TABLE_BITS;
 const MAX_SKIP: usize = 64;
+/// The largest block whose table slots put_tables clears one by one, Go's `bestRehashMax`.
+pub(super) const REHASH_MAX: usize = 512 << 10;
+
+/// Returns clean hash tables for the Smallest encoders, Go's `getBestTables`.
+pub(super) fn get_tables() -> (Box<[u64; L_TABLE_SIZE]>, Box<[u64; S_TABLE_SIZE]>) {
+    (
+        table_pool::get_clean(&U64_20),
+        table_pool::get_clean(&U64_18),
+    )
+}
+
+/// Clears the tables that encoded src and returns them to their pools, Go's `putBestTables`.
+/// The encoders only write the slots of positions in src: on small blocks zeroing those is much
+/// faster than clearing 10 MiB.
+pub(super) fn put_tables(
+    mut l: Box<[u64; L_TABLE_SIZE]>,
+    mut s: Box<[u64; S_TABLE_SIZE]>,
+    src: &[u8],
+) {
+    if src.len() <= REHASH_MAX {
+        for i in 0..src.len().saturating_sub(7) {
+            // SAFETY: i + 8 <= src.len().
+            let cv = unsafe { load64(src, i) };
+            l[hash8(cv, L_TABLE_BITS) as usize] = 0;
+            s[hash4(cv, S_TABLE_BITS) as usize] = 0;
+        }
+    } else {
+        l.fill(0);
+        s.fill(0);
+    }
+    table_pool::put(&U64_20, l);
+    table_pool::put(&U64_18, s);
+}
 
 #[inline(always)]
 fn get_cur(x: u64) -> usize {
@@ -72,11 +105,9 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
         return 0;
     }
     // The SIMD Smallest parser shares the tables (Go's encBestLPool and encBestSPool).
-    let mut l_table = table_pool::get(&U64_20);
-    let mut s_table = table_pool::get(&U64_18);
+    let (mut l_table, mut s_table) = get_tables();
     let n = inner(dst, src, &mut l_table, &mut s_table);
-    table_pool::put(&U64_20, l_table);
-    table_pool::put(&U64_18, s_table);
+    put_tables(l_table, s_table, src);
     n
 }
 

@@ -29,13 +29,13 @@ thread_local! {
     pub(super) static U32_14: Cell<Option<Box<[u32; 1 << 14]>>> = const { Cell::new(None) };
     /// Go's `encLPool`.
     pub(super) static U32_17: Cell<Option<Box<[u32; 1 << 17]>>> = const { Cell::new(None) };
-    /// Go's `encLPool64K`.
+    /// Go's `encLPool64K`, kept clean: see `encode_l2::encode_block_64k`.
     pub(super) static U16_15: Cell<Option<Box<[u16; 1 << 15]>>> = const { Cell::new(None) };
     /// Go's `encLPoolSIMD64K`.
     pub(super) static U16_16: Cell<Option<Box<[u16; 1 << 16]>>> = const { Cell::new(None) };
-    /// Go's `encBestLPool`.
+    /// Go's `encBestLPool`, kept clean: see `encode_l3::put_tables`.
     pub(super) static U64_20: Cell<Option<Box<[u64; 1 << 20]>>> = const { Cell::new(None) };
-    /// Go's `encBestSPool`.
+    /// Go's `encBestSPool`, kept clean as `U64_20`.
     pub(super) static U64_18: Cell<Option<Box<[u64; 1 << 18]>>> = const { Cell::new(None) };
 }
 
@@ -51,6 +51,14 @@ pub(super) fn get<E: Copy + Default, const N: usize>(p: &'static Pool<[E; N]>) -
             Err(_) => unreachable!("the vector has N entries"),
         },
     }
+}
+
+/// Returns a table from p without zeroing it, for the pools whose users zero the tables they put
+/// back.
+pub(super) fn get_clean<E: Copy + Default, const N: usize>(
+    p: &'static Pool<[E; N]>,
+) -> Box<[E; N]> {
+    p.take().unwrap_or_else(|| get(p))
 }
 
 /// Returns t to p.
