@@ -75,8 +75,9 @@ pub(crate) const MAX_CHUNKS: usize = 128;
 /// The most literal blocks of a block.
 pub(crate) const MAX_LIT_BLOCKS: usize = 1024;
 pub(crate) const MAX_LEN: usize = 32;
-/// How far the fast loops write past the end of an operation.
-pub(crate) const SLACK: usize = 32;
+/// How far the fast loops write past the end of an operation: the AVX-512 loops for chunks with
+/// many escapes copy 64 bytes at a time.
+pub(crate) const SLACK: usize = 64;
 /// The number of readable bytes after decoded streams and literals.
 pub(crate) const PAD: usize = 64;
 
