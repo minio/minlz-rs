@@ -50,6 +50,9 @@ const L_TABLE_BITS_64K: u32 = 15;
 const L_TABLE_SIZE_64K: usize = 1 << L_TABLE_BITS_64K;
 const S_TABLE_BITS_64K: u32 = 12;
 const S_TABLE_SIZE_64K: usize = 1 << S_TABLE_BITS_64K;
+/// The largest block whose long-table slots encode_block_64k clears one by one, Go's
+/// `betterRehashMax`.
+pub(super) const REHASH_MAX_64K: usize = 512;
 
 /// L2 encoder for inputs > 64 KiB.  Port of `encodeBlockBetterGo`.
 fn encode_block_big(dst: &mut [u8], src: &[u8]) -> usize {
@@ -319,9 +322,20 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
     let s_limit = src.len() - INPUT_MARGIN;
     let dst_limit = src.len() - (src.len() >> 5) - 6;
 
-    let mut l_table = table_pool::get(&U16_15);
+    let mut l_table = table_pool::get_clean(&U16_15);
     let mut s_table = [0u16; S_TABLE_SIZE_64K];
     let n = encode_better_inner_64k(dst, src, s_limit, dst_limit, &mut l_table, &mut s_table);
+    // The table goes back clean, as a slot left behind could point past the end of the next
+    // block. encode_better_inner_64k only writes the slots of positions in src: on small blocks
+    // zeroing those is faster than clearing 64 KiB.
+    if src.len() <= REHASH_MAX_64K {
+        for i in 0..src.len() - 7 {
+            // SAFETY: i + 8 <= src.len().
+            l_table[hash6(unsafe { load64(src, i) }, L_TABLE_BITS_64K) as usize] = 0;
+        }
+    } else {
+        l_table.fill(0);
+    }
     table_pool::put(&U16_15, l_table);
     n
 }
