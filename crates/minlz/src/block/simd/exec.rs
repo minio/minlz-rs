@@ -70,6 +70,17 @@ use super::{MAX_LEN, OFF_TAB};
 #[cfg(any(test, fuzzing))]
 use crate::pivco::kernel::Tier as PivcoTier;
 
+/// How the x86 exec loops handle escaped lengths (Go's generator parameter `simdEsc`): they
+/// branch out of the loop for each escape (Go `simdEscBranch`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) const ESC_BRANCH: u8 = 0;
+/// For chunks without escapes: the loops have no escape checks (Go `simdEscNone`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) const ESC_NONE: u8 = 1;
+/// AVX-512 only, for chunks with many escapes, see [`Tier::many_esc`] (Go `simdEscWide`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) const ESC_WIDE: u8 = 2;
+
 /// The exec loops and stats of a CPU tier: Go's `cpu` flags that `simdExec`, `simdExecFlat`
 /// and the stats dispatch on. A vector tier whose loops aren't built for the target runs the Go
 /// loops, and [`Tier::usable`] reports it unusable so tests don't run them twice.
@@ -85,6 +96,10 @@ pub(crate) enum Tier {
     Avx2,
     /// AVX-512 on x86-64 (Go `cpu.AVX512`).
     Avx512,
+    /// [`Tier::Avx512`] with the kernels for chunks with many escapes on every chunk (Go
+    /// `simdTiers`' avx512esc), see [`Tier::many_esc`].
+    #[allow(dead_code, reason = "only tests and fuzzing run it, as Go's simdTiers")]
+    Avx512Esc,
     /// The per-operation NEON loops on aarch64 (Go `cpu.NEON` without `simdBatchNEON`).
     #[allow(dead_code, reason = "only tests and fuzzing run it, as Go's simdTiers")]
     Neon,
@@ -120,7 +135,7 @@ pub(crate) fn fuzz_tiers(mut f: impl FnMut(Tier, PivcoTier)) {
         let p = match t {
             Tier::Go => PivcoTier::Generic,
             Tier::Avx2 => PivcoTier::Avx2,
-            Tier::Avx512 => PivcoTier::Avx512,
+            Tier::Avx512 | Tier::Avx512Esc => PivcoTier::Avx512,
             Tier::Neon | Tier::NeonBatch => PivcoTier::Neon,
         };
         // The kernels of a tier the CPU lacks run the generic ones. Tests can't check this:
@@ -278,6 +293,7 @@ impl Tier {
             Tier::Go,
             Tier::Avx2,
             Tier::Avx512,
+            Tier::Avx512Esc,
             Tier::Neon,
             Tier::NeonBatch,
         ]
@@ -310,10 +326,24 @@ impl Tier {
         match self {
             Tier::Go => true,
             Tier::Avx2 => crate::cpu::has(crate::cpu::AVX2),
-            Tier::Avx512 => crate::cpu::has(crate::cpu::AVX512),
+            Tier::Avx512 | Tier::Avx512Esc => crate::cpu::has(crate::cpu::AVX512),
             // cpu.rs detects NEON only where exec_neon is built.
             Tier::Neon | Tier::NeonBatch => crate::cpu::has(crate::cpu::NEON),
         }
+    }
+
+    /// Reports whether the AVX-512 kernels for chunks with many escapes run c (Go
+    /// `simdManyEsc`): at least 1/8 of its operations have an escaped length. They save the
+    /// branches of lengths 33 to 64, but their 64-byte copies cost more than that in chunks of
+    /// short operations, which have few escapes. Tests and fuzzing pick the kernels by tier
+    /// instead, as Go's `simdTiers` does with `simdEscKernel`, so both kernels run every chunk:
+    /// [`Tier::Avx512Esc`] always, [`Tier::Avx512`] never.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    fn many_esc(self, c: &Chunk) -> bool {
+        if cfg!(any(test, fuzzing)) {
+            return self == Tier::Avx512Esc;
+        }
+        c.n_esc * 8 >= c.n_tok
     }
 
     /// Runs the first n operations of c (Go `simdExec`). See [`exec_go`].
@@ -334,21 +364,29 @@ impl Tier {
     ) {
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            Tier::Avx512 => {
+            Tier::Avx512 | Tier::Avx512Esc => {
                 use super::exec_avx512::{exec_avx512, exec_delta_avx512};
-                let f: ExecRawFn = if c.delta {
-                    exec_delta_avx512
-                } else {
-                    exec_avx512
+                let f: ExecRawFn = match (self.many_esc(c), c.n_esc == 0, c.delta) {
+                    (true, _, true) => exec_delta_avx512::<ESC_WIDE>,
+                    (true, _, false) => exec_avx512::<ESC_WIDE>,
+                    (false, true, true) => exec_delta_avx512::<ESC_NONE>,
+                    (false, true, false) => exec_avx512::<ESC_NONE>,
+                    (false, false, true) => exec_delta_avx512::<ESC_BRANCH>,
+                    (false, false, false) => exec_avx512::<ESC_BRANCH>,
                 };
                 // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
                 unsafe { exec_raw_vec(f, dst, lits, c, n, st) }
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-            Tier::Avx512 => exec_go(dst, lits, c, n, st),
+            Tier::Avx512 | Tier::Avx512Esc => exec_go(dst, lits, c, n, st),
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx2 => {
-                let f: ExecFn = if c.delta { exec_delta_avx2 } else { exec_avx2 };
+                let f: ExecFn = match (c.n_esc == 0, c.delta) {
+                    (true, true) => exec_delta_avx2::<ESC_NONE>,
+                    (true, false) => exec_avx2::<ESC_NONE>,
+                    (false, true) => exec_delta_avx2::<ESC_BRANCH>,
+                    (false, false) => exec_avx2::<ESC_BRANCH>,
+                };
                 // SAFETY: as for Avx512.
                 unsafe { exec_vec(f, dst, lits, c, n, st) }
             }
@@ -392,24 +430,28 @@ impl Tier {
     ) {
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            Tier::Avx512 => {
+            Tier::Avx512 | Tier::Avx512Esc => {
                 use super::exec_avx512::{exec_flat_avx512, exec_flat_delta_avx512};
-                let f: ExecFlatRawFn = if c.delta {
-                    exec_flat_delta_avx512
-                } else {
-                    exec_flat_avx512
+                let f: ExecFlatRawFn = match (self.many_esc(c), c.n_esc == 0, c.delta) {
+                    (true, _, true) => exec_flat_delta_avx512::<ESC_WIDE>,
+                    (true, _, false) => exec_flat_avx512::<ESC_WIDE>,
+                    (false, true, true) => exec_flat_delta_avx512::<ESC_NONE>,
+                    (false, true, false) => exec_flat_avx512::<ESC_NONE>,
+                    (false, false, true) => exec_flat_delta_avx512::<ESC_BRANCH>,
+                    (false, false, false) => exec_flat_avx512::<ESC_BRANCH>,
                 };
                 // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
                 unsafe { exec_flat_raw_vec(f, dst, lits, c, k0, k, cur, st) }
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-            Tier::Avx512 => exec_flat_go(dst, lits, c, k0, k, cur, st),
+            Tier::Avx512 | Tier::Avx512Esc => exec_flat_go(dst, lits, c, k0, k, cur, st),
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx2 => {
-                let f: ExecFlatFn = if c.delta {
-                    exec_flat_delta_avx2
-                } else {
-                    exec_flat_avx2
+                let f: ExecFlatFn = match (c.n_esc == 0, c.delta) {
+                    (true, true) => exec_flat_delta_avx2::<ESC_NONE>,
+                    (true, false) => exec_flat_avx2::<ESC_NONE>,
+                    (false, true) => exec_flat_delta_avx2::<ESC_BRANCH>,
+                    (false, false) => exec_flat_avx2::<ESC_BRANCH>,
                 };
                 // SAFETY: as in exec.
                 unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }
@@ -442,7 +484,7 @@ impl Tier {
     pub(super) fn tok_stats_asm(self, _tok: &[u8]) -> (usize, usize, usize, usize, usize, bool) {
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            Tier::Avx512 if self.usable() && !_tok.is_empty() => {
+            Tier::Avx512 | Tier::Avx512Esc if self.usable() && !_tok.is_empty() => {
                 // SAFETY: the guard checked the CPU features.
                 let (out, lit, rep, esc, ok) =
                     unsafe { super::exec_avx512::tok_stats_avx512(_tok) };
@@ -458,7 +500,7 @@ impl Tier {
                 let (out, lit, rep, esc, ok) = unsafe { tok_stats_avx2(&_tok[..n]) };
                 (out, lit >> 1, rep, esc >> 2, n, ok)
             }
-            Tier::Avx2 | Tier::Avx512 => (0, 0, 0, 0, 0, true),
+            Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, 0, 0, true),
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _tok.len() & !15;
@@ -477,7 +519,7 @@ impl Tier {
     pub(super) fn ll_stats_asm(self, _ll: &[u8]) -> (usize, usize, usize, bool) {
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            Tier::Avx512 if self.usable() && !_ll.is_empty() => {
+            Tier::Avx512 | Tier::Avx512Esc if self.usable() && !_ll.is_empty() => {
                 // SAFETY: as in tok_stats_asm.
                 let (sum, n_esc, ok) = unsafe { super::exec_avx512::ll_stats_avx512(_ll) };
                 (sum, n_esc, _ll.len(), ok)
@@ -492,7 +534,7 @@ impl Tier {
                 let (sum, n_esc, ok) = unsafe { ll_stats_avx2(&_ll[..n]) };
                 (sum, n_esc, n, ok)
             }
-            Tier::Avx2 | Tier::Avx512 => (0, 0, 0, true),
+            Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, true),
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _ll.len() & !15;
@@ -509,7 +551,7 @@ impl Tier {
     pub(super) fn off_stats_asm(self, _offc: &[u8]) -> (usize, usize, bool) {
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
-            Tier::Avx512 if self.usable() && !_offc.is_empty() => {
+            Tier::Avx512 | Tier::Avx512Esc if self.usable() && !_offc.is_empty() => {
                 // SAFETY: as in tok_stats_asm.
                 let (sum, zeros, ok) = unsafe { super::exec_avx512::off_stats_avx512(_offc) };
                 (sum + zeros - _offc.len(), _offc.len(), ok)
@@ -525,7 +567,7 @@ impl Tier {
                 // Go's sum - n + zeros, ordered so it can't underflow: each byte adds to one.
                 (sum + zeros - n, n, ok)
             }
-            Tier::Avx2 | Tier::Avx512 => (0, 0, true),
+            Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, true),
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _offc.len() & !15;

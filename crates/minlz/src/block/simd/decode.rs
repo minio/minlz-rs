@@ -350,14 +350,14 @@ impl Lits {
             }
             self.n += nv;
         }
-        // The loops read up to 32 bytes past the literals of a chunk.
+        // The loops read up to SLACK bytes past the literals of a chunk.
         self.buf[self.n..self.n + PAD].fill(0);
         Some(())
     }
 
     /// Returns the literals for a chunk that reads literals a to b, and the position of their
     /// first literal (Go `chunkLits`). A run of stored literal blocks is read in place from the
-    /// literal section sec when it holds a to b and sec holds [`PAD`] bytes after them, more than
+    /// literal section sec when it holds a to b and sec holds [`PAD`] bytes after them, at least
     /// the [`SLACK`] bytes the loops read past the literals. Otherwise the stored literals read
     /// are copied to `buf`.
     pub(super) fn chunk_lits<'s>(

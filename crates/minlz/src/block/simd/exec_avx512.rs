@@ -18,13 +18,14 @@
 //!
 //! Every function needs [`AVX512`](crate::cpu::AVX512): AVX-512 F/BW/VL/VBMI/VBMI2, AVX2,
 //! BMI2 and POPCNT. The loops keep the [memory rules](super::exec). Their stream reads are
-//! exact: tokens and raw bits are loaded masked (raw up to `nraw`), and literal lengths and
-//! offset symbols by expand loads, which only read the values they place.
+//! exact: tokens and raw bits are loaded masked (raw up to `nraw`), and literal lengths, offset
+//! symbols and, with [`ESC_WIDE`], escapes by expand loads, which only read the values they place.
 
 use core::arch::asm;
 use core::arch::x86_64::*;
 
 use super::MAX_LEN;
+use super::exec::{ESC_BRANCH, ESC_WIDE};
 
 /// How many operations the loops expand at a time (Go `simdBatch`).
 const BATCH: usize = 64;
@@ -54,11 +55,14 @@ static PERM_TAB: [[u8; 32]; 64] = {
     t
 };
 
-/// The literal lengths and offsets of a batch (Go's stack frame).
+/// The literal lengths and offsets of a batch (Go's stack frame), and with [`ESC_WIDE`] its
+/// literal and match lengths as words instead of the literal lengths.
 #[repr(C, align(64))]
 struct Batch {
     llx: [u8; BATCH],
     offx: [u32; BATCH],
+    llw: [u16; BATCH],
+    mlw: [u16; BATCH],
 }
 
 /// Marks the path that calls it as rare, so LLVM moves it out of the loop as Go's assembly does.
@@ -117,6 +121,99 @@ unsafe fn store32(p: *mut u8, v: __m256i) {
     unsafe { _mm256_storeu_si256(p.cast(), v) }
 }
 
+/// # Safety
+/// p has 64 readable bytes.
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+unsafe fn load64(p: *const u8) -> __m512i {
+    // SAFETY: the caller's.
+    unsafe { _mm512_loadu_si512(p.cast()) }
+}
+
+/// # Safety
+/// p has 64 writable bytes.
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+unsafe fn store64(p: *mut u8, v: __m512i) {
+    // SAFETY: the caller's.
+    unsafe { _mm512_storeu_si512(p.cast(), v) }
+}
+
+/// Copies n bytes, n > 0, from s to p in steps of W bytes, 32 or 64 (Go's `steps`). Each step
+/// loads after the previous store, as matches that overlap their output need.
+///
+/// # Safety
+/// s and p have n bytes rounded up to W, readable and writable.
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+unsafe fn steps<const W: usize>(mut p: *mut u8, mut s: *const u8, n: usize) {
+    let mut k = n.div_ceil(W);
+    loop {
+        // SAFETY: the caller's.
+        unsafe {
+            if W == 64 {
+                store64(p, load64(s));
+            } else {
+                store32(p, load32(s));
+            }
+            (p, s) = (p.add(W), s.add(W));
+        }
+        k -= 1;
+        if k == 0 {
+            break;
+        }
+    }
+}
+
+/// Stores the literal and match lengths of a batch as words in llw and mlw, from its literal
+/// lengths l (0 without literals) and tokens t, and returns the escape cursor after the batch
+/// (Go `simdResolve512`). Escaped lengths (33) add the next escape byte, and an operation's
+/// literal length escape comes before its match escape.
+///
+/// # Safety
+/// esc holds an escape for each literal length of 33 in l and match length code of 33 in t.
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+unsafe fn resolve(
+    l: __m512i,
+    t: __m512i,
+    mut esc: *const u8,
+    llw: &mut [u16; BATCH],
+    mlw: &mut [u16; BATCH],
+) -> *const u8 {
+    let a = _mm512_cmpeq_epi8_mask(l, _mm512_set1_epi8(MAX_LEN as i8 + 1));
+    // Length code 33 is tokens 132 and up.
+    let b = _mm512_cmpge_epu8_mask(t, _mm512_set1_epi8(132u8 as i8));
+    let cff = _mm512_set1_epi16(0xff);
+    // Up to 128 escapes: 32 operations at a time, two escape lanes each. A macro, as LLVM
+    // keeps a loop over the halves, with a select of the half's lengths.
+    macro_rules! half {
+        ($h:literal, $ly:expr, $ty:expr) => {{
+            // Bit 2i is the literal escape of operation 32h+i, bit 2i+1 its match escape.
+            let k = _pdep_u64(a >> (32 * $h), 0x5555555555555555)
+                | _pdep_u64(b >> (32 * $h), 0xaaaaaaaaaaaaaaaa);
+            // SAFETY: k selects the escapes of these operations, the next ones of the run, and
+            // the arrays have 64 words.
+            unsafe {
+                let e = _mm512_mask_expandloadu_epi8(zreg(), k, esc.cast());
+                esc = esc.add(k.count_ones() as usize);
+                let w = _mm512_add_epi16(_mm512_cvtepu8_epi16($ly), _mm512_and_si512(e, cff));
+                _mm512_store_si512(llw.as_mut_ptr().add(32 * $h).cast(), w);
+                let w = _mm512_srli_epi16::<2>(_mm512_cvtepu8_epi16($ty));
+                let w = _mm512_add_epi16(w, _mm512_srli_epi16::<8>(e));
+                _mm512_store_si512(mlw.as_mut_ptr().add(32 * $h).cast(), w);
+            }
+        }};
+    }
+    half!(0, _mm512_castsi512_si256(l), _mm512_castsi512_si256(t));
+    half!(
+        1,
+        _mm512_extracti64x4_epi64::<1>(l),
+        _mm512_extracti64x4_epi64::<1>(t)
+    );
+    esc
+}
+
 /// Copies the bytes of an escaped length 33+e after the first 32 from s to p, in 32-byte steps:
 /// (33+e-32+31)>>5 = (e+32)>>5 of them.
 ///
@@ -159,14 +256,17 @@ unsafe fn pattern(r: usize, dst: *const u8, i: usize) -> __m256i {
 /// length and the resolved offset of each operation, so the copy loop does no stream
 /// bookkeeping. With DELTA, the first 32 literals of each operation are added to their delta
 /// references. With FLAT, the chunk has the no-overlap flag, see
-/// [`exec_flat_go`](super::exec::exec_flat_go), and its offset bits start at bit pos.
+/// [`exec_flat_go`](super::exec::exec_flat_go), and its offset bits start at bit pos. ESC
+/// selects how escaped lengths are handled: [`ESC_BRANCH`], none for chunks without escapes, or
+/// with [`ESC_WIDE`], for chunks with many escapes, the expansion also resolves them, and the
+/// loop copies 64 literals and 64 match bytes at once, so only lengths above 64 branch.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
 #[inline]
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn exec<const DELTA: bool, const FLAT: bool>(
+unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     mut tok: *const u8,
@@ -213,11 +313,16 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
     // Without delta, the expansion raises the offsets, from the tokens of the batch.
     let raise = FLAT && !DELTA;
     let c32 = _mm512_set1_epi32(MAX_LEN as i32);
+    let wide = ESC == ESC_WIDE;
     let mut x = Batch {
         llx: [0; BATCH],
         offx: [0; BATCH],
+        llw: [0; BATCH],
+        mlw: [0; BATCH],
     };
     loop {
+        // The largest offset of the batch, and of the one in effect before it, in each lane.
+        let mut omax = carry;
         let m = (end as usize - tok as usize).min(BATCH);
         let kv = _bzhi_u64(u64::MAX, m as u32);
         // SAFETY: kv selects the next m tokens of the run.
@@ -225,12 +330,16 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
         // The lanes of the batch's operations with literals and with new offsets.
         let k_lit = _mm512_test_epi8_mask(tokv, c2);
         let k_new = _mm512_mask_testn_epi8_mask(kv, tokv, c1);
-        // SAFETY: the expand loads only read the values they place, the next literal lengths
-        // and offset symbols of the run, and the batch's arrays have 64 bytes.
+        // SAFETY: the expand loads only read the values they place, the next literal lengths,
+        // escapes and offset symbols of the run, and the batch's arrays have 64 values.
         let sym = unsafe {
             let l = _mm512_mask_expandloadu_epi8(zreg(), k_lit, ll.cast());
             ll = ll.add(k_lit.count_ones() as usize);
-            _mm512_store_si512(x.llx.as_mut_ptr().cast(), l);
+            if wide {
+                esc = resolve(l, tokv, esc, &mut x.llw, &mut x.mlw);
+            } else {
+                _mm512_store_si512(x.llx.as_mut_ptr().cast(), l);
+            }
             let s = _mm512_mask_expandloadu_epi8(zreg(), k_new, offc.cast());
             offc = offc.add(k_new.count_ones() as usize);
             s
@@ -287,6 +396,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
                 let base = _mm512_ternarylogic_epi32::<0xd8>(_mm512_min_epu32(c8, s), s, c7);
                 w = _mm512_add_epi32(_mm512_sllv_epi32(base, nb), w);
                 let from = _mm512_permutex2var_epi32(w, from, carry);
+                omax = _mm512_max_epu32(from, omax);
                 let o = if raise {
                     // The copy loop uses the offsets raised to min(ml, 32); the carry stays
                     // the repeat offset.
@@ -312,99 +422,184 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
             }
         }
 
+        // Runs the operations of the batch (Go's copyLoop). With check, offsets beyond the
+        // position are clamped to it: in a branch out of the loop, which our encoders never
+        // need, and for delta references with a move.
+        //
         // The operations keep the memory rules: they end SLACK bytes before the end of dst,
-        // each 32-byte store ends at most 32 bytes past its operation, literals are readable
-        // 32 bytes past those they use, the escapes are the run's, and offsets are clamped to
-        // the position, so sources are inside dst.
-        for j in 0..m {
-            // SAFETY: j < m, so this is a token of the run, and literals are readable 32
-            // bytes from the next one.
-            let mut t = unsafe { *tok.add(j) } as usize;
-            let mut lv = unsafe { load32(litp) };
-            if DELTA {
+        // each store ends at most SLACK bytes past its operation (32 bytes without wide),
+        // literals are readable SLACK bytes past those they use, the escapes are the run's, and
+        // offsets are at most the position, so sources are inside dst.
+        macro_rules! delta_ref {
+            ($check:literal) => {{
                 // The references use the offset from before this operation, clamped to the
                 // position.
                 let mut dr = last;
                 if FLAT {
-                    // Raised to 32 first. The position is at least 32, so the references
-                    // don't repeat.
+                    // Raised to 32 first. The position is at least 32, so the references don't
+                    // repeat.
                     dr = dr.max(MAX_LEN);
                 }
-                dr = opaque(dr.min(d));
+                if $check {
+                    dr = opaque(dr.min(d));
+                }
                 let rs = d - dr;
                 // SAFETY: rs is at most d, and the operation's 32 bytes at d are inside dst.
-                let rv = if !FLAT && dr < MAX_LEN {
+                if !FLAT && dr < MAX_LEN {
                     cold();
                     unsafe { pattern(dr, dst, rs) }
                 } else {
                     unsafe { load32(dst.add(rs)) }
-                };
-                lv = _mm256_add_epi8(lv, rv);
-            }
-            // SAFETY: the operation's 32 bytes at d are inside dst.
-            unsafe { store32(dst.add(d), lv) };
-            let mut llv = x.llx[j] as usize;
-            let mut o = x.offx[j] as usize;
-            if llv == MAX_LEN + 1 {
-                cold();
-                // Escaped literal lengths are 33 plus an escape byte; the first 32 literals
-                // are stored.
-                // SAFETY: the run has an escape for each literal length of 33, and the
-                // literals and output of the operation, 33+e bytes, have 32 bytes of slack.
-                let e = unsafe { *esc } as usize;
-                esc = unsafe { esc.add(1) };
-                llv = e + MAX_LEN + 1;
-                unsafe { copy_tail(dst.add(d), litp, e) };
-            }
-            d += llv;
-            // SAFETY: the operation's literals are inside lits.
-            litp = unsafe { litp.add(llv) };
-            if DELTA {
-                last = o;
-            }
-            if FLAT && DELTA {
-                // Without delta, the expansion raised the offset. Encoders only take it with an
-                // escaped match (code 33) at offset 32, which keeps o: escaped matches only raise
-                // it to 32.
-                t >>= 2;
-                if o < t {
-                    cold();
-                    o = if t == MAX_LEN + 1 { o.max(MAX_LEN) } else { t };
                 }
-            }
-            // Matches copy from the offset clamped to the position. Without the barriers, LLVM
-            // turns the flat loops' d - min(o, d) into a saturating subtract, which costs a
-            // register and a zeroing move, and keeps o for the check of long matches instead
-            // of taking d - src, as Go does, which costs a register on the pattern path.
-            o = opaque(o.min(d));
-            let src = opaque(d - o);
-            if !(FLAT && DELTA) {
-                t >>= 2;
-            }
-            // SAFETY: src is at most d, and the match's first 32 bytes at d are inside dst.
-            let v = if !FLAT && o < t {
-                // Taken when the clamped offset is below min(ml, 33). Row 32 is a plain copy.
-                cold();
-                unsafe { pattern(o, dst, src) }
-            } else {
-                unsafe { load32(dst.add(src)) }
+            }};
+        }
+        macro_rules! copy_loop {
+            ($check:literal) => {
+                for j in 0..m {
+                    // With wide, the match length comes from the expansion, and only the raise
+                    // needs the length code.
+                    // SAFETY: j < m, so this is a token of the run.
+                    let mut t = if !wide || FLAT && DELTA {
+                        unsafe { *tok.add(j) as usize }
+                    } else {
+                        0
+                    };
+                    // SAFETY (both): literals are readable SLACK bytes from the next one, and
+                    // the operation's SLACK bytes at d are inside dst.
+                    if wide {
+                        let mut lv = unsafe { load64(litp) };
+                        if DELTA {
+                            // The 32-byte references leave the upper half 0, so only the first
+                            // 32 literals add.
+                            lv = _mm512_add_epi8(lv, _mm512_zextsi256_si512(delta_ref!($check)));
+                        }
+                        unsafe { store64(dst.add(d), lv) };
+                    } else {
+                        let mut lv = unsafe { load32(litp) };
+                        if DELTA {
+                            lv = _mm256_add_epi8(lv, delta_ref!($check));
+                        }
+                        unsafe { store32(dst.add(d), lv) };
+                    }
+                    let mut llv = if wide {
+                        x.llw[j] as usize
+                    } else {
+                        x.llx[j] as usize
+                    };
+                    let mut o = x.offx[j] as usize;
+                    if wide {
+                        if llv > 64 {
+                            cold();
+                            // SAFETY: the literals and output of the operation, llv bytes,
+                            // have SLACK bytes of slack.
+                            unsafe { steps::<64>(dst.add(d + 64), litp.add(64), llv - 64) };
+                        }
+                    } else if ESC == ESC_BRANCH && llv == MAX_LEN + 1 {
+                        cold();
+                        // Escaped literal lengths are 33 plus an escape byte; the first 32
+                        // literals are stored.
+                        // SAFETY: the run has an escape for each literal length of 33, and the
+                        // literals and output of the operation, 33+e bytes, have 32 bytes of
+                        // slack.
+                        let e = unsafe { *esc } as usize;
+                        esc = unsafe { esc.add(1) };
+                        llv = e + MAX_LEN + 1;
+                        unsafe { copy_tail(dst.add(d), litp, e) };
+                    }
+                    d += llv;
+                    // SAFETY: the operation's literals are inside lits.
+                    litp = unsafe { litp.add(llv) };
+                    if DELTA {
+                        last = o;
+                    }
+                    if FLAT && DELTA {
+                        // Without delta, the expansion raised the offset. Encoders only take it
+                        // with an escaped match (code 33) at offset 32, which keeps o: escaped
+                        // matches only raise it to 32.
+                        t >>= 2;
+                        if o < t {
+                            cold();
+                            o = if t == MAX_LEN + 1 { o.max(MAX_LEN) } else { t };
+                        }
+                    }
+                    if $check && o > d {
+                        // Matches copy from the offset clamped to the position.
+                        cold();
+                        o = d;
+                    }
+                    // Without the barrier, LLVM keeps o for the check of long matches instead of
+                    // taking d - src, as Go does, which costs a register on the pattern path.
+                    let src = opaque(d - o);
+                    if wide {
+                        // Opaque, or LLVM compares the word and zero-extends it twice.
+                        t = opaque(x.mlw[j] as usize);
+                        // SAFETY: src is at most d, the match's t bytes from d have SLACK bytes
+                        // of slack, and copies from src end before d + SLACK.
+                        if o < t {
+                            cold();
+                            // Offsets below the length: up to 32 bytes from the pattern table,
+                            // longer in 32-byte steps.
+                            if !FLAT && t <= MAX_LEN {
+                                unsafe { store32(dst.add(d), pattern(o, dst, src)) };
+                            } else {
+                                // Matches longer than 32 bytes need an offset of at least 32.
+                                if !FLAT && o < MAX_LEN {
+                                    st[3] = 1;
+                                }
+                                unsafe { steps::<32>(dst.add(d), dst.add(src), t) };
+                            }
+                        } else {
+                            // One 64-byte copy when the offset is at least the length: the
+                            // source bytes it needs are all written.
+                            unsafe { store64(dst.add(d), load64(dst.add(src))) };
+                            if t > 64 {
+                                cold();
+                                unsafe { steps::<64>(dst.add(d + 64), dst.add(src + 64), t - 64) };
+                            }
+                        }
+                    } else {
+                        if !(FLAT && DELTA) {
+                            t >>= 2;
+                        }
+                        // SAFETY: src is at most d, and the match's first 32 bytes at d are
+                        // inside dst.
+                        let v = if !FLAT && o < t {
+                            // Taken when the offset is below min(ml, 33). Row 32 is a plain
+                            // copy.
+                            cold();
+                            unsafe { pattern(o, dst, src) }
+                        } else {
+                            unsafe { load32(dst.add(src)) }
+                        };
+                        unsafe { store32(dst.add(d), v) };
+                        if ESC == ESC_BRANCH && t == MAX_LEN + 1 {
+                            cold();
+                            // Matches longer than 32 bytes need an offset of at least 32.
+                            if !FLAT && d - src < MAX_LEN {
+                                st[3] = 1;
+                            }
+                            // SAFETY: the run has an escape for each match length code of 33,
+                            // and the match, 33+e bytes from d, has 32 bytes of slack; src is
+                            // before d.
+                            let e = unsafe { *esc } as usize;
+                            esc = unsafe { esc.add(1) };
+                            unsafe { copy_tail(dst.add(d), dst.add(src), e) };
+                            // Added here, so the loop adds the length code without a merge.
+                            d += e;
+                        }
+                    }
+                    d += t;
+                }
             };
-            unsafe { store32(dst.add(d), v) };
-            if t == MAX_LEN + 1 {
-                cold();
-                // Matches longer than 32 bytes need an offset of at least 32.
-                if !FLAT && d - src < MAX_LEN {
-                    st[3] = 1;
-                }
-                // SAFETY: the run has an escape for each match length code of 33, and the
-                // match, 33+e bytes from d, has 32 bytes of slack; src is before d.
-                let e = unsafe { *esc } as usize;
-                esc = unsafe { esc.add(1) };
-                unsafe { copy_tail(dst.add(d), dst.add(src), e) };
-                // Added here, so the loop adds the length code without a merge.
-                d += e;
-            }
-            d += t;
+        }
+        // Positions only grow, so when neither the offsets of the batch nor the one in effect
+        // before it are beyond the position at its start, no operation of the batch clamps,
+        // and it runs without the checks. Valid encoders never need the clamp, so outside the
+        // start of a block this is the common case.
+        if _mm512_reduce_max_epu32(omax) as usize <= d {
+            copy_loop!(false);
+        } else {
+            copy_loop!(true);
         }
         // SAFETY: the batch's m tokens are the run's.
         tok = unsafe { tok.add(m) };
@@ -421,13 +616,14 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
     };
 }
 
-/// Runs the first n operations of a chunk (Go `simdExecAVX512`).
+/// Runs the first n operations of a chunk (Go `simdExecAVX512`, and `simdExecAVX512NoEsc` and
+/// `simdExecAVX512Esc` with [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
 ///
 /// # Safety
 /// As for [`ExecRawFn`](super::exec::ExecRawFn).
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_avx512(
+pub(super) unsafe fn exec_avx512<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -440,16 +636,18 @@ pub(super) unsafe fn exec_avx512(
     st: &mut [usize; 4],
 ) {
     // SAFETY: the caller's.
-    unsafe { exec::<false, false>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
+    unsafe { exec::<false, false, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
 }
 
-/// Runs the first n operations of a chunk with delta literals (Go `simdExecDeltaAVX512`).
+/// Runs the first n operations of a chunk with delta literals (Go `simdExecDeltaAVX512`, and
+/// `simdExecDeltaAVX512NoEsc` and `simdExecDeltaAVX512Esc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
 ///
 /// # Safety
 /// As for [`ExecRawFn`](super::exec::ExecRawFn).
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_delta_avx512(
+pub(super) unsafe fn exec_delta_avx512<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -462,17 +660,19 @@ pub(super) unsafe fn exec_delta_avx512(
     st: &mut [usize; 4],
 ) {
     // SAFETY: the caller's.
-    unsafe { exec::<true, false>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
+    unsafe { exec::<true, false, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag, from bit pos of raw (Go
-/// `simdExecFlatAVX512`). The operations start at position 32 or later.
+/// `simdExecFlatAVX512`, and `simdExecFlatAVX512NoEsc` and `simdExecFlatAVX512Esc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]). The operations start at position 32
+/// or later.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_flat_avx512(
+pub(super) unsafe fn exec_flat_avx512<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -486,17 +686,19 @@ pub(super) unsafe fn exec_flat_avx512(
     st: &mut [usize; 4],
 ) {
     // SAFETY: the caller's.
-    unsafe { exec::<false, true>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
+    unsafe { exec::<false, true, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag and delta literals, from
-/// bit pos of raw (Go `simdExecFlatDeltaAVX512`). The operations start at position 32 or later.
+/// bit pos of raw (Go `simdExecFlatDeltaAVX512`, and `simdExecFlatDeltaAVX512NoEsc` and
+/// `simdExecFlatDeltaAVX512Esc` with [`ESC_NONE`](super::exec::ESC_NONE) and [`ESC_WIDE`]).
+/// The operations start at position 32 or later.
 ///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_flat_delta_avx512(
+pub(super) unsafe fn exec_flat_delta_avx512<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -510,7 +712,7 @@ pub(super) unsafe fn exec_flat_delta_avx512(
     st: &mut [usize; 4],
 ) {
     // SAFETY: the caller's.
-    unsafe { exec::<true, true>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
+    unsafe { exec::<true, true, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
 }
 
 /// Runs f on the bytes of b, which is not empty, in steps of 64 with the lanes past its end 0,
@@ -610,7 +812,7 @@ pub(super) unsafe fn off_stats_avx512(b: &[u8]) -> (usize, usize, bool) {
 mod tests {
     use super::*;
     use crate::block::simd::decode::Chunk;
-    use crate::block::simd::exec::{ExecFlatRawFn, exec_flat_go, exec_go};
+    use crate::block::simd::exec::{ESC_NONE, ExecFlatRawFn, exec_flat_go, exec_go};
     use crate::block::simd::{OFF_TAB, PAD, SLACK};
     use crate::guard::Buffer;
 
@@ -637,6 +839,8 @@ mod tests {
             let (delta, flat) = (i & 1 != 0, i & 2 != 0);
             // Wide chunks: mostly new offsets with 20 raw bits.
             let wide = i % 3 == 1;
+            // Chunks without escapes run loops without escape checks.
+            let no_esc = i % 7 == 3;
             let d0 = MAX_LEN + rng(5000);
             let (l0, mut last) = (rng(1000), 1 + rng(1 << 24));
             let mut v: [Vec<u8>; 5] = Default::default();
@@ -653,7 +857,10 @@ mod tests {
                     t &= !1;
                 }
                 if t & 2 != 0 {
-                    let n = 1 + rng(MAX_LEN + 1);
+                    let mut n = 1 + rng(MAX_LEN + 1);
+                    if no_esc {
+                        n = n.min(MAX_LEN);
+                    }
                     v[1].push(n as u8);
                     d += n;
                     if n > MAX_LEN {
@@ -676,6 +883,9 @@ mod tests {
                     }
                 }
                 let mut ml = rng(MAX_LEN + 2);
+                if no_esc {
+                    ml = ml.min(MAX_LEN);
+                }
                 let r = if flat { last.max(MAX_LEN) } else { last }.min(d);
                 if ml > MAX_LEN && r < MAX_LEN {
                     ml = MAX_LEN;
@@ -697,7 +907,7 @@ mod tests {
             for b in &mut want[..d0] {
                 *b = rng(256) as u8;
             }
-            let mut got = want.clone();
+            let got = want.clone();
             let n = v[0].len();
             let st0 = [d0, l0, rng(1 << 24) + 1, 0];
             let pad: Vec<Vec<u8>> = v.iter().map(|s| [&s[..], &[0; PAD]].concat()).collect();
@@ -728,43 +938,56 @@ mod tests {
                     g.as_ptr()
                 })
                 .collect();
-            let f: ExecFlatRawFn = match (delta, flat) {
-                // SAFETY (both): as for the call below; pos is 0.
-                (false, false) => |a, b, c, d, e, f, g, h, i, _, k| unsafe {
-                    exec_avx512(a, b, c, d, e, f, g, h, i, k)
-                },
-                (true, false) => |a, b, c, d, e, f, g, h, i, _, k| unsafe {
-                    exec_delta_avx512(a, b, c, d, e, f, g, h, i, k)
-                },
-                (false, true) => exec_flat_avx512,
-                (true, true) => exec_flat_delta_avx512,
-            };
-            let mut sg = st0;
-            if k0 > 0 {
-                exec_flat_go(&mut got, &lits, &c, 0, k0, [0; 4], &mut sg);
+            let mut fs = vec![
+                ("branch", kernel::<ESC_BRANCH>(delta, flat)),
+                ("wide", kernel::<ESC_WIDE>(delta, flat)),
+            ];
+            if v[3].is_empty() {
+                fs.push(("none", kernel::<ESC_NONE>(delta, flat)));
             }
-            // SAFETY: the CPU has AVX512; the streams hold exactly the values of the n
-            // operations, k0 and cur are stream positions inside them, raw holds their bits,
-            // got and lits have SLACK bytes past them.
-            unsafe {
-                f(
-                    got.as_mut_ptr(),
-                    lits.as_ptr(),
-                    p[0].add(k0),
-                    p[1].add(cur[0]),
-                    p[2].add(cur[1]),
-                    p[4],
-                    v[4].len(),
-                    p[3].add(cur[2]),
-                    n - k0,
-                    cur[3],
-                    &mut sg,
-                )
-            };
-            assert!(
-                sw == sg && want[..sw[0]] == got[..sw[0]],
-                "case {i} (delta {delta}, flat {flat}, operations {k0} to {n}): state {sg:?}, want {sw:?}"
-            );
+            for (name, f) in fs {
+                let (mut got, mut sg) = (got.clone(), st0);
+                if k0 > 0 {
+                    exec_flat_go(&mut got, &lits, &c, 0, k0, [0; 4], &mut sg);
+                }
+                // SAFETY: the CPU has AVX512; the streams hold exactly the values of the n
+                // operations, k0 and cur are stream positions inside them, raw holds their
+                // bits, got and lits have SLACK bytes past them.
+                unsafe {
+                    f(
+                        got.as_mut_ptr(),
+                        lits.as_ptr(),
+                        p[0].add(k0),
+                        p[1].add(cur[0]),
+                        p[2].add(cur[1]),
+                        p[4],
+                        v[4].len(),
+                        p[3].add(cur[2]),
+                        n - k0,
+                        cur[3],
+                        &mut sg,
+                    )
+                };
+                assert!(
+                    sw == sg && want[..sw[0]] == got[..sw[0]],
+                    "case {i} {name} (delta {delta}, flat {flat}, operations {k0} to {n}): state {sg:?}, want {sw:?}"
+                );
+            }
+        }
+    }
+
+    /// The loop of delta and flat with escape handling E, as an [`ExecFlatRawFn`].
+    fn kernel<const E: u8>(delta: bool, flat: bool) -> ExecFlatRawFn {
+        match (delta, flat) {
+            // SAFETY (both): as for the caller's call; pos is 0.
+            (false, false) => |a, b, c, d, e, f, g, h, i, _, k| unsafe {
+                exec_avx512::<E>(a, b, c, d, e, f, g, h, i, k)
+            },
+            (true, false) => |a, b, c, d, e, f, g, h, i, _, k| unsafe {
+                exec_delta_avx512::<E>(a, b, c, d, e, f, g, h, i, k)
+            },
+            (false, true) => exec_flat_avx512::<E>,
+            (true, true) => exec_flat_delta_avx512::<E>,
         }
     }
 }

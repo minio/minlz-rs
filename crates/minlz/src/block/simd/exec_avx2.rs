@@ -23,12 +23,15 @@
 //! the decoder rejects before running a chunk, cannot index past it.
 //!
 //! The hot paths have Go's instruction counts (53, 62, 53 and 62 instructions per operation for
-//! the plain, delta, flat and flat delta loops; Go 53, 62, 53, 63). [`pin`] and [`cold`] get
+//! the plain, delta, flat and flat delta loops; Go 53, 62, 53, 63), and without escape checks
+//! 50, 58, 50 and 59 (Go 49, 58, 49, 59: the plain and flat loops copy the repeat offset once
+//! more, where LLVM inverts the CMOV that selects it). [`pin`] and [`cold`] get
 //! LLVM there: without them it sinks cursor updates, folds indexes into pointers and lays the
 //! escape paths inside the loop, which cost 5-10% against Go.
 
 use core::arch::{asm, x86_64::*};
 
+use super::exec::ESC_BRANCH;
 use super::{MAX_LEN, OFF_TAB};
 
 /// Rows of 32 bytes, indexed by min(offset, 32) (Go `simdPatternTable`).
@@ -150,11 +153,12 @@ unsafe fn escape(s: *const u8, o: *mut u8, escp: *mut *const u8) -> usize {
 /// Runs the first n operations of a chunk, see [`exec_go`](super::exec::exec_go)
 /// (Go `genSIMDExec`). With DELTA, the first 32 literals of each operation are added to their
 /// delta references. With FLAT, the chunk has the no-overlap flag, see
-/// [`exec_flat_go`](super::exec::exec_flat_go), and its offset bits start at bit pos.
+/// [`exec_flat_go`](super::exec::exec_flat_go), and its offset bits start at bit pos. ESC selects
+/// how escaped lengths are handled: [`ESC_BRANCH`], or none for chunks without escapes.
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn exec<const DELTA: bool, const FLAT: bool>(
+unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     mut tok: *const u8,
@@ -206,7 +210,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
             let f = (t >> 1) & 1;
             let mut llv = *ll as usize & f.wrapping_neg();
             ll = pin_ptr(ll.add(f));
-            if llv == MAX_LEN + 1 {
+            if ESC == ESC_BRANCH && llv == MAX_LEN + 1 {
                 cold();
                 llv = escape(litp, dst.add(d), escp);
             }
@@ -241,7 +245,12 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
                     ml
                 };
             }
-            let r = r.min(d);
+            if r > d {
+                // Offsets beyond the position clamp to it, in a branch out of the loop: valid,
+                // but our encoders never emit them.
+                cold();
+                r = d;
+            }
             // Pinned, so the error check below stays d - src, as Go's, and the pattern path may
             // overwrite r (LLVM otherwise keeps r and spills).
             let src = if FLAT { d - r } else { pin(d - r) };
@@ -252,7 +261,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
             } else {
                 store(dst.add(d), load(dst.add(src)));
             }
-            if ml == MAX_LEN + 1 {
+            if ESC == ESC_BRANCH && ml == MAX_LEN + 1 {
                 cold();
                 // Matches longer than 32 bytes need an offset of at least 32.
                 if !FLAT && d - src < MAX_LEN {
@@ -269,15 +278,16 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool>(
     st[2] = last;
 }
 
-/// Runs the first n operations of a chunk (Go `simdExecAVX2`). st holds the output position,
-/// the literal position, the repeat offset and an error flag.
+/// Runs the first n operations of a chunk (Go `simdExecAVX2`, and `simdExecAVX2NoEsc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE)). st holds the output position, the literal position,
+/// the repeat offset and an error flag.
 ///
 /// # Safety
 ///
 /// As for [`ExecFn`](super::exec::ExecFn).
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_avx2(
+pub(super) unsafe fn exec_avx2<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -289,18 +299,19 @@ pub(super) unsafe fn exec_avx2(
     st: &mut [usize; 4],
 ) {
     // SAFETY: as for this function.
-    unsafe { exec::<false, false>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
+    unsafe { exec::<false, false, ESC>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
 }
 
-/// Runs the first n operations of a chunk with delta literals (Go `simdExecDeltaAVX2`).
-/// st holds the output position, the literal position, the repeat offset and an error flag.
+/// Runs the first n operations of a chunk with delta literals (Go `simdExecDeltaAVX2`, and
+/// `simdExecDeltaAVX2NoEsc` with [`ESC_NONE`](super::exec::ESC_NONE)). st holds the output
+/// position, the literal position, the repeat offset and an error flag.
 ///
 /// # Safety
 ///
 /// As for [`ExecFn`](super::exec::ExecFn).
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_delta_avx2(
+pub(super) unsafe fn exec_delta_avx2<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -312,19 +323,20 @@ pub(super) unsafe fn exec_delta_avx2(
     st: &mut [usize; 4],
 ) {
     // SAFETY: as for this function.
-    unsafe { exec::<true, false>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
+    unsafe { exec::<true, false, ESC>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag, from bit pos of raw
-/// (Go `simdExecFlatAVX2`). Their operations must start at position 32 or later. st holds
-/// the output position, the literal position, the repeat offset and an error flag.
+/// (Go `simdExecFlatAVX2`, and `simdExecFlatAVX2NoEsc` with [`ESC_NONE`](super::exec::ESC_NONE)).
+/// Their operations must start at position 32 or later. st holds the output position, the
+/// literal position, the repeat offset and an error flag.
 ///
 /// # Safety
 ///
 /// As for [`ExecFlatFn`](super::exec::ExecFlatFn).
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_flat_avx2(
+pub(super) unsafe fn exec_flat_avx2<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -337,11 +349,12 @@ pub(super) unsafe fn exec_flat_avx2(
     st: &mut [usize; 4],
 ) {
     // SAFETY: as for this function.
-    unsafe { exec::<false, true>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
+    unsafe { exec::<false, true, ESC>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
 }
 
 /// Runs the first n operations of a chunk with the no-overlap flag and delta literals, from
-/// bit pos of raw (Go `simdExecFlatDeltaAVX2`). Their operations must start at position 32
+/// bit pos of raw (Go `simdExecFlatDeltaAVX2`, and `simdExecFlatDeltaAVX2NoEsc` with
+/// [`ESC_NONE`](super::exec::ESC_NONE)). Their operations must start at position 32
 /// or later. st holds the output position, the literal position, the repeat offset and an
 /// error flag.
 ///
@@ -350,7 +363,7 @@ pub(super) unsafe fn exec_flat_avx2(
 /// As for [`ExecFlatFn`](super::exec::ExecFlatFn).
 #[target_feature(enable = "avx2,bmi2")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn exec_flat_delta_avx2(
+pub(super) unsafe fn exec_flat_delta_avx2<const ESC: u8>(
     dst: *mut u8,
     lits: *const u8,
     tok: *const u8,
@@ -363,7 +376,7 @@ pub(super) unsafe fn exec_flat_delta_avx2(
     st: &mut [usize; 4],
 ) {
     // SAFETY: as for this function.
-    unsafe { exec::<true, true>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
+    unsafe { exec::<true, true, ESC>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
 }
 
 #[inline]
