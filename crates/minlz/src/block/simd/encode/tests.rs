@@ -18,8 +18,10 @@
 //! asm parser tiers (simdEncTiers) have no Rust counterpart.
 
 use super::super::parse_better::better_max_off;
+use super::super::parse_ultra::{parse_simd, sample_short, try_fallback};
 use super::super::{STORED, rvarint, simd_header};
 use super::*;
+use crate::block::encode_ultra::{MAX_PRICE, Match, Opt, Parser, Stats, rep_after};
 use crate::block::format::get_uvarint;
 use crate::block::{
     Level, append_encoded, decode, decoded_len, encode, max_encoded_len, try_encode,
@@ -27,11 +29,12 @@ use crate::block::{
 use crate::reference::{SimdWalker, decode_simd_block_strict, walk_simd_block};
 
 /// Go's simdLevels.
-const LEVELS: [i32; 7] = [
+const LEVELS: [i32; 8] = [
     LEVEL_SUPER_FAST,
     LEVEL_FASTEST,
     LEVEL_BALANCED,
     LEVEL_SMALLEST,
+    LEVEL_ULTRA,
     LEVEL_SUPER_FAST | LEVEL_DELTA,
     LEVEL_FASTEST | LEVEL_DELTA,
     LEVEL_BALANCED | LEVEL_DELTA,
@@ -154,6 +157,15 @@ fn level(l: i32) -> Level {
     Level::try_from(l).unwrap()
 }
 
+/// Returns src, or its first 64 KiB for LevelUltraSIMD, which is too slow for larger inputs in
+/// these tests (Go's `simdTestCut`, with `-short`).
+fn cut(src: &[u8], l: i32) -> &[u8] {
+    if l == LEVEL_ULTRA {
+        return &src[..src.len().min(64 << 10)];
+    }
+    src
+}
+
 fn encode_level(src: &[u8], l: i32) -> Vec<u8> {
     let mut dst = Vec::new();
     encode(&mut dst, src, level(l)).unwrap();
@@ -255,8 +267,9 @@ fn test_stats(b: &[u8], modes: &mut [[usize; 8]; LITS + 1], flags: &mut [usize; 
     }
 }
 
-/// Every level round-trips short inputs, from just over MIN_SAVING bytes. The other encoder tests
-/// skip Miri, so this is what checks the parsers' unchecked loads there.
+/// Every level round-trips short inputs, from just over MIN_SAVING bytes, and so does LevelUltra,
+/// whose parser LevelUltraSIMD shares. The other encoder tests skip Miri, so this is what checks
+/// the parsers' unchecked loads there.
 #[test]
 fn simd_encode_short() {
     let mut src = [
@@ -267,7 +280,12 @@ fn simd_encode_short() {
     .concat();
     src.extend_from_within(100..900);
     for n in [MIN_SAVING + 1, MIN_SAVING + 9, 700, src.len()] {
-        for l in LEVELS {
+        for l in LEVELS.into_iter().chain([8]) {
+            // Under Miri, the ultra levels take one size, for the code around their parser:
+            // ultra_match_to_end checks the parser, whose Miri time grows with the input.
+            if cfg!(miri) && (l == 8 || l == LEVEL_ULTRA) && n != 700 {
+                continue;
+            }
             let b = encode_level(&src[..n], l);
             assert!(
                 decode_block(&b).unwrap() == src[..n],
@@ -358,9 +376,10 @@ fn simd_encode() {
     let mut flags = [0; 2];
     for (name, src) in &inputs {
         for l in LEVELS {
+            let src = cut(src, l);
             let enc = encode_level(src, l);
             assert!(
-                decode_block(&enc).as_ref() == Ok(src),
+                decode_block(&enc).as_deref() == Ok(src),
                 "{name} level {l}: roundtrip mismatch"
             );
             if !is_simd(&enc) {
@@ -398,7 +417,7 @@ fn simd_encode() {
 #[test]
 fn level_ints() {
     for l in -2..=300 {
-        let valid = matches!(l, -1 | 1..=7 | 260..=262);
+        let valid = matches!(l, -1 | 1..=9 | 260..=262);
         match Level::try_from(l) {
             Ok(v) => assert!(valid && i32::from(v) == l, "level {l}"),
             Err(e) => assert!(!valid && e == crate::Error::InvalidLevel, "level {l}"),
@@ -541,7 +560,7 @@ fn simd_encode_max_lit_blocks() {
     let mut split = LitSplit::default();
     let mut start = 0;
     for &end in &e.s.switches {
-        split.split(&src[start..end], start);
+        split.split(&src[start..end], start, TABLE_BITS);
         start = end;
     }
     assert!(
@@ -575,7 +594,7 @@ fn simd_lit_blocks_max() {
             }));
             ends.push(lits.len());
         }
-        let cuts = split.lit_blocks(true, [&lits, &lits], &ends);
+        let cuts = split.lit_blocks(true, [&lits, &lits], &ends, TABLE_BITS);
         assert!(
             cuts.len() - 1 == want
                 && ends.iter().all(|e| cuts.contains(e))
@@ -604,9 +623,10 @@ fn simd_encode_ops() {
     ];
     for (i, src) in inputs.iter().enumerate() {
         for l in LEVELS {
+            let src = cut(src, l);
             let enc = encode_level(src, l);
             assert!(
-                decode_block(&enc).as_ref() == Ok(src),
+                decode_block(&enc).as_deref() == Ok(src),
                 "input {i} level {l}"
             );
         }
@@ -645,12 +665,13 @@ fn simd_encode_no_overlap() {
         };
         for (i, src) in inputs.iter().enumerate() {
             for l in LEVELS {
+                let src = cut(src, l);
                 let enc = encode_knobs(src, l, k);
                 if !is_simd(&enc) {
                     continue;
                 }
                 let id = format!("knobs {no_overlap} {long_runs} input {i} level {l}");
-                assert!(decode_simd_block_strict(&enc).as_ref() == Ok(src), "{id}");
+                assert!(decode_simd_block_strict(&enc).as_deref() == Ok(src), "{id}");
                 chunk_flags(&enc, |f| {
                     assert!(
                         f & 2 != 0 || !no_overlap,
@@ -944,6 +965,7 @@ fn simd_encode_parse() {
     let text = rng.text(1 << 20);
     for input in [&src[..64 << 10], &src[..], &text[..]] {
         for l in LEVELS {
+            let input = cut(input, l);
             let mut block = vec![0; max_encoded_len(input.len()).unwrap()];
             let mut e = Encoder::new(&mut block[1..]);
             e.parse(input, l);
@@ -1166,10 +1188,10 @@ fn simd_encode_huge() {
 /// `buildMaxOffsetBoundary` inputs and, with `MINLZ_TESTDATA`, `enc_regressions.zip` and
 /// `fuzz/FuzzEncodingBlocks`. Tom Sawyer is added; Go's bench files are left out, as
 /// `simd_encode` runs them. Every level encodes from a source against either guard page, as the
-/// parsers read ahead and extend matches back, within `max_encoded_len`; SIMD blocks decode on
-/// every exec tier into a `dst` holding garbage, and with the strict reference decoder.
-/// `decoded_len` agrees, as Go's `FuzzDecodeBlock` checks on its seeds, SIMD blocks of the same
-/// inputs.
+/// parsers read ahead and extend matches back, within `max_encoded_len`, the ultra levels inputs
+/// of up to 64 KiB, as in Go with `-short`; SIMD blocks decode on every exec tier into a `dst`
+/// holding garbage, and with the strict reference decoder. `decoded_len` agrees, as Go's
+/// `FuzzDecodeBlock` checks on its seeds, SIMD blocks of the same inputs.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn fuzz_encoding_blocks_seeded() {
@@ -1183,7 +1205,10 @@ fn fuzz_encoding_blocks_seeded() {
         let mut g = crate::guard::Buffer::new(data.len()).unwrap();
         let src = g.slice(data.len(), data.len() & 1 == 0);
         src.copy_from_slice(data);
-        for l in [1, 2, 3].into_iter().chain(LEVELS) {
+        for l in [1, 2, 3, 8].into_iter().chain(LEVELS) {
+            if (l == 8 || l == LEVEL_ULTRA) && data.len() > 64 << 10 {
+                continue;
+            }
             let what = format!("{} bytes, level {l}", data.len());
             let enc = encode_level(src, l);
             assert!(enc.len() <= max_encoded_len(data.len()).unwrap(), "{what}");
@@ -1213,7 +1238,7 @@ fn simd_encode_random_stored() {
     for size in [100, 1000, 10000, 100000, 1000000] {
         let src = rng.random(size);
         let want = [&[0, 0], &src[..]].concat();
-        for l in [4, 5, 6, 7, 260, 261, 262] {
+        for l in LEVELS {
             assert!(encode_level(&src, l) == want, "{size} level {l}");
         }
     }
@@ -1449,4 +1474,231 @@ fn simd_encode_literals_stored() {
             );
         }
     }
+}
+
+/// TestUltraSIMDOps: LevelUltraSIMD fits an 8 MiB block of an operation every 3 bytes in the chunks
+/// of a block, without the fallback to LevelSmallestSIMD, and never parses a repeat of less than 4
+/// bytes without literals: a block has room for operations of 3 bytes on average. Debug builds
+/// take Go's `-short` size.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_simd_ops() {
+    let mut rng = Rng(1);
+    // Matches of 35 bytes, which run on for 8 bytes into a longer match. The parser can take 32
+    // bytes, then the next 3 at the same offset to reach the longer match, but not as a repeat
+    // without literals.
+    let mut split = Vec::new();
+    while split.len() < 512 << 10 {
+        let far = rng.random(64);
+        let k = 40 + rng.intn(40);
+        let pad = rng.random(k);
+        split.extend_from_slice(&far);
+        split.extend_from_slice(&pad);
+        split.extend_from_within(split.len() - 35..);
+        split.extend_from_slice(&far[..8]);
+        let k = 1 + rng.intn(8);
+        let r = rng.random(k);
+        split.extend_from_slice(&far);
+        split.extend_from_slice(&r);
+    }
+    for b in split.chunks(64 << 10) {
+        for short in [false, true] {
+            let mut u = Parser::new();
+            parse_simd(&mut u, b, short);
+            let mut rep = 1;
+            for q in &u.seqs {
+                let (off, ml) = (q.off as usize, q.ml as usize);
+                assert!(
+                    q.ll > 0 || off != rep || ml >= 4,
+                    "short {short}: repeat of {ml} bytes without literals"
+                );
+                rep = rep_after(off, ml);
+            }
+        }
+    }
+    let n = if cfg!(debug_assertions) {
+        256 << 10
+    } else {
+        crate::MAX_BLOCK_SIZE
+    };
+    // A literal, then 2 bytes at the repeat offset 3.
+    let src: Vec<u8> = (0..n)
+        .map(|i| match i % 3 {
+            0 => rng.next() as u8,
+            r => r as u8,
+        })
+        .collect();
+    let mut block = vec![0; max_encoded_len(n).unwrap()];
+    let mut e = Encoder::new(&mut block[1..]);
+    e.parse(&src, LEVEL_ULTRA);
+    let (size, chunks) = (e.finish(), e.chunks);
+    let got = decode_simd_block_strict(&block[..size + 1]);
+    assert!(
+        size > 0 && got.as_ref() == Ok(&src),
+        "block of {size} bytes in {chunks} chunks: {:?}",
+        got.err()
+    );
+}
+
+/// TestUltraStreamCounts: the statistics of a LevelUltraSIMD parse count the values that the
+/// emitters write to the operation streams, which its prices and its choice of stored streams
+/// assume.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_stream_counts() {
+    let src = &test_parse_input(&mut Rng(1))[..64 << 10];
+    let mut u = Parser::new();
+    parse_simd(&mut u, src, false);
+    let mut first = Stats::new();
+    first.init(src);
+    let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+    let mut e = Encoder::new(&mut block[1..]);
+    e.reset(src, 0, 0);
+    e.emit_ultra(src, &u.seqs);
+    assert_eq!(e.chunks, 0, "more than one chunk");
+    let s = &e.s;
+    let streams: [(&[u8], &[u32], &[u32]); 4] = [
+        (&s.tok[..e.n_tok], &u.st.tok, &first.tok),
+        (&s.ll[..e.n_ll], &u.st.ll, &first.ll),
+        (&s.offc[..e.n_offc], &u.st.off, &first.off),
+        (&s.esc[..e.n_esc], &u.st.esc, &first.esc),
+    ];
+    for (k, (vals, cur, prev)) in streams.into_iter().enumerate() {
+        let mut h = [0; 256];
+        for &v in vals {
+            h[v as usize] += 1;
+        }
+        for v in 0..cur.len() {
+            assert_eq!(
+                cur[v] - prev[v],
+                h[v],
+                "stream {k} value {v}: counted, emitted"
+            );
+        }
+    }
+    assert!(
+        e.n_esc > 0 && e.n_offc > 0,
+        "no escapes ({}) or offsets ({}) to compare",
+        e.n_esc,
+        e.n_offc
+    );
+}
+
+/// TestUltraMatchToEnd parses blocks that end in a run which also occurs shortly before, so the
+/// 3-byte hash and the tree both find a match to the end of the block. Under Miri, it checks the
+/// unchecked loads of the 3-byte hash, which simd_encode_short doesn't reach.
+#[test]
+fn ultra_match_to_end() {
+    let mut rng = Rng(1);
+    let runs: &[usize] = if cfg!(miri) {
+        &[9, 300]
+    } else {
+        &[9, 16, 100, 300]
+    };
+    for &run in runs {
+        let mut src = rng.random(3000 + 2 * run);
+        src[1000..1000 + run].fill(0);
+        let n = src.len();
+        src[n - run..].fill(0);
+        for short in [false, true] {
+            let mut u = Parser::new();
+            parse_simd(&mut u, &src, short);
+            let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
+            assert!(
+                covered <= n,
+                "run {run} short {short}: sequences cover {covered} of {n} bytes"
+            );
+        }
+    }
+}
+
+/// TestUltraShortRepeats: the short parse doesn't price a match at the repeat offset of less than
+/// 4 bytes without literals: the 3-byte hash can find one right after a match.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_short_repeats() {
+    let src = Rng(1).random(4096);
+    let mut u = Parser::new();
+    parse_simd(&mut u, &src, true);
+    const REP: usize = 100;
+    u.opt[0] = Opt {
+        rep: REP as u32,
+        ..Opt::default()
+    };
+    for pos in 1..=3 {
+        u.opt[pos] = Opt {
+            price: MAX_PRICE,
+            litlen: pos as u32,
+            ..Opt::default()
+        };
+    }
+    u.ms = vec![Match { off: REP, len: 3 }];
+    let r0 = u.rep_for(REP, 0);
+    u.relax(0, 3, r0);
+    assert_eq!(
+        u.opt[3].mlen, 0,
+        "priced a repeat of {} bytes without literals",
+        u.opt[3].mlen
+    );
+}
+
+/// TestUltraShortMatches: LevelUltraSIMD takes short matches on a block of 16-bit samples, which
+/// gain from them, and it decodes.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_short_matches() {
+    let mut rng = Rng(1);
+    let mut src = vec![0; (1 << 20) + (64 << 10)];
+    let mut v = 30000i32;
+    for s in src.chunks_mut(2) {
+        v += rng.intn(33) as i32 - 16;
+        s.copy_from_slice(&(v as u16).to_le_bytes());
+    }
+    let (_, short) = sample_short(Scratch::new(), &src);
+    assert!(short, "the samples did not take short matches");
+    let enc = encode_level(&src, LEVEL_ULTRA);
+    assert!(decode_block(&enc) == Ok(src), "roundtrip mismatch");
+}
+
+/// TestUltraFallbackGate: when blocks of more than 1 MiB try the fallback, and that
+/// LevelUltraSIMD still takes it on hex of random bytes, where Smallest's parse is about 7%
+/// smaller.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_fallback_gate() {
+    let mut rng = Rng(1);
+    let hex: Vec<u8> = (0..2 << 20)
+        .map(|_| b"0123456789abcdef"[rng.intn(16)])
+        .collect();
+    // The order-0 entropy of hex is 4 bits a byte.
+    let h0 = hex.len() / 2;
+    let mut s = Scratch::new();
+    for (src, n, want) in [
+        (&hex[..1 << 20], h0 / 4, true),
+        (&hex[..(1 << 20) + 1], h0 / 4, false),
+        (&hex[..], 0, true),
+        (&hex[..], h0, true),
+        (&hex[..], h0 * 8 / 10, false),
+        (&hex[..], hex.len() / 32 - 1, true),
+    ] {
+        assert_eq!(
+            try_fallback(&mut s.c, src, n),
+            want,
+            "{} bytes encoded to {n}",
+            src.len()
+        );
+    }
+    let (ultra, smallest) = (
+        encode_level(&hex, LEVEL_ULTRA),
+        encode_level(&hex, LEVEL_SMALLEST),
+    );
+    // The fallback keeps Ultra's free tables, which can pick other tables than Smallest:
+    // practically never larger.
+    assert!(
+        ultra.len() <= smallest.len() + smallest.len() / 1000,
+        "LevelUltraSIMD {} bytes, LevelSmallestSIMD {}",
+        ultra.len(),
+        smallest.len()
+    );
+    assert!(decode_block(&ultra) == Ok(hex), "roundtrip mismatch");
 }

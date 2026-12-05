@@ -13,11 +13,11 @@
 // limitations under the License.
 
 //! Go's `FuzzEncodingBlocks`: encode arbitrary bytes (up to `MAX_BLOCK_SIZE`) at every level,
-//! classic and SIMD, and decode them back. A SIMD block must decode on every exec tier and with
-//! the strict reference decoder, and no block may exceed `max_encoded_len`. As in Go, decode
-//! outputs are filled with garbage first; `encode` zeroes its own, and
-//! `encode_chunk_body_reuses_dirty_buffer` covers the encoders on dirty buffers. Each output has
-//! exactly the capacity its coder asks for, so ASan flags writes past it.
+//! classic and SIMD, the slow ultra levels up to [`ULTRA_MAX`], and decode them back. A SIMD
+//! block must decode on every exec tier and with the strict reference decoder, and no block may
+//! exceed `max_encoded_len`. As in Go, decode outputs are filled with garbage first; `encode`
+//! zeroes its own, and `encode_chunk_body_reuses_dirty_buffer` covers the encoders on dirty
+//! buffers. Each output has exactly the capacity its coder asks for, so ASan flags writes past it.
 //!
 //! Seeds: raw inputs, see `RUNBOOK.md` §1.
 //!
@@ -31,19 +31,25 @@ use libfuzzer_sys::fuzz_target;
 use minlz::reference::decode_simd_block_strict;
 use minlz::{Level, encode, max_encoded_len};
 
-const LEVELS: [Level; 11] = [
+const LEVELS: [Level; 13] = [
     Level::SuperFast,
     Level::Fastest,
     Level::Balanced,
     Level::Smallest,
+    Level::Ultra,
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
     Level::SmallestSimd,
+    Level::UltraSimd,
     Level::SuperFastSimdDelta,
     Level::FastestSimdDelta,
     Level::BalancedSimdDelta,
 ];
+
+/// The largest input of the ultra levels, Go's with `-short`: they encode a few MB/s, and much
+/// slower under ASan.
+const ULTRA_MAX: usize = 64 << 10;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > minlz::MAX_BLOCK_SIZE {
@@ -55,6 +61,9 @@ fuzz_target!(|data: &[u8]| {
     // Both decoders write exactly the output, so this never grows.
     let mut dec = Vec::with_capacity(data.len());
     for level in LEVELS {
+        if matches!(level, Level::Ultra | Level::UltraSimd) && data.len() > ULTRA_MAX {
+            continue;
+        }
         encode(&mut enc, data, level).expect("encode");
         assert!(
             enc.len() <= mel,

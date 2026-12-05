@@ -40,8 +40,9 @@ mod parse_best;
 mod parse_better;
 mod parse_block;
 mod parse_fast;
+mod parse_ultra;
 
-pub(crate) use encode::encode_block_simd;
+pub(crate) use encode::{MAX_LONG, encode_block_simd};
 
 /// Decodes block, a SIMD block from its flags byte that decodes to size bytes, into dst from
 /// start, keeping `dst[..start]`, which is all dst keeps on error.

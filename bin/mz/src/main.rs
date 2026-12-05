@@ -48,6 +48,10 @@ If no subcommand is given, the input filename's extension decides:
 Options (compress):
   -1, -2, -3          Level shortcut (fastest / balanced / smallest), SIMD
                       unless --classic.  Default: -2.
+  --ultra             Compress the most, about 20 times slower than -3, up to
+                      75 times on very compressible data.  Needs about 180 MB
+                      of memory per thread with 8 MiB blocks, 125 MB with
+                      --classic.  SIMD unless --classic.
   --level N           Same, explicit (1, 2 or 3).
   -xfast              Compress fastest, with a major compression loss.
                       SIMD unless --classic.
@@ -57,7 +61,8 @@ Options (compress):
                       can read.  Without it, SIMD blocks are written, which
                       need a decoder for MinLZ format specification v1.1.
   --simd.delta        Store SIMD literals as deltas, mainly for binary data.
-                      Not with --classic, -0 or -3, which decides itself.
+                      Not with --classic, -0, -3 or --ultra, which decide
+                      themselves.
   --block-size N      Max block size (default 8M).  Units: K, M, G accepted.
   --pad N             Pad total output to a multiple of N bytes.
   --block             Single-block mode (.mzb).  Loads entire input into memory.

@@ -111,13 +111,17 @@ fn counter_counts() {
     assert!(ALLOCS.with(Cell::get) > before);
 }
 
-/// TestSIMDEncodeAllocs, also at 64 KB, where the parsers have other tables.
+/// TestSIMDEncodeAllocs, also at 64 KB, where the parsers have other tables. LevelUltraSIMD only
+/// at 64 KB, as in Go.
 #[test]
 fn simd_encode_allocs() {
     let src = text();
     let mut dst = Vec::new();
     for n in [64 << 10, src.len()] {
-        for l in [4, 5, 6, 7, 260, 261, 262] {
+        for l in [4, 5, 6, 7, 9, 260, 261, 262] {
+            if l == 9 && n > 64 << 10 {
+                continue;
+            }
             let level = Level::try_from(l).unwrap();
             check_allocs(&format!("size {n} level {l}"), || {
                 encode(&mut dst, &src[..n], level).unwrap();
