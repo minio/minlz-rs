@@ -139,10 +139,13 @@ fn block_offset_tail() {
     );
     let n = payload.len();
     let nl = |i: usize| i + payload[i..].iter().position(|&b| b == b'\n').unwrap() + 1;
+    assert!(!payload[n - 10..].contains(&b'\n'));
     for (args, want) in [
         (&["d", "-c", "--offset=1000"][..], &payload[1000..]),
         (&["d", "-c", "--offset=1000+nl"], &payload[nl(1000)..]),
         (&["d", "-c", "--tail=1000"], &payload[n - 1000..]),
+        // No newline follows: +nl keeps everything, as in Go.
+        (&["d", "-c", "--tail=10+nl"], &payload[n - 10..]),
         (
             &["d", "-c", "--offset=1000", "--tail=500"],
             &payload[1000..1500],
@@ -325,6 +328,7 @@ const LEVEL_FLAGS: &[(&[&str], minlz::Level)] = {
         (&["-1"], FastestSimd),
         (&["-2"], BalancedSimd),
         (&["-3"], SmallestSimd),
+        (&["--ultra"], UltraSimd),
         (&["-xfast", "--simd.delta"], SuperFastSimdDelta),
         (&["-1", "--simd.delta"], FastestSimdDelta),
         (&["--simd.delta"], BalancedSimdDelta),
@@ -332,6 +336,7 @@ const LEVEL_FLAGS: &[(&[&str], minlz::Level)] = {
         (&["-1", "--classic"], Fastest),
         (&["--classic"], Balanced),
         (&["-3", "--classic"], Smallest),
+        (&["--ultra", "--classic"], Ultra),
     ]
 };
 
@@ -394,6 +399,7 @@ fn simd_flag_conflicts_fail() {
         &["--simd.delta", "--classic"][..],
         &["--simd.delta", "-0"],
         &["--simd.delta", "-3"],
+        &["--simd.delta", "--ultra"],
     ] {
         let out = Command::new(mz_bin())
             .args([&["c", "-c", "-q"], flags, &["-"]].concat())
@@ -424,7 +430,8 @@ fn cpu_toggles() {
 /// Cross-impl: Rust mz and a Go `cmd/mz` of the simd-blocks branch (`MINLZ_GO_CMD`) decode
 /// each other's streams (one thread, 64 KiB blocks) and blocks, by default (SIMD) and with
 /// `--classic`. Once Rust writes SIMD chunks at a level, its output equals Go's. Classic
-/// output is not compared: it matches Go only when Go is built with `-tags=noasm`.
+/// output is compared only at `--ultra`, which has no assembly parser: at the other levels it
+/// matches Go only when Go is built with `-tags=noasm`.
 #[test]
 fn go_mz_cross() {
     let Some(go) = std::env::var_os("MINLZ_GO_CMD").map(PathBuf::from) else {
@@ -472,6 +479,10 @@ fn go_mz_cross() {
             }
             let (rust, gos) = (fs::read(&rust).unwrap(), fs::read(&gos).unwrap());
             if flags.contains(&"--classic") {
+                assert!(
+                    !flags.contains(&"--ultra") || rust == gos,
+                    "{flags:?} block={block}: Rust output differs from Go's"
+                );
                 continue;
             }
             let rust_simd = if block {

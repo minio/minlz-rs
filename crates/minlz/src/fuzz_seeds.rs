@@ -194,6 +194,10 @@ fn write_fuzz_seeds() {
             .into_iter()
             .filter_map(|b| simd_seed(b)),
         );
+        // As Go's FuzzDecodeSIMD, the slow LevelUltraSIMD only of inputs up to 64 KiB.
+        if b.len() <= 64 << 10 {
+            simd.extend(simd_seed(&enc(Level::UltraSimd)));
+        }
         dec.extend([bal, bal_simd, small_simd]);
         let w = || WriterBuilder::new().block_size(8 << 10);
         for s in [

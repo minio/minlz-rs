@@ -121,8 +121,9 @@ fn decompress_stream_seek(input: &Path, opts: &Options) -> io::Result<()> {
     })?;
     let (start, limit) = seek_range(opts, total);
     rs.seek(SeekFrom::Start(start))?;
-    if opts.tail_next_nl {
-        advance_past_newline(&mut rs)?;
+    // Go keeps everything from start when no newline follows it.
+    if opts.tail_next_nl && !advance_past_newline(&mut rs)? {
+        rs.seek(SeekFrom::Start(start))?;
     }
 
     let start_t = Instant::now();
@@ -264,10 +265,11 @@ fn decompress_block(input: &Path, opts: &Options) -> io::Result<()> {
     let (off, n) = seek_range(opts, dec.len() as u64);
     let mut out = &dec[off.min(dec.len() as u64) as usize..];
     if opts.tail_next_nl {
+        // As streams do, keep everything when no newline follows.
         out = out
             .iter()
             .position(|&b| b == b'\n')
-            .map_or(&[], |i| &out[i + 1..]);
+            .map_or(out, |i| &out[i + 1..]);
     }
     let out = &out[..out.len().min(n as usize)];
     if !opts.verify {
@@ -321,15 +323,15 @@ fn dest_path(input: &Path, opts: &Options) -> io::Result<PathBuf> {
 /// Consume bytes from `r` until just past the next `\n`, so that
 /// subsequent reads start at a line boundary.  Used by the `+nl` suffix
 /// on `--tail` / `--offset` (matches Go `cmd/mz/decompress.go:392-398`
-/// and `:423-437`).
-fn advance_past_newline<R: Read>(r: &mut R) -> io::Result<()> {
+/// and `:423-437`).  Returns false if `r` ended without one.
+fn advance_past_newline<R: Read>(r: &mut R) -> io::Result<bool> {
     let mut byte = [0u8; 1];
     loop {
         match r.read(&mut byte)? {
-            0 => return Ok(()), // EOF: nothing more to align.
+            0 => return Ok(false),
             _ => {
                 if byte[0] == b'\n' {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
