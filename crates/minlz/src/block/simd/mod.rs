@@ -81,6 +81,8 @@ pub(crate) const MAX_LEN: usize = 32;
 pub(crate) const SLACK: usize = 64;
 /// The number of readable bytes after decoded streams and literals.
 pub(crate) const PAD: usize = 64;
+// The loops read literals up to SLACK bytes past their end, and only PAD keeps that readable.
+const _: () = assert!(PAD >= SLACK);
 
 // Streams, in chunk order, then the literals. DELTA is only a class layout, used by literals.
 pub(crate) const TOK: usize = 0;
