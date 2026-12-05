@@ -20,6 +20,7 @@
 
 use std::cell::Cell;
 
+use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
@@ -33,6 +34,7 @@ pub(crate) const LEVEL_SUPER_FAST: i32 = 4;
 pub(crate) const LEVEL_FASTEST: i32 = 5;
 pub(crate) const LEVEL_BALANCED: i32 = 6;
 pub(crate) const LEVEL_SMALLEST: i32 = 7;
+pub(crate) const LEVEL_ULTRA: i32 = 9;
 /// Go's `LevelSIMDDelta`, the flag of delta literals.
 pub(crate) const LEVEL_DELTA: i32 = 256;
 
@@ -42,7 +44,7 @@ pub(super) const CHUNK_OPS: usize = 1024 << CHUNK_LIMIT;
 /// A power of 2 that holds the raw offset bits of a chunk, at most 20 per operation.
 const RAW_SIZE: usize = 1 << 17;
 /// The longest literal run or match of an operation, with an escape.
-pub(super) const MAX_LONG: usize = MAX_LEN + 1 + 255;
+pub(crate) const MAX_LONG: usize = MAX_LEN + 1 + 255;
 /// Estimates the overhead of a pivco block.
 pub(super) const BLOCK_BITS: usize = 32 * 8;
 /// The overhead SuperFast and Fastest assume. They store more small streams,
@@ -106,7 +108,7 @@ pub(super) struct Table {
     lens: [u8; 256],
     /// CODE_LENS, CLASS_LENS or DELTA_LENS.
     mode: usize,
-    n: usize,
+    pub(super) n: usize,
     b: [u8; 128],
 }
 
@@ -123,12 +125,12 @@ impl Default for Table {
 }
 
 /// What put codes with.
-struct Coder {
+pub(super) struct Coder {
     pv: pivco::Encoder,
     cur: Box<[Table; LITS + 1]>,
     have: [bool; LITS + 1],
     tmp: Box<[Table; 2]>,
-    hist: Box<[u64; 256]>,
+    pub(super) hist: Box<[u64; 256]>,
     sample: Box<[u8; 4096]>,
 }
 
@@ -159,7 +161,7 @@ pub(super) struct Scratch {
     lit_recs: Vec<u8>,
     chunk_recs: Vec<u8>,
     split: LitSplit,
-    c: Coder,
+    pub(super) c: Coder,
 }
 
 impl Scratch {
@@ -257,7 +259,7 @@ pub(crate) struct Encoder<'a> {
     /// flag. The flag keeps the offsets of longer matches, which are at least 32.
     overlap: bool,
 
-    s: Box<Scratch>,
+    pub(super) s: Box<Scratch>,
     src: &'a [u8],
     chunks: usize,
     /// The literals after the last operation, which finish adds to the literals once the block
@@ -271,6 +273,11 @@ pub(crate) struct Encoder<'a> {
     chunk_lits: usize,
     /// Chooses the literal block splits by size.
     split_lits: bool,
+    /// free_tables costs new tables only their size, without TABLE_BITS: LevelUltraSIMD doesn't
+    /// trade size for decode time. The fallback parse of LevelUltraSIMD has it too.
+    pub(super) free_tables: bool,
+    /// ultra_long makes LevelUltraSIMD parse without short matches, see parse_simd.
+    pub(super) ultra_long: bool,
     /// When set, makes put build one table at most: code lengths for at least fast_code values,
     /// else class lengths. Building tables dominates the encoding of small blocks.
     fast_code: usize,
@@ -311,10 +318,16 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
     if src.len() <= MIN_SAVING {
         return 0;
     }
-    let mut e = Encoder::with_scratch(dst, ENCODERS.take().unwrap_or_else(Scratch::new));
-    e.parse(src, level);
-    let n = e.finish();
-    ENCODERS.set(Some(e.s));
+    let s = ENCODERS.take().unwrap_or_else(Scratch::new);
+    let (s, n) = if level == LEVEL_ULTRA {
+        parse_ultra::encode(dst, src, s)
+    } else {
+        let mut e = Encoder::with_scratch(dst, s);
+        e.parse(src, level);
+        let n = e.finish();
+        (e.s, n)
+    };
+    ENCODERS.set(Some(s));
     n
 }
 
@@ -389,6 +402,8 @@ impl<'a> Encoder<'a> {
             op_lits: 0,
             chunk_lits: 0,
             split_lits: false,
+            free_tables: false,
+            ultra_long: false,
             fast_code: 0,
             lit_save: 0,
             delta_div: 0,
@@ -411,7 +426,7 @@ impl<'a> Encoder<'a> {
     pub(crate) fn parse(&mut self, src: &'a [u8], level: i32) {
         assert!(src.len() > MIN_SAVING);
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
-        self.split_lits = level == LEVEL_SMALLEST;
+        self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
         (self.fast_code, self.lit_save) = (0, 0);
         (self.no_overlap, self.budget) = (self.knobs.no_overlap, false);
         match level & !LEVEL_DELTA {
@@ -443,6 +458,10 @@ impl<'a> Encoder<'a> {
                 } else {
                     self.encode_block_better(src);
                 }
+            }
+            LEVEL_ULTRA => {
+                self.reset(src, 256, 0);
+                self.encode_block_ultra(src);
             }
             _ => {
                 self.reset(src, 256, 0);
@@ -824,6 +843,7 @@ impl<'a> Encoder<'a> {
         }
         // A block that is already too large fails, so don't code more.
         if self.out.fits(self.s.chunk_recs.len()) {
+            let tb = self.table_bits();
             let mut flags = 0;
             if !self.overlap && (self.delta_div >= 0 || !self.delta_short) {
                 flags = 2;
@@ -835,10 +855,10 @@ impl<'a> Encoder<'a> {
             let (rec, size) = (s.chunk_recs.len(), self.out.n + s.chunk_recs.len());
             let (out, recs, fc) = (&mut self.out, &mut s.chunk_recs, self.fast_code);
             recs.push(flags);
-            s.c.put(out, recs, TOK, &s.tok[..self.n_tok], fc, 0);
-            s.c.put(out, recs, LL, &s.ll[..self.n_ll], fc, 0);
-            s.c.put(out, recs, OFFC, &s.offc[..self.n_offc], fc, 0);
-            s.c.put(out, recs, ESC, &s.esc[..self.n_esc], fc, 0);
+            s.c.put(out, recs, TOK, &s.tok[..self.n_tok], fc, 0, tb);
+            s.c.put(out, recs, LL, &s.ll[..self.n_ll], fc, 0, tb);
+            s.c.put(out, recs, OFFC, &s.offc[..self.n_offc], fc, 0, tb);
+            s.c.put(out, recs, ESC, &s.esc[..self.n_esc], fc, 0, tb);
             if out.room() < self.n_raw {
                 out.limit = -1;
             } else {
@@ -870,6 +890,7 @@ impl<'a> Encoder<'a> {
         if self.delta_div <= 0 && !self.lits_fit(room) {
             return 0;
         }
+        let tb = self.table_bits();
         let (s, tail) = (&mut *self.s, self.tail);
         s.buf[self.n_lits..self.n_lits + tail.len()].copy_from_slice(tail);
         self.n_lits += tail.len();
@@ -887,7 +908,7 @@ impl<'a> Encoder<'a> {
         }
         s.switches.push(self.n_lits);
         let lits = [&s.buf[..], &s.buf[self.dlits..]];
-        let cuts = s.split.lit_blocks(self.split_lits, lits, &s.switches);
+        let cuts = s.split.lit_blocks(self.split_lits, lits, &s.switches, tb);
         let mut i = 0;
         for c in cuts.windows(2) {
             // Blocks don't span runs.
@@ -907,6 +928,7 @@ impl<'a> Encoder<'a> {
                 v,
                 self.fast_code,
                 self.lit_save,
+                tb,
             );
             if !self.out.fits(s.lit_recs.len()) {
                 return 0;
@@ -924,6 +946,11 @@ impl<'a> Encoder<'a> {
     /// Returns the estimated size of lits in bits, for the parsers.
     pub(super) fn lit_bits(&mut self, lits: &[u8]) -> usize {
         self.s.c.lit_bits(lits)
+    }
+
+    /// Returns what a new table costs on top of its size.
+    pub(super) fn table_bits(&self) -> usize {
+        if self.free_tables { 0 } else { TABLE_BITS }
     }
 
     /// Reports whether the literals, with the tail, can fit in room bytes.
@@ -961,14 +988,21 @@ impl LitSplit {
     /// Returns the boundaries of the literal blocks of the runs that end at ends, from 0. Run i
     /// holds `lits[i & 1]` from the end of run i-1. With split_lits, the blocks are on LIT_SEG
     /// boundaries of each run, chosen for the smallest estimated size. Otherwise, or if that
-    /// takes more than MAX_LIT_BLOCKS blocks, the blocks of each run are equal.
-    fn lit_blocks(&mut self, split_lits: bool, lits: [&[u8]; 2], ends: &[usize]) -> &[usize] {
+    /// takes more than MAX_LIT_BLOCKS blocks, the blocks of each run are equal. A new table costs
+    /// table_bits on top of its size.
+    fn lit_blocks(
+        &mut self,
+        split_lits: bool,
+        lits: [&[u8]; 2],
+        ends: &[usize],
+        table_bits: usize,
+    ) -> &[usize] {
         self.cuts.clear();
         self.cuts.push(0);
         if split_lits {
             let mut start = 0;
             for (i, &end) in ends.iter().enumerate() {
-                self.split(&lits[i & 1][start..end], start);
+                self.split(&lits[i & 1][start..end], start, table_bits);
                 start = end;
             }
             // A run of n literals takes up to ceil(n/LIT_SEG) blocks, so runs that end in
@@ -996,7 +1030,7 @@ impl LitSplit {
 
     /// Adds the ends of the literal blocks of lits, which start at start, on LIT_SEG boundaries
     /// chosen for the smallest estimated size.
-    fn split(&mut self, lits: &[u8], start: usize) {
+    fn split(&mut self, lits: &[u8], start: usize, table_bits: usize) {
         let n = lits.len().div_ceil(LIT_SEG);
         self.segs.clear();
         self.segs.resize(n, [0; 256]);
@@ -1019,7 +1053,8 @@ impl LitSplit {
                     *v += f as u64;
                 }
                 // An entry is about 3 bytes.
-                let c = cost[j] + 3 * 8 + lit_bits(&h, (i * LIT_SEG).min(lits.len()) - j * LIT_SEG);
+                let n = (i * LIT_SEG).min(lits.len()) - j * LIT_SEG;
+                let c = cost[j] + 3 * 8 + lit_bits(&h, n, table_bits);
                 if c < cost[i] {
                     (cost[i], from[i]) = (c, j);
                 }
@@ -1036,10 +1071,10 @@ impl LitSplit {
 }
 
 /// Estimates the size in bits of a literal block of n values with histogram h: stored, or its
-/// entropy plus the overhead of a block with a new table of about 16 bytes. The entropy is cheaper
-/// than building the tables, which would dominate the encoding of literal-heavy data. Go's
-/// `simdLitBits`.
-fn lit_bits(h: &[u64; 256], n: usize) -> usize {
+/// entropy plus the overhead of a block with a new table of about 16 bytes, which costs
+/// table_bits more. The entropy is cheaper than building the tables, which would dominate the
+/// encoding of literal-heavy data. Go's `simdLitBits`.
+fn lit_bits(h: &[u64; 256], n: usize, table_bits: usize) -> usize {
     if n < MIN_CODED {
         return 8 * n;
     }
@@ -1050,7 +1085,7 @@ fn lit_bits(h: &[u64; 256], n: usize) -> usize {
             e -= (f as usize * log2(f)) as isize;
         }
     }
-    (8 * n).min((e >> 8).max(0) as usize + BLOCK_BITS + TABLE_BITS + 16 * 8)
+    (8 * n).min((e >> 8).max(0) as usize + BLOCK_BITS + table_bits + 16 * 8)
 }
 
 /// Returns a lower bound of the entropy in bits of the counts h of n values (Go's
@@ -1074,7 +1109,7 @@ fn log2(x: u64) -> usize {
 
 impl Coder {
     /// histogram sets hist[..syms] to the counts of v, whose values are below syms.
-    fn histogram(&mut self, v: &[u8], syms: usize) {
+    pub(super) fn histogram(&mut self, v: &[u8], syms: usize) {
         self.hist[..syms].fill(0);
         self.pv.histogram(&mut self.hist, v);
     }
@@ -1114,12 +1149,14 @@ impl Coder {
     }
 
     /// put appends the values v of stream k to out, and their entry to recs. k is DELTA for delta
-    /// literals. It takes the smallest of storing v, the current table and new tables for v.
+    /// literals. It takes the smallest of storing v, the current table and new tables for v,
+    /// which cost table_bits on top of their size.
     /// With lit_save, literals are stored unless coding them saves more than that part of their
     /// size (see Encoder::lit_save).
     /// With fast_code, it takes the current table when that is smaller than storing,
     /// and otherwise only tries one new table.
     /// If v doesn't fit, the block fails.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
         out: &mut Out,
@@ -1128,6 +1165,7 @@ impl Coder {
         v: &[u8],
         fast_code: usize,
         lit_save: u32,
+        table_bits: usize,
     ) {
         let layout = k;
         let k = k.min(LITS);
@@ -1154,7 +1192,7 @@ impl Coder {
                 // No prefix code codes v in fewer bits than its entropy, so new tables that can't
                 // win with that aren't built. The entropy is at most MAX_ENTROPY per value, so it
                 // is only computed when it can stop a table.
-                let mut low = TABLE_BITS + block_bits;
+                let mut low = table_bits + block_bits;
                 if low < best_bits
                     && best_bits
                         <= low + ((v.len() * MAX_ENTROPY[k] + 255) >> 8) + 8 * CODE_BYTES[k]
@@ -1164,7 +1202,7 @@ impl Coder {
                 if v.len() >= fast_code && low + 8 * CODE_BYTES[k] < best_bits {
                     let t = &mut self.tmp[0];
                     t.set_code(k, &self.hist);
-                    let extra = TABLE_BITS + 8 * t.n + block_bits;
+                    let extra = table_bits + 8 * t.n + block_bits;
                     if take(t, &self.hist, syms, extra, &mut best_bits) {
                         best = Some(Pick::Tmp(0));
                     }
@@ -1174,7 +1212,7 @@ impl Coder {
                 {
                     let t = &mut self.tmp[1];
                     t.set_class(layout, &self.hist, syms);
-                    let extra = TABLE_BITS + 8 * t.n + block_bits;
+                    let extra = table_bits + 8 * t.n + block_bits;
                     if take(t, &self.hist, syms, extra, &mut best_bits) {
                         best = Some(Pick::Tmp(1));
                     }
@@ -1246,7 +1284,7 @@ fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut us
 impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
-    fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
+    pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
         let (mut n, mut ok) = (0u64, true);
         for (&f, &l) in h[..syms].iter().zip(&self.lens) {
             n += f * l as u64;
@@ -1256,7 +1294,7 @@ impl Table {
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.
-    fn set_code(&mut self, k: usize, h: &[u64; 256]) {
+    pub(super) fn set_code(&mut self, k: usize, h: &[u64; 256]) {
         let syms = 2 * CODE_BYTES[k];
         assert!(
             pivco::build_lengths(&h[..syms], &mut self.lens),
@@ -1269,7 +1307,7 @@ impl Table {
 
     /// Sets t to the class lengths of h for layout k (SPEC_SIMD.md 2.3). The values of the stream
     /// are below syms.
-    fn set_class(&mut self, k: usize, h: &[u64; 256], syms: usize) {
+    pub(super) fn set_class(&mut self, k: usize, h: &[u64; 256], syms: usize) {
         let mut cl = [0u8; 24];
         let n;
         if k == TOK {

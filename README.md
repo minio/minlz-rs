@@ -21,15 +21,16 @@ implemented.
 
 ## What you get
 
-- **Eight compression levels** — the classic `Level::SuperFast` (-1),
+- **Ten compression levels** — the classic `Level::SuperFast` (-1),
   `Level::Fastest` (1), `Level::Balanced` (2, default), `Level::Smallest`
-  (3), and the SIMD levels `Level::SuperFastSimd` (4), `FastestSimd`
-  (5), `BalancedSimd` (6), `SmallestSimd` (7), the first three also with
-  delta literals.  See [SIMD blocks](#simd-blocks).
+  (3), `Level::Ultra` (8), and the SIMD levels `Level::SuperFastSimd`
+  (4), `FastestSimd` (5), `BalancedSimd` (6), `SmallestSimd` (7),
+  `UltraSimd` (9), the first three also with delta literals.  See
+  [SIMD blocks](#simd-blocks) and [Ultra levels](#ultra-levels).
 - **SIMD decoding** — AVX-512 or AVX2 on x86-64 and NEON on aarch64,
   picked at runtime by CPU feature detection, with portable code on
-  every other target.  The SIMD encoders write the same bytes as the Go
-  encoders on every CPU.
+  every other target.  The SIMD encoders and both ultra levels write the
+  same bytes as the Go encoders on every CPU.
 - **Block codec** — `encode` / `decode` / `try_encode` / `append_encoded`
   / `append_decoded` / `decoded_len` / `is_minlz` / `max_encoded_len`.
   Blocks are capped at 8 MiB per the spec.  The decoders read classic
@@ -184,14 +185,16 @@ Working examples for these patterns live under
 | `Level::Fastest`  (1)         | Throughput is the constraint.                         | Fast classic encode; modest ratio.                                                      |
 | `Level::Balanced` (2)         | The default — what you want unless you have a reason. | 0.6–0.7× L1's encode speed; meaningfully better ratio.                                  |
 | `Level::Smallest` (3)         | Archival; output is read many times.                  | Encode is roughly an order of magnitude slower than L2.  Decode speed is similar to L2. |
+| `Level::Ultra` (8)            | Archival, when the smallest output is worth the time. | 1–11 % smaller than L3, encode about 20× slower.  See [Ultra levels](#ultra-levels).    |
 | `Level::SuperFastSimd` (4)    | SIMD encode speed matters most.                       | 1.3–1.4× L5's encode speed for 9–11 % larger output.  The fastest decode.               |
 | `Level::FastestSimd` (5)      | As L1, when all readers support format v1.1.          | About L1's encode speed; 18–21 % smaller output and 2.0–2.4× L1's decode speed.         |
 | `Level::BalancedSimd` (6)     | As L2, when all readers support format v1.1.          | 0.6–0.7× L5's encode speed.  The `mz` default.                                          |
 | `Level::SmallestSimd` (7)     | As L3, when all readers support format v1.1.          | 1.5× L3's encode speed.  Picks plain or delta literals per chunk.                       |
+| `Level::UltraSimd` (9)        | As L8, when all readers support format v1.1.          | 4–13 % smaller than L7, encode about 20× slower.  Picks delta literals as L7.           |
 | `Level::*SimdDelta` (260–262) | Binary data, such as tables of numbers.               | L4–L6 with delta literals.  Text gets larger and decodes slower.                        |
 
 The SIMD notes are from the single-threaded stream benchmarks below
-(2 MiB blocks).
+(2 MiB blocks), the ultra notes from the Go package's.
 
 A complementary knob is `WriterBuilder::block_size` (8 KiB–8 MiB,
 default 2 MiB).  Smaller blocks trade ratio for lower memory and
@@ -234,7 +237,7 @@ fn main() -> Result<(), minlz::Error> {
   as the difference to the bytes at the last match offset (`SPEC_SIMD.md`
   4.5).  This mainly helps binary data, like tables of numbers, but
   makes text larger and costs decompression speed.
-  `Level::SmallestSimd` decides this itself.
+  `Level::SmallestSimd` and `Level::UltraSimd` decide this themselves.
 - **Compatibility.** Decoders for format v1.0, such as the Go package
   before v1.3.0, cannot read SIMD blocks, nor streams written at SIMD
   levels.  Use the classic levels for data that every MinLZ decoder must
@@ -254,6 +257,35 @@ fn main() -> Result<(), minlz::Error> {
   the SIMD encoders and decoder share has AVX-512, AVX2 and NEON
   kernels, picked the same way; on x86-64 they also need POPCNT, and
   AVX-512 needs VPOPCNTDQ.  Output does not depend on the tier.
+
+## Ultra levels
+
+`Level::Ultra` (8) writes classic blocks and `Level::UltraSimd` (9) SIMD
+blocks.  They search much harder for matches than `Smallest`, and pick
+the combination of matches and literals that codes smallest, as zstd's
+btultra2 does.  They are meant for data that is compressed once and
+decompressed many times.  They write the same bytes as Go's
+`LevelUltra` and `LevelUltraSIMD`, whose measurements these are:
+
+- Output is on average 1–13 % smaller than `Smallest` of the same block
+  type, and the gain grows with the block size: matches can reach back
+  to the start of their block, or about 2 MiB in classic blocks, so use
+  blocks of 2 MiB or more where possible.
+- Compressing blocks of 2 MiB and more is about 20 times slower than
+  `Smallest`, and up to 75 times on very compressible data, such as
+  logs.  Smaller blocks lose less.
+- Decompression is about as fast as for `Smallest` blocks of 256 KiB
+  and more.  `UltraSimd` codes more of a block with Huffman tables, so
+  its blocks of 64 KiB and less decompress slower.
+- Compressing a block of 8 MiB takes about 90 MB of memory with `Ultra`
+  and 150 MB with `UltraSimd`.  Only after blocks of up to 1 MiB does a
+  thread keep the ultra parser for its next block: up to 12 MiB of
+  tables, and the sequences.
+- `UltraSimd` blocks are practically never larger than `SmallestSimd`
+  blocks of the same data.
+
+`mz c --ultra` compresses with `Level::UltraSimd`, and
+`mz c --ultra --classic` with `Level::Ultra`.
 
 ## Performance
 
@@ -812,9 +844,10 @@ mz verify input.json.mz                # validate without writing output
 As in Go's `cmd/mz`, compression writes SIMD blocks by default:
 `-xfast`, `-1`, `-2` (the default) and `-3` select
 `Level::SuperFastSimd`, `FastestSimd`, `BalancedSimd` and
-`SmallestSimd`.  `--classic` writes classic blocks, which every MinLZ
-decoder can read: `Level::SuperFast` at `-xfast`, and `Fastest` to
-`Smallest` at `-1` to `-3`.
+`SmallestSimd`, and `--ultra` `UltraSimd`.  `--classic` writes classic
+blocks, which every MinLZ decoder can read: `Level::SuperFast` at
+`-xfast`, `Fastest` to `Smallest` at `-1` to `-3`, and `Ultra` at
+`--ultra`.
 `--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.  The
 default block size is 8 MiB, as in Go.  `mz --help` lists every flag.
 
@@ -851,8 +884,8 @@ and are skipped otherwise:
 - `MINLZ_SIMDGO` — the Go helper in [`_helpers/simdgo/`](https://github.com/minio/minlz-rs/tree/main/_helpers/simdgo/)
   (`go build` there; it expects the Go repository next to this one, as
   `../minlz`).  `cargo test --release -p minio-minlz --test simd_fixtures`
-  then also encodes fresh inputs with Go at every SIMD level and
-  compares the blocks byte for byte.
+  then also encodes fresh inputs with Go at every SIMD level and at
+  `LevelUltra`, and compares the blocks byte for byte.
 - `MINLZ_GO_CMD` — a Go `mz` binary (`go build ./cmd/mz` in the Go
   repository), for the stream cross checks in
   `cargo test -p minio-minlz --features reference --lib stream` and the CLI

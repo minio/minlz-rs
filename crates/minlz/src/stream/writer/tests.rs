@@ -411,11 +411,12 @@ fn stress_random_inputs_roundtrip_miri() {
 // -------------------- SIMD chunks (ports of writer_test.go) --------------------
 
 /// Go's `simdLevels`.
-const SIMD_LEVELS: [Level; 7] = [
+const SIMD_LEVELS: [Level; 8] = [
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
     Level::SmallestSimd,
+    Level::UltraSimd,
     Level::SuperFastSimdDelta,
     Level::FastestSimdDelta,
     Level::BalancedSimdDelta,
@@ -634,7 +635,9 @@ fn writer_simd() {
         }),
     ];
     let mut k = 0;
-    for level in SIMD_LEVELS {
+    // The write paths are the same for every level, and Go's -short skips the slow
+    // Level::UltraSimd. writer_simd_chunks has it.
+    for level in SIMD_LEVELS.into_iter().filter(|&l| l != Level::UltraSimd) {
         for bs in [4 << 10, 64 << 10, 1 << 20, 8 << 20] {
             for conc in [1, 4] {
                 for (name, padding, write) in writes {
@@ -675,6 +678,7 @@ fn writer_simd_chunks() {
         Level::Fastest,
         Level::Balanced,
         Level::Smallest,
+        Level::Ultra,
     ];
     for level in classic.into_iter().chain(SIMD_LEVELS) {
         let (kind, sum_size) = if classic.contains(&level) {
@@ -743,7 +747,7 @@ fn writer_simd_identifier() {
         Some(Level::Balanced),
     ]
     .into_iter()
-    .chain([Some(Level::Smallest)])
+    .chain([Some(Level::Smallest), Some(Level::Ultra)])
     .chain(SIMD_LEVELS.map(Some));
     for level in levels {
         for i in 0..4 {
@@ -804,6 +808,7 @@ fn data_roundtrips_longblock() {
         Level::Fastest,
         Level::Balanced,
         Level::Smallest,
+        Level::Ultra,
     ]
     .into_iter()
     .chain(SIMD_LEVELS);
@@ -994,12 +999,14 @@ fn simd_streams_cross_go() {
     let data = simd_test_data(600 << 10);
     for level in SIMD_LEVELS {
         let l = i32::from(level);
-        let mut args = vec![
-            "c",
-            "-c",
-            "-bs=64K",
-            ["-xfast", "-1", "-2", "-3"][(l & 255) as usize - 4],
-        ];
+        let flag = match l & 255 {
+            4 => "-xfast",
+            5 => "-1",
+            6 => "-2",
+            7 => "-3",
+            _ => "-ultra",
+        };
+        let mut args = vec!["c", "-c", "-bs=64K", flag];
         if l & 256 != 0 {
             args.push("-simd.delta");
         }

@@ -16,7 +16,7 @@
 //! `encode_l3.go`.
 
 use super::MAX_LEN;
-use super::encode::{BLOCK_BITS, Encoder, TABLE_BITS, match_back};
+use super::encode::{BLOCK_BITS, Encoder, match_back};
 use crate::block::hash::{hash4, hash8};
 use crate::block::load_store::{load8, load32, load64};
 use crate::block::table_pool::{self, U64_18, U64_20};
@@ -239,7 +239,7 @@ impl<'a> Encoder<'a> {
         // cost.
         let mut lit_bits = 8 * 16;
         let n = self.lit_bits(src);
-        if n + BLOCK_BITS + TABLE_BITS < 8 * src.len() {
+        if n + BLOCK_BITS + self.table_bits() < 8 * src.len() {
             lit_bits = (16 * n / src.len()) as isize;
         }
 

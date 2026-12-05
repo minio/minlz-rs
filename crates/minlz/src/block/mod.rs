@@ -31,7 +31,7 @@
 //!   [`Level::BalancedSimdDelta`]) store the first 32 literals of each operation as the difference
 //!   to the bytes at the last match offset (`SPEC_SIMD.md` 4.5). That mainly helps binary data,
 //!   like tables of numbers, but makes text larger and costs decompression speed.
-//!   [`Level::SmallestSimd`] decides this itself.
+//!   [`Level::SmallestSimd`] and [`Level::UltraSimd`] decide this themselves.
 //! * Decoders for format v1.0 cannot read SIMD blocks. Use the classic levels for data that every
 //!   MinLZ decoder must read.
 //! * The decoder picks its tier once: AVX-512 on x86-64 CPUs with AVX-512 (F, BW, VL, VBMI,
@@ -70,6 +70,7 @@ mod encode_l0;
 mod encode_l1;
 mod encode_l2;
 mod encode_l3;
+mod encode_ultra;
 mod format;
 mod hash;
 mod load_store;
@@ -127,6 +128,19 @@ pub enum Level {
     /// There is no speed target for this level. It always tries both plain and delta literals.
     /// Go's `LevelSmallestSIMD` (7).
     SmallestSimd = 7,
+    /// Searches much harder for matches than [`Level::Smallest`], and picks the combination of
+    /// matches and literals that codes smallest. Output is on average 1-11% smaller than
+    /// [`Level::Smallest`], more with larger blocks. Compressing blocks of 2 MiB and more is about
+    /// 20 times slower, and up to 75 times on very compressible data, such as logs. Compressing a
+    /// block of 8 MiB takes about 90 MB of memory. Only after blocks of up to 1 MiB does the
+    /// thread keep the parser for its next block: up to 12 MiB of tables, and the sequences.
+    /// Go's `LevelUltra` (8).
+    Ultra = 8,
+    /// [`Level::Ultra`] for SIMD blocks. Output is on average 4-13% smaller than
+    /// [`Level::SmallestSimd`], and practically never larger. Compressing a block of 8 MiB takes
+    /// about 150 MB of memory. The thread keeps the parser as [`Level::Ultra`] does.
+    /// Go's `LevelUltraSIMD` (9).
+    UltraSimd = 9,
     /// [`Level::SuperFastSimd`] with delta literals, which are mainly useful for binary encoded
     /// data and have a small decode penalty. Go's `LevelSuperFastSIMD | LevelSIMDDelta` (260).
     SuperFastSimdDelta = 4 | 256,
@@ -141,11 +155,16 @@ impl Level {
     /// specification v1.1 or later.
     pub const fn is_simd(self) -> bool {
         match self {
-            Level::SuperFast | Level::Fastest | Level::Balanced | Level::Smallest => false,
+            Level::SuperFast
+            | Level::Fastest
+            | Level::Balanced
+            | Level::Smallest
+            | Level::Ultra => false,
             Level::SuperFastSimd
             | Level::FastestSimd
             | Level::BalancedSimd
             | Level::SmallestSimd
+            | Level::UltraSimd
             | Level::SuperFastSimdDelta
             | Level::FastestSimdDelta
             | Level::BalancedSimdDelta => true,
@@ -156,7 +175,7 @@ impl Level {
 impl TryFrom<i32> for Level {
     type Error = Error;
 
-    /// Convert from Go's int levels (`-1`, `1`-`7`, `260`-`262`); any other value
+    /// Convert from Go's int levels (`-1`, `1`-`9`, `260`-`262`); any other value
     /// is [`Error::InvalidLevel`].
     fn try_from(v: i32) -> Result<Self, Error> {
         match v {
@@ -168,6 +187,8 @@ impl TryFrom<i32> for Level {
             5 => Ok(Level::FastestSimd),
             6 => Ok(Level::BalancedSimd),
             7 => Ok(Level::SmallestSimd),
+            8 => Ok(Level::Ultra),
+            9 => Ok(Level::UltraSimd),
             260 => Ok(Level::SuperFastSimdDelta),
             261 => Ok(Level::FastestSimdDelta),
             262 => Ok(Level::BalancedSimdDelta),
@@ -480,10 +501,12 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
         Level::Fastest => encode_l1::encode_block,
         Level::Balanced => encode_l2::encode_block,
         Level::Smallest => encode_l3::encode_block,
+        Level::Ultra => encode_ultra::encode_block,
         Level::SuperFastSimd
         | Level::FastestSimd
         | Level::BalancedSimd
         | Level::SmallestSimd
+        | Level::UltraSimd
         | Level::SuperFastSimdDelta
         | Level::FastestSimdDelta
         | Level::BalancedSimdDelta => {
