@@ -191,6 +191,48 @@ fn table_c() {
     assert_eq!(fnv1a64(&all), TABLE_TEST_DIGEST, "{nvalid} valid");
 }
 
+/// Moving the used symbols of the table_c sets down to consecutive symbols from a few starting
+/// points, in order, only renames the symbols of the table. build then spans fewer symbols.
+#[test]
+#[cfg_attr(miri, ignore)] // slow under Miri
+fn table_compact() {
+    for (i, l) in table_test_lens().iter().enumerate() {
+        let used: Vec<usize> = (0..256).filter(|&s| l[s] != 0).collect();
+        let mut tb = Table::default();
+        let err = tb.set_lengths(l);
+        for at in [0, 3, 7, 8, 100] {
+            if at + used.len() > 256 {
+                continue;
+            }
+            let mut c = [0u8; 256];
+            for (j, &s) in used.iter().enumerate() {
+                c[at + j] = l[s];
+            }
+            let mut tc = Table::default();
+            assert_eq!(tc.set_lengths(&c), err, "set {i} at {at}");
+            if err.is_err() {
+                continue;
+            }
+            check_table(&tc);
+            assert!(
+                tc.recs() == tb.recs() && tc.nranks == tb.nranks,
+                "set {i} at {at}: sched {:?}, want {:?}",
+                tc.recs(),
+                tb.recs()
+            );
+            for r in 0..usize::from(tb.nranks) {
+                // A lone symbol has 2 ranks.
+                let s = used.iter().position(|&s| s == usize::from(tb.r2s[r]));
+                assert_eq!(
+                    s.map(|s| at + s),
+                    Some(usize::from(tc.r2s[r])),
+                    "set {i} at {at}: rank {r}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn table_reject() {
     let good = lens_from(&[(1, 1), (2, 1)]);

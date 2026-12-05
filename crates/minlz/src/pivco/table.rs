@@ -179,19 +179,26 @@ impl Table {
         // Symbols are counted and placed in 8 interleaved segments of the symbol range (C
         // uses 4 quarters): neighboring symbols often share a length, and every counter or
         // cursor update waits for the previous one of its segment and length.
-        const Q: usize = 32;
+        // The segments only span the symbols up to the last 8 with a length: small alphabets
+        // leave the rest 0, and symbols of length 0 are never placed.
         let l = &self.lens;
-        let mut h = [[0u8; 16]; 8];
-        for i in 0..Q {
-            h[0][usize::from(l[i] & 15)] += 1;
-            h[1][usize::from(l[Q + i] & 15)] += 1;
-            h[2][usize::from(l[2 * Q + i] & 15)] += 1;
-            h[3][usize::from(l[3 * Q + i] & 15)] += 1;
-            h[4][usize::from(l[4 * Q + i] & 15)] += 1;
-            h[5][usize::from(l[5 * Q + i] & 15)] += 1;
-            h[6][usize::from(l[6 * Q + i] & 15)] += 1;
-            h[7][usize::from(l[7 * Q + i] & 15)] += 1;
+        let mut q = 32;
+        while q > 1 && load64(l, 8 * q - 8) == 0 {
+            q -= 1;
         }
+        let mut h = [[0u8; 16]; 8];
+        for i in 0..q {
+            h[0][usize::from(l[i] & 15)] += 1;
+            h[1][usize::from(l[q + i] & 15)] += 1;
+            h[2][usize::from(l[2 * q + i] & 15)] += 1;
+            h[3][usize::from(l[3 * q + i] & 15)] += 1;
+            h[4][usize::from(l[4 * q + i] & 15)] += 1;
+            h[5][usize::from(l[5 * q + i] & 15)] += 1;
+            h[6][usize::from(l[6 * q + i] & 15)] += 1;
+            h[7][usize::from(l[7 * q + i] & 15)] += 1;
+        }
+        // The symbols past the segments have length 0.
+        h[0][0] += (256 - 8 * q) as u8;
         let mut count = [0u16; MAX_CODE_LEN + 1];
         let mut base = [0u8; 16]; // first item of each length
         let (mut n, mut kraft) = (0usize, 0usize);
@@ -213,7 +220,8 @@ impl Table {
         // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise. A
         // cursor only reaches 256, and carries into the next length's, when no symbol from
         // segment k on has its length and none is longer, so only unused cursors go wrong.
-        // Lane 0 sums zero counts only (at most 224); the zero cursors are set apart.
+        // Lane 0 sums zero counts only, of segments 0 to 6 and the symbols past the segments
+        // (at most 256 - q); the zero cursors are set apart.
         let mut cur = [[0u8; 16]; 8];
         let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
         for (c, hk) in cur.iter_mut().zip(&h) {
@@ -225,25 +233,25 @@ impl Table {
             b1 = b1.wrapping_add(load64(hk, 8));
         }
         let mut items = [0u8; 256];
-        for i in 0..Q {
-            let ln = |s: usize| usize::from(l[s * Q + i] & 15);
+        for i in 0..q {
+            let ln = |s: usize| usize::from(l[s * q + i] & 15);
             let (a, b, c, d) = (ln(0), ln(1), ln(2), ln(3));
             // One load per cursor: the compiler would reload it after the items store.
             let (pa, pb, pc, pd) = (cur[0][a], cur[1][b], cur[2][c], cur[3][d]);
             items[usize::from(pa)] = i as u8;
-            items[usize::from(pb)] = (Q + i) as u8;
-            items[usize::from(pc)] = (2 * Q + i) as u8;
-            items[usize::from(pd)] = (3 * Q + i) as u8;
+            items[usize::from(pb)] = (q + i) as u8;
+            items[usize::from(pc)] = (2 * q + i) as u8;
+            items[usize::from(pd)] = (3 * q + i) as u8;
             cur[0][a] = pa.wrapping_add(1);
             cur[1][b] = pb.wrapping_add(1);
             cur[2][c] = pc.wrapping_add(1);
             cur[3][d] = pd.wrapping_add(1);
             let (a, b, c, d) = (ln(4), ln(5), ln(6), ln(7));
             let (pa, pb, pc, pd) = (cur[4][a], cur[5][b], cur[6][c], cur[7][d]);
-            items[usize::from(pa)] = (4 * Q + i) as u8;
-            items[usize::from(pb)] = (5 * Q + i) as u8;
-            items[usize::from(pc)] = (6 * Q + i) as u8;
-            items[usize::from(pd)] = (7 * Q + i) as u8;
+            items[usize::from(pa)] = (4 * q + i) as u8;
+            items[usize::from(pb)] = (5 * q + i) as u8;
+            items[usize::from(pc)] = (6 * q + i) as u8;
+            items[usize::from(pd)] = (7 * q + i) as u8;
             cur[4][a] = pa.wrapping_add(1);
             cur[5][b] = pb.wrapping_add(1);
             cur[6][c] = pc.wrapping_add(1);
