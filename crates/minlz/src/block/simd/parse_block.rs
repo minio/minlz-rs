@@ -16,6 +16,7 @@
 //! `encodeBlockGo64K` and `encodeBlockGoB` of Go's `encode_l1.go`.
 
 use super::encode::{Encoder, match_back};
+use crate::block::Sink;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash6;
 use crate::block::load_store::{load32, load64};
@@ -50,7 +51,7 @@ impl Entry for u16 {
     }
 }
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src like Go's function `encodeBlockGo`, without its size and offset limits.
     pub(super) fn encode_block(&mut self, src: &'a [u8]) {
         let mut table = table_pool::get(&U32_15);

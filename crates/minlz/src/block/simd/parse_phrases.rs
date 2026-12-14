@@ -27,13 +27,16 @@ use super::MAX_LEN;
 use super::encode::{Encoder, MAX_LONG, Parser, level_of, match_at, match_back};
 use super::parse_better::better_max_off;
 use super::parse_block::Entry;
+use crate::Level;
+use crate::block::Sink;
 use crate::block::encode_phrase::entry_cost;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash8;
 use crate::block::load_store::{load32, load64};
 use crate::dict::encode::{
-    B_LONG, B_SHORT, BClass, BETTER_GO, BLOCK_GO, FAST_GO, Hasher, SIMD_BETTER_64K, SIMD_BLOCK_64K,
-    SIMD_FAST_64K, Setup, bc, setup_for,
+    B_BALANCED_SIMD, B_CLASSES, B_FASTEST_SIMD, B_LONG, B_SHORT, BClass, BETTER_GO, BLOCK_GO,
+    FAST_GO, Hasher, SIMD_BETTER_64K, SIMD_BLOCK_64K, SIMD_FAST_64K, Setup, b_class_of, bc,
+    setup_for,
 };
 use crate::dict::{Dict, PhraseTab};
 
@@ -75,7 +78,7 @@ fn entry_value(idx: usize, n: usize) -> usize {
     8 * n - bit_len(idx + 1)
 }
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src, which starts with the content of d, at LevelSuperFastSIMD, LevelFastestSIMD or
     /// LevelBalancedSIMD, k, with the parsers that take entries of the phrase book of d. The
     /// parsers have the tables of those that parse and parse_dict take without a phrase book, and
@@ -856,6 +859,30 @@ impl<'a> Encoder<'a> {
             self.emit_literals(&src[next_emit..]);
         }
     }
+}
+
+/// Returns the phrase tables that the parser of level looks entries up in, in blocks of n bytes
+/// after c bytes of content, as `parse_phrases` and `parse_dict_b` choose them: the bytes and bits
+/// of the hash of the long table, and the bits of the short table, or 0; or `None` at the levels
+/// without phrase tables. The dictionary builder fits phrase books to them (Go's `phraseKeyOf`).
+pub(crate) fn phrase_keys(level: Level, n: usize, c: usize) -> Option<(u8, u8, u8)> {
+    let b = c > 0 && setup_for(level, n) == Setup::B;
+    let small = c + n <= 64 << 10;
+    let cl = match level {
+        Level::SuperFastSimd | Level::SuperFastSimdDelta => return Some((8, 13, 0)),
+        Level::FastestSimd | Level::FastestSimdDelta if b => {
+            B_CLASSES[B_FASTEST_SIMD][b_class_of(n)]
+        }
+        Level::FastestSimd | Level::FastestSimdDelta if small => BLOCK_A_64K,
+        Level::FastestSimd | Level::FastestSimdDelta => BLOCK_A,
+        Level::BalancedSimd | Level::BalancedSimdDelta if b => {
+            B_CLASSES[B_BALANCED_SIMD][b_class_of(n)]
+        }
+        Level::BalancedSimd | Level::BalancedSimdDelta if small => BETTER_A_64K,
+        Level::BalancedSimd | Level::BalancedSimdDelta => BETTER_A,
+        _ => return None,
+    };
+    Some((cl.hash, cl.bits[0], cl.bits[1]))
 }
 
 #[cfg(test)]
