@@ -341,3 +341,18 @@ fn plain_blocks_roundtrip() {
         assert_eq!(&out[1..], &text[1000..20000]);
     }
 }
+
+impl Dict {
+    /// A dictionary of `content` with the repeat position `rep`, if any, and a phrase book of
+    /// `entries`.
+    pub(crate) fn with_phrases(content: &[u8], rep: Option<usize>, entries: &[&[u8]]) -> Dict {
+        let mut rest = Vec::new();
+        if let Some(r) = rep {
+            put_uvarint(&mut rest, r as u64);
+        }
+        rest.extend(sec(&book(entries)));
+        rest.extend(stored(content));
+        let flags = FLAG_PHRASES | if rep.is_some() { FLAG_REPEAT } else { 0 };
+        Dict::parse(&make(flags, &[], &rest)).unwrap()
+    }
+}

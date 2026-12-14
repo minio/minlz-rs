@@ -22,7 +22,7 @@
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE};
+use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
 use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, UltraSnap};
@@ -573,11 +573,10 @@ impl Dict {
         self.inner.enc.get_or_init(|| Box::new(DictEnc::new()))
     }
 
-    /// Reports whether blocks at level take entries of the phrase book, as blocks of type 5.
-    /// Go's `usesPhrases`: Fastest, Balanced, Smallest and Ultra, if the dictionary has a phrase
-    /// book. Type 5 is a later stage: until then those blocks are of type 3.
-    fn uses_phrases(&self, _level: Level) -> bool {
-        false
+    /// Reports whether blocks at level take entries of the phrase book, as blocks of type 5 or 4:
+    /// every level but SuperFast, if the dictionary has a phrase book. Go's `usesPhrases`.
+    pub(crate) fn uses_phrases(&self, level: Level) -> bool {
+        self.phrases().is_some() && level != Level::SuperFast
     }
 
     /// Returns a buffer from the pool of the dictionary with the content followed by src.
@@ -711,11 +710,12 @@ impl Dict {
     }
 }
 
-/// Encodes src as a block with the dictionary d at a classic level, appending to dst. Blocks
-/// are encoded after the content as type 3. Without content, a block of type 3 would decode as
-/// one of type 0. Blocks are stored as type 0 when that isn't smaller. Go's `encodeMinLZ`.
-// Type 5: Go writes blocks of type 5 at the levels that take entries (uses_phrases), also
-// without content, and the builder's sink gets what the encoders do. Both are later stages.
+/// Encodes src as a block with the dictionary d at a classic level, appending to dst. Blocks are
+/// encoded after the content, as type 5 at levels that take entries of the phrase book, otherwise
+/// as type 3. A block of type 5 without entries is one of type 3, and without content one of type
+/// 0. Blocks are stored as type 0 when that isn't smaller. Go's `encodeMinLZ`.
+// Sink: Go's builder encodes with a sink, which gets what the encoders do, and the plain Go
+// encoders where this takes block::append_encoded.
 pub(crate) fn encode_minlz(
     d: &Dict,
     dst: &mut Vec<u8>,
@@ -750,10 +750,10 @@ pub(crate) fn encode_minlz(
 }
 
 /// Encodes the block after the content of d in buf at a classic level as the body of a stream
-/// chunk at `dst[start..]`, its header varint and a block of type 3, as stream writers keep the
-/// content in front of their blocks. It returns the size, 0 if that isn't smaller than the block,
-/// or None for blocks that the plain encoders write: without content or entries, and below
-/// [`MIN_NON_LITERAL_BLOCK_SIZE`]. `dst` grows as needed and keeps its length.
+/// chunk at `dst[start..]`, its header varint and a block of type 0, 3 or 5, as stream writers
+/// keep the content in front of their blocks. It returns the size, 0 if that isn't smaller than
+/// the block, or None for blocks that the plain encoders write: without content or entries, and
+/// below [`MIN_NON_LITERAL_BLOCK_SIZE`]. `dst` grows as needed and keeps its length.
 pub(crate) fn encode_minlz_chunk(
     d: &Dict,
     dst: &mut Vec<u8>,
@@ -782,12 +782,21 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
     if n < MIN_NON_LITERAL_BLOCK_SIZE {
         return 0;
     }
-    let m = block::encode_dict_block(&mut dst[4..], buf, d, level);
-    if m == 0 {
+    let (m, ents) = block::encode_dict_block(&mut dst[4..], buf, d, level);
+    let typ = if m == 0 {
         return 0;
-    }
-    // The header of type 3 has 4 bytes, as 3<<24 has 26 bits.
-    put_uvarint_at(dst, (MINLZ_DICT_BLOCK_TYPE as u64) << 24 | n as u64);
+    } else if ents {
+        MINLZ_PHRASE_BLOCK_TYPE
+    } else if s0 > 0 {
+        MINLZ_DICT_BLOCK_TYPE
+    } else {
+        // Without entries or content, a block of type 5 is one of type 0.
+        let h = put_uvarint_at(dst, n as u64);
+        dst.copy_within(4..4 + m, h);
+        return h + m;
+    };
+    // The header of types 3 and 5 has 4 bytes, as 3<<24 has 26 bits.
+    put_uvarint_at(dst, (typ as u64) << 24 | n as u64);
     4 + m
 }
 

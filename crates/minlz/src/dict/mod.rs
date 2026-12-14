@@ -34,12 +34,14 @@ mod build;
 pub(crate) mod encode;
 #[cfg(fuzzing)]
 mod fuzz;
+mod phrases;
 mod tables;
 #[cfg(test)]
 mod tests;
 
 #[cfg(fuzzing)]
 pub use fuzz::FuzzSections;
+pub(crate) use phrases::PhraseChains;
 pub(crate) use tables::DictTables;
 
 /// The largest content a dictionary can have: 128 KiB.
@@ -127,9 +129,10 @@ pub(crate) struct Phrases {
     /// have length 0, as the format says.
     dir: Box<[u32; 65536]>,
     count: usize,
+    /// The indexes of the encoders, built at first use.
+    index: phrases::Indexes,
 }
 
-#[allow(dead_code)] // The encoders of types 4 and 5 read count, the tests entry.
 impl Phrases {
     /// The number of entries.
     pub(crate) fn count(&self) -> usize {
@@ -149,6 +152,10 @@ impl Phrases {
     }
 
     /// The bytes of entry `idx`; empty for numbers from the count up.
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "the tests and the fuzzers read entries")
+    )]
     pub(crate) fn entry(&self, idx: u16) -> &[u8] {
         let v = self.dir[idx as usize] as usize;
         let off = v & ((1 << 24) - 1);
@@ -591,5 +598,10 @@ fn parse_phrases(b: &[u8]) -> Result<Phrases, Error> {
     if off != bytes.len() {
         return Err(corrupt());
     }
-    Ok(Phrases { buf, dir, count })
+    Ok(Phrases {
+        buf,
+        dir,
+        count,
+        index: Default::default(),
+    })
 }
