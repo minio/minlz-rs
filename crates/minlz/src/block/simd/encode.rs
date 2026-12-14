@@ -22,8 +22,9 @@ use std::cell::Cell;
 
 use super::parse_ultra;
 use super::{
-    BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
-    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
+    BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ENT_CODE, ENT_TOKS,
+    ESC, LAYOUTS, LITS, LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
+    TOK4_LAYOUT,
 };
 use crate::block::encode_l3;
 use crate::block::format::{put_uvarint, put_uvarint_at};
@@ -32,7 +33,7 @@ use crate::dict::encode::{
     B_BALANCED_SIMD, B_CLASSES, B_FASTEST_SIMD, B_LONG, B_SHORT, BETTER_GO, BLOCK_GO, FAST_GO,
     SIMD_BETTER_64K, SIMD_BLOCK_64K, SIMD_FAST_64K, Setup, b_class_of, b_run, setup_for,
 };
-use crate::dict::{DictTables, SIMD_DICT_BLOCK_TYPE};
+use crate::dict::{DictTables, PhraseChains, SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 use crate::{Dict, Level, pivco};
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
@@ -58,8 +59,11 @@ pub(super) const BLOCK_BITS: usize = 32 * 8;
 const FAST_BLOCK_BITS: usize = 40 * 8;
 /// The fewest values that, at one bit each, code smaller than stored.
 const MIN_CODED: usize = BLOCK_BITS / 7 + 1;
-/// The size of the largest chunk record: flags, 5 sizes and 4 tables.
-const RECORD_MAX: usize = 1 + 5 * 3 + 68 + 17 + 88 + 128;
+/// The size of the largest chunk record: flags, 5 sizes and 4 tables, with a token table of a
+/// block with entries.
+const RECORD_MAX: usize = 1 + 5 * 3 + ENT_TOKS / 2 + 17 + 88 + 128;
+/// The size of the token class lengths of blocks with entries (`SPEC_DICT.md` 2.4).
+const ENT_CLASS_BYTES: usize = 15;
 /// Added to the cost of a new table, since every table costs decode time.
 pub(super) const TABLE_BITS: usize = 64 * 8;
 /// The step of the literal block splits of LevelSmallestSIMD.
@@ -71,6 +75,8 @@ const CLASS_BYTES: [usize; 6] = [11, 6, 12, 8, 7, 5];
 /// log2 of the alphabet size of each stream, in 1/256 bits, rounded up: Go's
 /// `math.Ceil(256 * math.Log2(float64(2*n)))` of [`CODE_BYTES`].
 const MAX_ENTROPY: [usize; LITS + 1] = [1815, 1303, 1910, 2048, 2048];
+/// MAX_ENTROPY of the tokens of blocks with entries, ENT_TOKS of them.
+const ENT_MAX_ENTROPY: usize = 1957;
 
 /// log2(1+i/256) in 1/256 units, as Go's `math.Round(256 * math.Log2(1+float64(i)/256))`.
 #[rustfmt::skip]
@@ -166,6 +172,10 @@ pub(super) struct Scratch {
     switches: Vec<usize>,
     lit_recs: Vec<u8>,
     chunk_recs: Vec<u8>,
+    /// The offsets in chunk_recs of the token tables that the block set while it had no entries,
+    /// shifted left by one, with bit 0 set for class lengths. They have the form of blocks
+    /// without entries, which the first chunk with entries expands (see end_chunk).
+    tok_tabs: Vec<usize>,
     split: LitSplit,
     pub(super) c: Coder,
 }
@@ -182,6 +192,7 @@ impl Scratch {
             switches: Vec::new(),
             lit_recs: Vec::new(),
             chunk_recs: Vec::new(),
+            tok_tabs: Vec::new(),
             split: LitSplit::default(),
             c: Coder {
                 pv: pivco::Encoder::default(),
@@ -293,7 +304,7 @@ pub(crate) struct Encoder<'a> {
     /// place.
     lit_save: u32,
     /// Delta literals must save 1/delta_div of a chunk; 0 disables them, -1 uses only them.
-    delta_div: isize,
+    pub(super) delta_div: isize,
     /// no_overlap splits the matches of up to 32 bytes that overlap their output, so every chunk
     /// has the no-overlap flag. Longer matches have offsets of at least 32, which the flag allows.
     /// With budget, a chunk stops splitting once that cost it more than split_budget, and
@@ -309,14 +320,21 @@ pub(crate) struct Encoder<'a> {
     delta_short: bool,
     out: Out<'a>,
     pub(crate) knobs: Knobs,
-    /// The dictionary of a block of type 2, or None. src then starts with its content, and the
-    /// block, at pos when it starts, follows it (`SPEC_DICT.md` 2.1).
+    /// The dictionary of a block of type 2 or 4, or None. src then starts with its content, and
+    /// the block, at pos when it starts, follows it (`SPEC_DICT.md` 2.1).
     pub(super) dict: Option<&'a Dict>,
+    /// The index of the phrase book of dict that Smallest and Ultra take entries from, if any.
+    pub(super) chains: Option<PhraseChains<'a>>,
+    /// keys makes the levels below Smallest look for entries of the phrase book of dict, in the
+    /// tables keyed as their match tables, where Go's default `phraseKeys` say.
+    keys: bool,
+    /// The entries of the block, which make it of type 4.
+    ents: usize,
 }
 
 /// The parsers of the levels below Smallest, which take the tables of a dictionary's setup.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Parser {
+pub(super) enum Parser {
     Fast,
     Block,
     Better,
@@ -402,7 +420,7 @@ pub(super) unsafe fn match_back(src: &[u8], a: usize, b: usize, max: usize) -> u
 }
 
 /// The [`Level`] of Go's int SIMD level.
-fn level_of(level: i32) -> Level {
+pub(super) fn level_of(level: i32) -> Level {
     Level::try_from(level).expect("a SIMD level")
 }
 
@@ -454,6 +472,9 @@ impl<'a> Encoder<'a> {
             },
             knobs: Knobs::default(),
             dict: None,
+            chains: None,
+            keys: false,
+            ents: 0,
         }
     }
 
@@ -466,12 +487,21 @@ impl<'a> Encoder<'a> {
         assert!(n > MIN_SAVING);
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
         self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
+        (self.chains, self.keys) = (None, false);
+        if let Some(p) = self.dict.and_then(Dict::phrases) {
+            if self.split_lits {
+                self.chains = Some(p.chains());
+            } else {
+                self.keys = level & !LEVEL_DELTA <= LEVEL_BALANCED;
+            }
+        }
         (self.fast_code, self.lit_save) = (0, 0);
         (self.no_overlap, self.budget) = (self.knobs.no_overlap, false);
         // After the content of a dictionary, at pos > 0, the tables come from the dictionary.
-        // Type 4: with a phrase book, Go's parsePhrases parses first, and Smallest and Ultra take
-        // the index of its entries.
+        // With a phrase book, the levels below Smallest take the parsers that look for entries,
+        // also without content.
         let dict = self.dict.filter(|d| d.content_size() > 0);
+        let book = self.dict.filter(|_| self.keys);
         match level & !LEVEL_DELTA {
             LEVEL_SUPER_FAST => {
                 (self.fast_code, self.lit_save) = (1, 4);
@@ -479,27 +509,30 @@ impl<'a> Encoder<'a> {
                     (self.no_overlap, self.budget) = (true, !self.knobs.no_overlap);
                 }
                 self.reset(src, delta, n >> 3);
-                match dict {
-                    Some(d) => self.parse_dict(d, src, level, Parser::Fast),
-                    None if src.len() <= 64 << 10 => self.encode_fast_block_64k(src),
-                    None => self.encode_fast_block(src),
+                match (book, dict) {
+                    (Some(d), _) => self.parse_phrases(d, src, level, Parser::Fast),
+                    (_, Some(d)) => self.parse_dict(d, src, level, Parser::Fast),
+                    _ if src.len() <= 64 << 10 => self.encode_fast_block_64k(src),
+                    _ => self.encode_fast_block(src),
                 }
             }
             LEVEL_FASTEST => {
                 (self.fast_code, self.lit_save) = (4096, 5);
                 self.reset(src, delta, n >> 5);
-                match dict {
-                    Some(d) => self.parse_dict(d, src, level, Parser::Block),
-                    None if src.len() <= 64 << 10 => self.encode_block_64k(src),
-                    None => self.encode_block(src),
+                match (book, dict) {
+                    (Some(d), _) => self.parse_phrases(d, src, level, Parser::Block),
+                    (_, Some(d)) => self.parse_dict(d, src, level, Parser::Block),
+                    _ if src.len() <= 64 << 10 => self.encode_block_64k(src),
+                    _ => self.encode_block(src),
                 }
             }
             LEVEL_BALANCED => {
                 self.reset(src, delta, n >> 5);
-                match dict {
-                    Some(d) => self.parse_dict(d, src, level, Parser::Better),
-                    None if src.len() <= 64 << 10 => self.encode_block_better_64k(src),
-                    None => self.encode_block_better(src),
+                match (book, dict) {
+                    (Some(d), _) => self.parse_phrases(d, src, level, Parser::Better),
+                    (_, Some(d)) => self.parse_dict(d, src, level, Parser::Better),
+                    _ if src.len() <= 64 << 10 => self.encode_block_better_64k(src),
+                    _ => self.encode_block_better(src),
                 }
             }
             LEVEL_ULTRA => {
@@ -563,21 +596,37 @@ impl<'a> Encoder<'a> {
     }
 
     /// Parses src, which starts with the content of d, with setup B, at LevelFastestSIMD or
-    /// LevelBalancedSIMD. Go's `parseDictB`.
-    // Type 4: with a phrase book, Go's simdBlockPhrases and simdBetterPhrases parse instead.
-    fn parse_dict_b(&mut self, d: &'a Dict, src: &'a [u8], k: Parser) {
+    /// LevelBalancedSIMD. With keys, the parsers take entries of the phrase book of d. Go's
+    /// `parseDictB`.
+    pub(super) fn parse_dict_b(&mut self, d: &'a Dict, src: &'a [u8], k: Parser) {
         let c = b_class_of(src.len() - self.pos);
         let dt = d.b_content(B_LONG);
+        let book = d.phrases().filter(|_| self.keys);
         match k {
-            Parser::Block => b_run(B_FASTEST_SIMD, c, |t| {
-                self.parse_block_b(src, t, dt, &B_CLASSES[B_FASTEST_SIMD][c]);
-                0
-            }),
+            Parser::Block => {
+                let cl = &B_CLASSES[B_FASTEST_SIMD][c];
+                b_run(B_FASTEST_SIMD, c, |t| {
+                    match book {
+                        Some(p) => {
+                            let pt = p.key_tab(cl.hash, cl.bits[0]);
+                            self.parse_block_phrases(src, t, Some(dt), cl, pt);
+                        }
+                        None => self.parse_block_b(src, t, dt, cl),
+                    }
+                    0
+                })
+            }
             Parser::Better => {
                 let (dts, cl) = (d.b_content(B_SHORT), &B_CLASSES[B_BALANCED_SIMD][c]);
                 b_run(B_BALANCED_SIMD, c, |t| {
                     let (l, s) = t.split_at_mut(1 << cl.bits[0]);
-                    self.parse_better_b(src, l, s, dt, dts, cl);
+                    match book {
+                        Some(p) => {
+                            let pts = [p.key_tab(cl.hash, cl.bits[0]), p.key_tab(4, cl.bits[1])];
+                            self.parse_better_phrases(src, l, s, Some([dt, dts]), cl, pts);
+                        }
+                        None => self.parse_better_b(src, l, s, dt, dts, cl),
+                    }
                     0
                 })
             }
@@ -610,12 +659,13 @@ impl<'a> Encoder<'a> {
         let parts = n / pivco::MAX_BLOCK_SIZE + chunks + 2;
         s.chunk_recs.clear();
         s.chunk_recs.reserve(chunks * RECORD_MAX);
+        s.tok_tabs.clear();
         s.switches.clear();
         s.switches.reserve(chunks + 2);
         s.lit_recs.clear();
         s.lit_recs.reserve(parts * (3 + 128));
         (self.n_tok, self.n_ll, self.n_offc, self.n_esc) = (0, 0, 0, 0);
-        (self.n_raw, self.n_lits, self.chunks) = (0, 0, 0);
+        (self.n_raw, self.n_lits, self.chunks, self.ents) = (0, 0, 0, 0);
         (self.op_lits, self.chunk_lits) = (0, 0);
         (self.acc, self.nacc, self.overlap, self.delta_short) = (0, 0, false, false);
         (self.split_cost, self.chunk_pos) = (0, s0);
@@ -651,6 +701,8 @@ impl<'a> Encoder<'a> {
     }
 
     /// Reports whether put_match can add a match of length bytes at offset.
+    // Sink: Go's copies, set for a sink that wants the matches, makes it false: the emitters
+    // report them.
     #[inline(always)]
     pub(super) fn one_op(&self, offset: usize, length: usize) -> bool {
         length <= MAX_LEN && (offset >= length || !self.no_overlap)
@@ -730,6 +782,40 @@ impl<'a> Encoder<'a> {
         self.n_tok == CHUNK_OPS
     }
 
+    /// Adds an operation with the literal bit t that copies entry idx of the phrase book, of
+    /// length bytes (`SPEC_DICT.md` 2.4): its number in raw bits, and no offset. The repeat offset
+    /// stays. It returns whether the chunk is full. An entry of no bytes would break the chunk's
+    /// rule of a byte of output for each operation.
+    #[inline(always)]
+    pub(super) fn put_entry(&mut self, t: u8, idx: usize, length: usize) -> bool {
+        debug_assert!(length > 0, "an entry of no bytes");
+        let b = (usize::BITS - 1 - (idx + 1).leading_zeros()) as usize;
+        self.put_bits(((idx + 1 - (1 << b)) as u64, b));
+        self.s.tok[self.n_tok & (CHUNK_OPS - 1)] = t | ((ENT_CODE + b) << 2) as u8;
+        self.n_tok += 1;
+        self.ents += 1;
+        // Sink: entry(idx).
+        self.pos += length;
+        self.n_tok == CHUNK_OPS
+    }
+
+    /// Adds lits, then an operation that copies entry idx of the phrase book, of length bytes.
+    pub(super) fn emit_entry_lits(&mut self, mut lits: &[u8], idx: usize, length: usize) {
+        while lits.len() > MAX_LONG {
+            self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
+            lits = &lits[MAX_LONG..];
+        }
+        let mut t = 0;
+        if !lits.is_empty() {
+            t = self.put_ll(lits.len());
+            self.add_lits(lits, self.rep);
+            self.pos += lits.len();
+        }
+        if self.put_entry(t, idx, length) {
+            self.end_chunk();
+        }
+    }
+
     /// Adds plain literals, or with delta literals, both kinds for an operation with repeat
     /// offset rep.
     fn add_lits(&mut self, lits: &[u8], rep: usize) {
@@ -748,6 +834,7 @@ impl<'a> Encoder<'a> {
             self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
             lits = &lits[MAX_LONG..];
         }
+        // Sink: copied(self.pos + lits.len(), offset, length, false).
         let prev = self.rep;
         self.rep = offset;
         let b = self.put_offset(offset);
@@ -779,6 +866,7 @@ impl<'a> Encoder<'a> {
             self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
             lits = &lits[MAX_LONG..];
         }
+        // Sink: copied(self.pos + lits.len(), self.rep, length, true).
         if lits.len() > MAX_LEN || length > MAX_LEN || self.no_overlap && self.rep < length {
             self.emit_long(lits, self.rep, 1, length);
             return;
@@ -803,6 +891,7 @@ impl<'a> Encoder<'a> {
     /// Adds a match of length bytes at offset, without literals.
     pub(super) fn emit_copy(&mut self, offset: usize, length: usize) {
         debug_assert!(self.pos > 0, "first operation without literals");
+        // Sink: copied(self.pos, offset, length, false).
         self.rep = offset;
         let b = self.put_offset(offset);
         self.put_bits(b);
@@ -959,6 +1048,9 @@ impl<'a> Encoder<'a> {
         }
         // A block that is already too large fails, so don't code more.
         if self.out.fits(self.s.chunk_recs.len()) {
+            if self.ents > 0 && !self.s.tok_tabs.is_empty() {
+                expand_tok_tabs(&mut self.s.chunk_recs, &mut self.s.tok_tabs);
+            }
             let tb = self.table_bits();
             let mut flags = 0;
             if !self.overlap && (self.delta_div >= 0 || !self.delta_short) {
@@ -975,9 +1067,17 @@ impl<'a> Encoder<'a> {
                 lit_save: 0,
                 table_bits: tb,
                 tabs: self.dict.and_then(Dict::tables),
+                tok4: self.ents > 0,
             };
             recs.push(flags);
-            s.c.put(out, recs, TOK, &s.tok[..self.n_tok], pc);
+            let new = s.c.put(out, recs, TOK, &s.tok[..self.n_tok], pc);
+            // A token table of a block that may yet take entries.
+            if let Some((at, mode)) = new
+                && self.ents == 0
+                && (self.chains.is_some() || self.keys)
+            {
+                s.tok_tabs.push(at << 1 | (mode - CODE_LENS));
+            }
             s.c.put(out, recs, LL, &s.ll[..self.n_ll], pc);
             s.c.put(out, recs, OFFC, &s.offc[..self.n_offc], pc);
             s.c.put(out, recs, ESC, &s.esc[..self.n_esc], pc);
@@ -1016,6 +1116,12 @@ impl<'a> Encoder<'a> {
         let (s, tail) = (&mut *self.s, self.tail);
         s.buf[self.n_lits..self.n_lits + tail.len()].copy_from_slice(tail);
         self.n_lits += tail.len();
+        if self.ents > 0 {
+            // The header of 4 bytes that reset wrote. A block without entries stays of type 2,
+            // with the tables of one.
+            let n = self.src.len() - self.dict.map_or(0, Dict::content_size);
+            put_uvarint_at(self.out.b, (SIMD_PHRASE_BLOCK_TYPE as u64) << 24 | n as u64);
+        }
         if !s.chunk_recs.is_empty() {
             self.out.append(&s.chunk_recs);
             self.out.append_rvarint(s.chunk_recs.len() as u64);
@@ -1036,6 +1142,7 @@ impl<'a> Encoder<'a> {
             lit_save: self.lit_save,
             table_bits: tb,
             tabs: self.dict.and_then(Dict::tables),
+            tok4: false,
         };
         let mut i = 0;
         for c in cuts.windows(2) {
@@ -1237,7 +1344,7 @@ impl Coder {
     /// Returns the estimated size of lits in bits.
     fn lit_bits(&mut self, lits: &[u8]) -> usize {
         self.histogram(lits, 256);
-        self.tmp[0].set_code(LITS, &self.hist);
+        self.tmp[0].set_code(&self.hist, 256);
         self.tmp[0].cost(&self.hist, 256).0
     }
 
@@ -1276,17 +1383,32 @@ impl Coder {
     /// With fast_code, it takes the current or a dictionary table when that is smaller than
     /// storing, and otherwise only tries one new table.
     /// If v doesn't fit, the block fails.
-    fn put(&mut self, out: &mut Out, recs: &mut Vec<u8>, k: usize, v: &[u8], pc: PutCfg) {
+    /// It returns the offset in recs and the mode of the new table it wrote, if it wrote one.
+    fn put(
+        &mut self,
+        out: &mut Out,
+        recs: &mut Vec<u8>,
+        k: usize,
+        v: &[u8],
+        pc: PutCfg,
+    ) -> Option<(usize, usize)> {
         let PutCfg {
             fast_code,
             lit_save,
             table_bits,
             tabs,
+            tok4,
         } = pc;
         let layout = k;
         let k = k.min(LITS);
-        // The values of the stream are below syms.
-        let syms = 2 * CODE_BYTES[k];
+        // The values of the stream are below syms. New tables take code_bytes or class_bytes.
+        let (mut syms, mut code_bytes) = (2 * CODE_BYTES[k], CODE_BYTES[k]);
+        let (mut class_bytes, mut max_entropy) = (CLASS_BYTES[layout], MAX_ENTROPY[k]);
+        if k == TOK && tok4 {
+            // The tokens of a block with entries (SPEC_DICT.md 2.4).
+            (syms, code_bytes) = (ENT_TOKS, ENT_TOKS / 2);
+            (class_bytes, max_entropy) = (ENT_CLASS_BYTES, ENT_MAX_ENTROPY);
+        }
         // Coding v must take fewer bytes than limit.
         let mut limit = v.len();
         if k == LITS && lit_save > 0 {
@@ -1327,22 +1449,19 @@ impl Coder {
                 // is only computed when it can stop a table.
                 let mut low = table_bits + block_bits;
                 if low < best_bits
-                    && best_bits
-                        <= low + ((v.len() * MAX_ENTROPY[k] + 255) >> 8) + 8 * CODE_BYTES[k]
+                    && best_bits <= low + ((v.len() * max_entropy + 255) >> 8) + 8 * code_bytes
                 {
                     low += entropy_bits(&self.hist[..syms], v.len());
                 }
-                if v.len() >= fast_code && low + 8 * CODE_BYTES[k] < best_bits {
+                if v.len() >= fast_code && low + 8 * code_bytes < best_bits {
                     let t = &mut self.tmp[0];
-                    t.set_code(k, &self.hist);
+                    t.set_code(&self.hist, syms);
                     let extra = table_bits + 8 * t.n + block_bits;
                     if take(&t.lens, &self.hist, syms, extra, &mut best_bits) {
                         best = Some(Pick::Tmp(0));
                     }
                 }
-                if (fast_code == 0 || v.len() < fast_code)
-                    && low + 8 * CLASS_BYTES[layout] < best_bits
-                {
+                if (fast_code == 0 || v.len() < fast_code) && low + 8 * class_bytes < best_bits {
                     let t = &mut self.tmp[1];
                     t.set_class(layout, &self.hist, syms);
                     let extra = table_bits + 8 * t.n + block_bits;
@@ -1379,32 +1498,39 @@ impl Coder {
                 if self.pv.encode(&mut o[hdr..], v, t).is_ok() {
                     put_uvarint(recs, (size << 3 | mode) as u64);
                     out.n += size;
-                    if let Pick::Tmp(i) = pick {
-                        recs.extend_from_slice(&self.tmp[i].b[..n]);
-                        self.cur[k].clone_from(&self.tmp[i]);
-                        self.have[k] = true;
-                    }
-                    return;
+                    // Sink: add(layout, hist[..syms], mode, size + n).
+                    let Pick::Tmp(i) = pick else {
+                        return None;
+                    };
+                    let at = recs.len();
+                    recs.extend_from_slice(&self.tmp[i].b[..n]);
+                    self.cur[k].clone_from(&self.tmp[i]);
+                    self.have[k] = true;
+                    return Some((at, mode));
                 }
             }
         }
         if room < v.len() {
             out.limit = -1;
-            return;
+            return None;
         }
+        // Sink: add(layout, hist[..syms], STORED, v.len()) of values it histogrammed.
         out.append(v);
         put_uvarint(recs, (v.len() as u64) << 3);
+        None
     }
 }
 
 /// What put codes a stream with, besides the values: Encoder's fast_code, lit_save, what a new
-/// table costs on top of its size, and the dictionary tables, if any.
+/// table costs on top of its size, the dictionary tables, if any, and whether tokens have the
+/// range of a block with entries.
 #[derive(Clone, Copy)]
 struct PutCfg<'a> {
     fast_code: usize,
     lit_save: u32,
     table_bits: usize,
     tabs: Option<&'a DictTables>,
+    tok4: bool,
 }
 
 /// The table put takes: the current one, one of the dictionary, or a new one.
@@ -1451,9 +1577,9 @@ impl Table {
         cost(&self.lens, h, syms)
     }
 
-    /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.
-    pub(super) fn set_code(&mut self, k: usize, h: &[u64; 256]) {
-        let syms = 2 * CODE_BYTES[k];
+    /// Sets t to the Huffman code of h, as code lengths of a stream of values below syms. h must
+    /// not be empty.
+    pub(super) fn set_code(&mut self, h: &[u64; 256], syms: usize) {
         assert!(
             pivco::build_lengths(&h[..syms], &mut self.lens),
             "empty histogram"
@@ -1466,10 +1592,10 @@ impl Table {
     /// Sets t to the class lengths of h for layout k (SPEC_SIMD.md 2.3). The values of the stream
     /// are below syms.
     pub(super) fn set_class(&mut self, k: usize, h: &[u64; 256], syms: usize) {
-        let mut cl = [0u8; 24];
+        let mut cl = [0u8; 2 * ENT_CLASS_BYTES];
         let n;
         if k == TOK {
-            n = tok_class_lens(h, &mut cl, &mut self.lens);
+            n = tok_class_lens(h, syms, &mut cl, &mut self.lens);
         } else {
             let lay = &LAYOUTS[k];
             let (mut w, mut lim) = ([0u64; 24], [0u8; 24]);
@@ -1504,42 +1630,111 @@ impl Table {
     }
 }
 
-/// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. It
-/// returns the number of class lengths. Go's `simdTokClassLens`.
-fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> usize {
-    const GROUPS: usize = 14;
+/// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. The
+/// tokens are below syms: 136, or ENT_TOKS in a block with entries, whose class lengths add the
+/// groups of entry codes and their flag code (`SPEC_DICT.md` 2.4). It returns the number of class
+/// lengths. Go's `simdTokClassLens`.
+fn tok_class_lens(
+    h: &[u64; 256],
+    syms: usize,
+    cl: &mut [u8; 2 * ENT_CLASS_BYTES],
+    lens: &mut [u8; 256],
+) -> usize {
     const MAX: u8 = pivco::MAX_CODE_LEN as u8;
-    let grp = &LAYOUTS[TOK];
-    let mut w = [0u64; GROUPS];
+    // The layout of entry codes adds 4 groups, and has those of SPEC_SIMD.md A.4 for codes 0-33.
+    let grp = &TOK4_LAYOUT;
+    let groups = if syms > 136 { 18 } else { 14 };
+    // The flag code of match length code ml: of codes 0-31, 32-33 or entry codes.
+    let fset = |ml: usize| (ml >> 5) + ml / ENT_CODE;
+    let mut w = [0u64; 18];
     let mut fw = [[0u64; 4]; 2];
-    for v in 0..136 {
+    for v in 0..syms {
         w[grp.class[v >> 2] as usize] += h[v];
-        fw[v >> 7][v & 3] += h[v];
+        if v < 136 {
+            fw[v >> 7][v & 3] += h[v];
+        }
     }
-    // Flag codes for match length codes 0-31 and 32-33.
-    let mut f = [[0u8; 4]; 2];
-    let mut max_f = [0u8; 2];
+    let mut f = [[0u8; 4]; 3];
+    let mut max_f = [0u8; 3];
     for i in 0..2 {
         limited_lens(&fw[i], &[3; 4], &mut f[i]);
         max_f[i] = *f[i].iter().max().unwrap();
     }
-    let mut lim = [MAX; GROUPS];
-    for ml in 0..34 {
-        let c = grp.class[ml] as usize;
-        lim[c] = lim[c].min(MAX - grp.inlen[ml] - max_f[ml >> 5]);
+    let mut n = groups + 8;
+    if groups > 14 {
+        // Entry codes have no flags 1 and 3, as their bit 0 must be 0, so the only complete code
+        // has 1 bit for flags 0 and 2, whichever are used. limited_lens would give a code to flag
+        // 1 with fewer than two of them.
+        (f[2][0], f[2][2], max_f[2]) = (1, 1, 1);
+        n += 4;
     }
-    limited_lens(&w, &lim, &mut cl[..GROUPS]);
-    cl[GROUPS..GROUPS + 4].copy_from_slice(&f[0]);
-    cl[GROUPS + 4..GROUPS + 8].copy_from_slice(&f[1]);
+    let mut lim = [MAX; 18];
+    for ml in 0..syms / 4 {
+        let c = grp.class[ml] as usize;
+        lim[c] = lim[c].min(MAX - grp.inlen[ml] - max_f[fset(ml)]);
+    }
+    limited_lens(&w[..groups], &lim[..groups], &mut cl[..groups]);
+    for (i, f) in f.iter().enumerate().take((n - groups) / 4) {
+        cl[groups + 4 * i..groups + 4 * i + 4].copy_from_slice(f);
+    }
     *lens = [0; 256];
-    for v in 0..136 {
+    for v in 0..syms {
         let ml = v >> 2;
-        let (g, fl) = (cl[grp.class[ml] as usize], f[ml >> 5][v & 3]);
+        let (g, fl) = (cl[grp.class[ml] as usize], f[fset(ml)][v & 3]);
         if g != 0 && fl != 0 {
             lens[v] = g + grp.inlen[ml] + fl;
         }
     }
-    GROUPS + 8
+    n
+}
+
+/// Gives the token tables at tabs in recs the form of a block with entries (`SPEC_DICT.md` 2.4):
+/// code lengths of 200 tokens, the last 64 without codes, and class lengths with the groups of
+/// entry codes, without codes, and their flag code. The tables keep their codes, so the chunks
+/// code as they are. Only a block whose first chunks have no entries has such tables, so this is
+/// rare. Go's `expandTokTabs`.
+fn expand_tok_tabs(recs: &mut Vec<u8>, tabs: &mut Vec<usize>) {
+    // The sizes of code and class lengths, without and with entries.
+    const SIZES: [[usize; 2]; 2] = [
+        [CODE_BYTES[TOK], ENT_TOKS / 2],
+        [CLASS_BYTES[TOK], ENT_CLASS_BYTES],
+    ];
+    let grow: usize = tabs
+        .iter()
+        .map(|&t| SIZES[t & 1][1] - SIZES[t & 1][0])
+        .sum();
+    let mut r = recs.len();
+    recs.resize(r + grow, 0);
+    // From the last table back, the records after each table move up to w, and the table goes
+    // below them.
+    let mut w = recs.len();
+    for &t in tabs.iter().rev() {
+        let (at, s) = (t >> 1, SIZES[t & 1]);
+        let end = at + s[0];
+        w -= r - end;
+        recs.copy_within(end..r, w);
+        // Code lengths keep their bytes, and the tokens after them have none.
+        let mut b = [0u8; ENT_TOKS / 2];
+        b[..s[0]].copy_from_slice(&recs[at..end]);
+        if t & 1 == 1 {
+            // Class lengths keep groups 0-13, then have the 4 entry groups, the flag codes of
+            // match length codes 0-31 and 32-33, and the flag code of entries (see
+            // tok_class_lens).
+            let mut l = [0u8; 2 * ENT_CLASS_BYTES];
+            for i in 0..2 * s[0] {
+                l[i + i / 14 * 4] = b[i / 2] >> (4 * (i & 1)) & 15;
+            }
+            (l[26], l[28]) = (1, 1);
+            b = [0; ENT_TOKS / 2];
+            for (i, &v) in l.iter().enumerate() {
+                b[i / 2] |= v << (4 * (i & 1));
+            }
+        }
+        w -= s[1];
+        recs[w..w + s[1]].copy_from_slice(&b[..s[1]]);
+        r = at;
+    }
+    tabs.clear();
 }
 
 /// Sets l to the lengths of an optimal complete prefix code for the weights w, with

@@ -20,6 +20,7 @@ use super::encode::{BLOCK_BITS, Encoder, match_back};
 use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
 use crate::block::load_store::{load8, load32, load64};
+use crate::dict::{MAX_ENTRY, PhraseChains};
 
 /// Long hash matches.
 const L_TABLE_BITS: u32 = 20;
@@ -40,7 +41,7 @@ fn get_prev(x: u64) -> usize {
     (x >> 32) as usize
 }
 
-/// A match candidate: it starts at s and copies from offset.
+/// A match candidate: it starts at s and copies from offset, or an entry, at offset s.
 #[derive(Clone, Copy, Default)]
 struct Match {
     offset: usize,
@@ -49,6 +50,12 @@ struct Match {
     score: isize,
     rep: bool,
     nextrep: bool,
+    /// The number + 1 of an entry of the phrase book, which is the match, or 0.
+    ent: usize,
+}
+
+fn bit_len(x: usize) -> isize {
+    (usize::BITS - x.leading_zeros()) as isize
 }
 
 /// What Go's closures of encodeBlockBest capture: the costs, and the best match so far.
@@ -64,6 +71,8 @@ struct Scorer<'s> {
     /// budget.
     split_cost: bool,
     best: Match,
+    /// The index of the phrase book whose entries the block takes, if any.
+    ph: Option<PhraseChains<'s>>,
 }
 
 impl Scorer<'_> {
@@ -169,7 +178,86 @@ impl Scorer<'_> {
             score,
             rep,
             nextrep,
+            ent: 0,
         };
+    }
+
+    /// Makes the entry of the phrase book at p the best match, if it scores better: the longest
+    /// one of the lowest number in its chain, or a shorter one that costs less. An entry costs a
+    /// token and the raw bits of its number, and doesn't extend back. Go's `entAt`.
+    ///
+    /// # Safety
+    /// `p + 8 <= self.src.len()` must hold.
+    #[inline(always)]
+    unsafe fn ent_at(&mut self, ph: PhraseChains<'_>, p: usize) {
+        let src = self.src;
+        // SAFETY: by the caller.
+        let cv = unsafe { load64(src, p) };
+        let mut base = -self.lit_bits * p as isize - self.token_bits;
+        if p - self.next_emit > MAX_LEN {
+            base -= ESCAPE_BITS;
+        }
+        if p > self.next_emit {
+            base -= self.ll_bits;
+        }
+        for e in ph.chain(cv) {
+            let (idx, n) = (e.idx as usize, e.n as usize);
+            let b = &self.best;
+            // The chain goes on with entries of n bytes or fewer.
+            if b.length != 0 && base + self.lit_bits * n as isize <= b.score {
+                return;
+            }
+            if !ph.is_at(e, src, p, cv) {
+                continue;
+            }
+            let score = base + self.lit_bits * n as isize - 16 * (bit_len(idx + 1) - 1);
+            if score > -self.lit_bits * p as isize && (b.length == 0 || score > b.score) {
+                self.best = Match {
+                    offset: p,
+                    s: p,
+                    length: n,
+                    score,
+                    rep: false,
+                    nextrep: false,
+                    ent: idx + 1,
+                };
+            }
+        }
+    }
+
+    /// Makes the first entry of those that cover the best match, a match at a new offset, the
+    /// best match if they cost less: the score favors one long match over entries that cover its
+    /// bytes in more operations that cost less. Bytes past the match gain, and bytes short of it
+    /// cost literals.
+    fn cover(&mut self, ph: PhraseChains<'_>) {
+        let b = self.best;
+        let mut m_cost =
+            self.token_bits + self.symbol_bits + 16 * (bit_len(b.s - b.offset) - 4).max(0);
+        if b.length > MAX_LEN {
+            m_cost += ESCAPE_BITS;
+        }
+        // Each entry adds cost, and the last ends at most MAX_ENTRY-1 bytes past the match, so
+        // entries that cost this much can't win.
+        let lose = m_cost + self.lit_bits * (MAX_ENTRY as isize - 1);
+        let (end, mut p, mut cost, mut first) = (b.s + b.length, b.s, 0, None);
+        while p < end && p < self.s_limit && cost < lose {
+            let (idx, n) = ph.longest(self.src, p);
+            if n == 0 {
+                break;
+            }
+            first.get_or_insert((idx, n));
+            cost += self.token_bits + 16 * (bit_len(idx + 1) - 1);
+            p += n;
+        }
+        if let Some((idx, n)) = first {
+            cost -= self.lit_bits * (p as isize - end as isize);
+            if p < end {
+                cost += self.ll_bits;
+            }
+            if cost < m_cost {
+                (self.best.offset, self.best.length, self.best.ent) = (b.s, n, idx + 1);
+            }
+        }
     }
 
     /// # Safety
@@ -255,6 +343,7 @@ impl<'a> Encoder<'a> {
             ll_bits,
             split_cost: self.knobs.split_cost && self.no_overlap,
             best: Match::default(),
+            ph: self.chains,
         };
         let (mut s, mut repeat) = (self.pos.max(1), self.rep);
         // SAFETY: the block from s has more than MIN_SAVING bytes.
@@ -287,9 +376,19 @@ impl<'a> Encoder<'a> {
                     m.match_at(get_prev(candidate_s), s, cv as u32);
                     m.match_at_repeat(s - repeat, s, cv as u32);
                     m.match_at_repeat(s - repeat + 1, s + 1, (cv >> 8) as u32);
+                    if let Some(ph) = m.ph {
+                        m.ent_at(ph, s);
+                    }
                 }
 
                 if m.best.length > 0 {
+                    if let Some(ph) = m.ph {
+                        // SAFETY: as above.
+                        unsafe {
+                            m.ent_at(ph, s + 1);
+                            m.ent_at(ph, s + 2);
+                        }
+                    }
                     let next_short = s_table[hash4(cv >> 8, S_TABLE_BITS) as usize];
                     let mut s_fwd = s + 1;
                     let mut cv = unsafe { load64(src, s_fwd) };
@@ -359,6 +458,12 @@ impl<'a> Encoder<'a> {
                 cv = unsafe { load64(src, next_s) };
                 s = next_s;
             }
+            if let Some(ph) = m.ph
+                && m.best.ent == 0
+                && !m.best.rep
+            {
+                m.cover(ph);
+            }
             let start_idx = s + 1;
             let best = m.best;
             s = best.s;
@@ -369,7 +474,9 @@ impl<'a> Encoder<'a> {
             if offset < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
-            if best.rep {
+            if best.ent > 0 {
+                self.emit_entry_lits(&src[m.next_emit..base], best.ent - 1, n);
+            } else if best.rep {
                 self.emit_repeat_lits(&src[m.next_emit..base], n);
             } else {
                 self.emit_copy_lits(&src[m.next_emit..base], offset, n);

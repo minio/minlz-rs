@@ -36,7 +36,7 @@ use super::format::{
     MAX_COPY3_OFFSET, MIN_COPY2_OFFSET, MIN_COPY3_OFFSET,
 };
 use super::load_store::{load32, load64};
-use super::simd::{ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
+use super::simd::{ENT_CODE, ENT_TOKS, ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
 use crate::dict::PhraseChains;
 use crate::{Dict, Level};
 
@@ -101,11 +101,13 @@ pub(super) struct Opt {
     pub(super) rep: u32,
 }
 
-/// zstd's optState_t for the SIMD streams: frequencies, and prices in 1/256 bits.
+/// zstd's optState_t for the SIMD streams: frequencies, and prices in 1/256 bits. The tokens have
+/// the values of blocks of type 4. Entry tokens keep a count of 0 until the block takes them, so a
+/// block without entries prices as one of type 2.
 #[derive(Clone, Copy)]
 pub(super) struct Stats {
     lit: [u32; 256],
-    pub(super) tok: [u32; 136],
+    pub(super) tok: [u32; ENT_TOKS],
     pub(super) ll: [u32; 34],
     pub(super) off: [u32; 176],
     pub(super) esc: [u32; 256],
@@ -117,7 +119,7 @@ pub(super) struct Stats {
     /// A bit for each operation stream that is stored, at 8 bits a value, by its TOK to ESC.
     pub(super) stored: u8,
     lit_p: [i32; 256],
-    tok_p: [i32; 136],
+    tok_p: [i32; ENT_TOKS],
     ll_p: [i32; 34],
     off_p: [i32; 176],
     esc_p: [i32; 256],
@@ -569,25 +571,32 @@ impl Parser {
 
     /// Prices the entries of ent_all from opt[cur] as relax prices matches, each at its whole
     /// length, and returns the new last position. Entries leave the repeat offset as it is. Go's
-    /// `relaxEnts` for classic blocks.
-    // Type 4: SIMD blocks price an entry as a token and the raw bits of its number.
+    /// `relaxEnts`.
     fn relax_ents(&mut self, cur: usize, mut last_pos: usize) -> usize {
-        debug_assert!(
-            self.es.is_empty() || !self.simd,
-            "SIMD blocks take no entries yet"
-        );
         let st = self.opt[cur];
         let ll = st.litlen as usize;
+        // A SIMD entry is a token with the literal bit, and the raw bits of its number
+        // (SPEC_DICT.md 2.4).
+        let t = ll.min(1) << 1;
         for i in 0..self.es.len() {
             let e = self.es[i];
             let pos = cur + e.len as usize;
             if pos >= OPT_NUM {
                 continue;
             }
-            // The price of opt[cur] has the header of the literals, which fused literals don't
-            // take.
-            let price = st.price as isize
-                + (entry_cost(ll, e.idx as usize) as isize - hdr(ll) as isize) * BYTE;
+            let price = if self.simd {
+                let b = bit_len(e.idx as usize + 1) as usize - 1;
+                st.price as isize
+                    + 51
+                    + self.op_cost
+                    + self.st.tok_p[(ENT_CODE + b) << 2 | t] as isize
+                    + (b << 8) as isize
+            } else {
+                // The price of opt[cur] has the header of the literals, which fused literals
+                // don't take.
+                st.price as isize
+                    + (entry_cost(ll, e.idx as usize) as isize - hdr(ll) as isize) * BYTE
+            };
             if pos > last_pos || price < self.opt[pos].price as isize {
                 while last_pos < pos {
                     last_pos += 1;
@@ -706,7 +715,7 @@ impl Parser {
     /// repeat offset r0. Literals follow the last one. snap, if set, is the tree of the content,
     /// which parse copies instead of inserting the content, and whether parse borrows its heads
     /// from the pool of snap instead of copying them (see [`Snap::lend`]). ph, if set, is the index
-    /// of a phrase book, whose entries a classic block of type 5 copies.
+    /// of a phrase book, whose entries a classic block of type 5 or a SIMD block of type 4 copies.
     pub(super) fn parse(
         &mut self,
         src: &[u8],
@@ -957,7 +966,7 @@ impl Stats {
     pub(super) fn new() -> Stats {
         Stats {
             lit: [0; 256],
-            tok: [0; 136],
+            tok: [0; ENT_TOKS],
             ll: [0; 34],
             off: [0; 176],
             esc: [0; 256],
@@ -968,7 +977,7 @@ impl Stats {
             esc_sum: 0,
             stored: 0,
             lit_p: [0; 256],
-            tok_p: [0; 136],
+            tok_p: [0; ENT_TOKS],
             ll_p: [0; 34],
             off_p: [0; 176],
             esc_p: [0; 256],
@@ -984,7 +993,9 @@ impl Stats {
         for (l, &c) in self.lit.iter_mut().zip(&h) {
             *l = (c >> 8) + c.min(1);
         }
-        self.tok.fill(1);
+        for (i, v) in self.tok.iter_mut().enumerate() {
+            *v = u32::from(i < 136);
+        }
         for (i, v) in self.ll.iter_mut().enumerate() {
             *v = i.min(1) as u32;
         }
@@ -1021,23 +1032,24 @@ impl Stats {
         set(ESC, &self.esc, self.esc_sum, &mut self.esc_p);
     }
 
-    /// ZSTD_scaleStats.
+    /// ZSTD_scaleStats. Every value gets a count of at least 1, as there, but for the tokens of
+    /// fill 0: only entry tokens have a count of 0, which they keep.
     pub(super) fn rescale(&mut self) {
-        fn sc(t: &mut [u32], log_target: u32) -> u32 {
+        fn sc(t: &mut [u32], log_target: u32, fill: u32) -> u32 {
             let f = sum(t) >> log_target;
             if f > 1 {
                 let sh = f.ilog2();
                 for v in t.iter_mut() {
-                    *v = 1 + (*v >> sh);
+                    *v = (*v >> sh) + (*v | fill).min(1);
                 }
             }
             sum(t)
         }
-        self.lit_sum = sc(&mut self.lit, 12);
-        self.tok_sum = sc(&mut self.tok, 11);
-        self.ll_sum = sc(&mut self.ll, 11);
-        self.off_sum = sc(&mut self.off, 11);
-        self.esc_sum = sc(&mut self.esc, 11);
+        self.lit_sum = sc(&mut self.lit, 12, 1);
+        self.tok_sum = sc(&mut self.tok, 11, 0);
+        self.ll_sum = sc(&mut self.ll, 11, 1);
+        self.off_sum = sc(&mut self.off, 11, 1);
+        self.esc_sum = sc(&mut self.esc, 11, 1);
     }
 
     /// Adds a committed sequence, after the literals lits, to the statistics, as the SIMD
@@ -1064,6 +1076,12 @@ impl Stats {
             } else {
                 self.add_ll(ll);
             }
+        }
+        if q.off & ENTRY != 0 {
+            // Entry off & !ENTRY, whose number has bit_len(number + 1) - 1 raw bits.
+            let b = bit_len((q.off & !ENTRY) as usize + 1) as usize - 1;
+            self.add_tok((ENT_CODE + b) << 2 | t);
+            return;
         }
         if off == rep {
             t |= 1;
