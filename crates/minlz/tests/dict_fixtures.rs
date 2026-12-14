@@ -36,13 +36,6 @@ const DECODE_PENDING: &[u8] = &[];
 /// add theirs.
 const IDENTICAL_LEVELS: &[i32] = &[-1, 1, 2, 3, 8];
 
-/// Reports whether Go's blocks at level take entries of a phrase book, if the dictionary has one
-/// (Go's `usesPhrases`): blocks of types 4 and 5, which the Rust encoders don't write yet. Every
-/// level but SuperFast takes them. The encoders of types 4 and 5 remove this.
-fn takes_entries(d: &Dict, level: i32) -> bool {
-    d.info().phrase_entries.is_some() && level != -1
-}
-
 struct Fixtures {
     files: HashMap<String, Vec<u8>>,
     manifest: String,
@@ -191,17 +184,14 @@ fn blocks_decode() {
 fn blocks_encode_as_go() {
     let fx = Fixtures::load();
     let mut dicts = HashMap::new();
-    let (mut checked, mut pending) = (0, 0);
+    // Blocks checked by level and type.
+    let mut checked = std::collections::BTreeMap::<i32, [usize; 6]>::new();
     for b in fx
         .blocks()
         .into_iter()
         .filter(|b| IDENTICAL_LEVELS.contains(&b.level))
     {
         let d = dicts.entry(b.dict).or_insert_with(|| fx.dict(b.dict));
-        if takes_entries(d, b.level) {
-            pending += 1;
-            continue;
-        }
         let mut out = Vec::new();
         d.encode(
             &mut out,
@@ -216,10 +206,14 @@ fn blocks_encode_as_go() {
             b.input,
             b.level
         );
-        checked += 1;
+        checked.entry(b.level).or_default()[block_type(b.block) as usize] += 1;
     }
-    eprintln!("{checked} blocks as Go's, {pending} with entries pending");
-    assert!(checked >= 200, "only {checked} blocks");
+    for (level, t) in &checked {
+        eprintln!("L{level}: blocks as Go's by type: {t:?}");
+    }
+    let n: usize = checked.values().flatten().sum();
+    let t5: usize = checked.values().map(|t| t[5]).sum();
+    assert!(n >= 270 && t5 >= 30, "only {checked:?} blocks");
 }
 
 /// Every level encodes every input with every dictionary to a block that decodes.
@@ -363,11 +357,35 @@ fn cycled(corpus: &[u8], start: usize, n: usize) -> Vec<u8> {
     corpus.iter().cycle().skip(start).take(n).copied().collect()
 }
 
-/// The classic levels encode blocks of 16 bytes to 4 MiB after content of 0, 300, 64 KiB with a
-/// repeat position and 128 KiB, of JSON records or text, byte for byte as Go does with its
-/// noasm encoders: every setup and size class they take by default. Blocks after content with a
-/// repeat position start with its bytes, so they start with a repeat. Large blocks at Ultra and
-/// Smallest are slow without optimizations.
+/// Dictionaries with phrase books that Go builds from samples of corpus, with 16 KiB of content,
+/// for the classic levels that take entries: Fastest, Balanced, Smallest and Ultra.
+fn go_built(go: &GoDict, k: usize, corpus: &[u8]) -> Vec<(String, Dict)> {
+    let p = |n: &str| go.dir.join(n).to_str().unwrap().to_string();
+    let out = p(&format!("built{k}"));
+    let mut args = ["build", "-levels", "1,2,3,8", "-size", "16384", &out]
+        .map(String::from)
+        .to_vec();
+    for (i, s) in corpus[..256 << 10].chunks(2 << 10).enumerate() {
+        let f = p(&format!("sample{k}-{i}"));
+        std::fs::write(&f, s).unwrap();
+        args.push(f);
+    }
+    go.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    [1, 2, 3, 8]
+        .map(|l| {
+            let b = std::fs::read(Path::new(&out).join(format!("L{l}.mzd"))).unwrap();
+            (format!("built L{l}"), Dict::parse(&b).unwrap())
+        })
+        .into()
+}
+
+/// The classic levels encode blocks of 16 bytes to 4 MiB of JSON records or text, byte for byte
+/// as Go does with its noasm encoders: every setup and size class they take by default. The
+/// dictionaries have content of 0, 300, 64 KiB with a repeat position and 128 KiB, or phrase
+/// books: those of the fixtures built for the classic levels, the one without content, and some
+/// that Go builds from the corpus. Blocks after content with a repeat position start with its
+/// bytes, so they start with a repeat. Large blocks at Ultra and Smallest are slow without
+/// optimizations.
 #[test]
 fn rust_encodes_as_go_live() {
     let Some(go) = go_helper() else {
@@ -376,6 +394,33 @@ fn rust_encodes_as_go_live() {
     };
     let fx = Fixtures::load();
     let corpora = [fx.input("stream").to_vec(), sawyer_words(600 << 10)];
+    let builder = GoDict::new(go.clone(), "build");
+    // The dictionaries of each corpus, with their names and repeat positions.
+    let dicts: Vec<Vec<(String, Dict, Option<usize>)>> = corpora
+        .iter()
+        .enumerate()
+        .map(|(k, corpus)| {
+            let content = |n, rp| {
+                let d = Dict::from_content(&corpus[..n], rp).unwrap();
+                (format!("content {n}"), d, rp)
+            };
+            let mut ds = vec![
+                content(0, None),
+                content(300, Some(280)),
+                content(64 << 10, Some(60000)),
+                content(128 << 10, None),
+            ];
+            for name in ["L1", "L2", "L3", "L8", "phrases"] {
+                ds.push((name.into(), fx.dict(name), None));
+            }
+            ds.extend(
+                go_built(&builder, k, corpus)
+                    .into_iter()
+                    .map(|(n, d)| (n, d, None)),
+            );
+            ds
+        })
+        .collect();
     const SIZES: [usize; 17] = [
         16,
         17,
@@ -396,28 +441,15 @@ fn rust_encodes_as_go_live() {
         4 << 20,
     ];
     let slow = cfg!(debug_assertions);
-    // Blocks checked by type: 0 or 1 (stored or without the dictionary), 3.
-    let checked = [0; 2].map(std::sync::atomic::AtomicUsize::new);
+    // Blocks checked by level and type.
+    let checked = [[0; 6]; 5].map(|t| t.map(std::sync::atomic::AtomicUsize::new));
     std::thread::scope(|sc| {
         for (i, level) in [-1, 1, 2, 3, 8].into_iter().enumerate() {
-            let (go, corpora, checked) = (go.clone(), &corpora, &checked);
+            let (go, corpora, dicts, checked) = (go.clone(), &corpora, &dicts, &checked[i]);
             sc.spawn(move || {
                 let go = GoDict::new(go, &format!("live{i}"));
                 for (k, corpus) in corpora.iter().enumerate() {
-                    let content = |n| &corpus[..n];
-                    let dicts = [
-                        (Dict::from_content(content(0), None).unwrap(), None),
-                        (
-                            Dict::from_content(content(300), Some(280)).unwrap(),
-                            Some(280),
-                        ),
-                        (
-                            Dict::from_content(content(64 << 10), Some(60000)).unwrap(),
-                            Some(60000),
-                        ),
-                        (Dict::from_content(content(128 << 10), None).unwrap(), None),
-                    ];
-                    for (d, rp) in &dicts {
+                    for (dn, d, rp) in &dicts[k] {
                         let cs = d.content_size();
                         for n in SIZES {
                             let max = match level {
@@ -433,7 +465,7 @@ fn rust_encodes_as_go_live() {
                             let mut b = Vec::new();
                             d.encode(&mut b, &src, minlz::Level::try_from(level).unwrap())
                                 .unwrap();
-                            let name = format!("corpus {k}, content {cs}, {n} bytes, L{level}");
+                            let name = format!("corpus {k}, {dn}, {n} bytes, L{level}");
                             reference_check(d, &b, &src, &name);
                             let mut out = Vec::new();
                             d.decode(&mut out, &b).unwrap();
@@ -446,7 +478,7 @@ fn rust_encodes_as_go_live() {
                                 want.len(),
                                 b.iter().zip(&want).take_while(|(a, b)| a == b).count()
                             );
-                            checked[usize::from(block_type(&b) == 3)]
+                            checked[block_type(&b) as usize]
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
@@ -454,9 +486,15 @@ fn rust_encodes_as_go_live() {
             });
         }
     });
-    let [plain, t3] = checked.map(|n| n.into_inner());
-    eprintln!("{} blocks as Go's, {t3} of type 3", plain + t3);
-    assert!(t3 > plain, "{t3} blocks of type 3, {plain} others");
+    let checked = checked.map(|t| t.map(|n| n.into_inner()));
+    for (level, t) in [-1, 1, 2, 3, 8].iter().zip(checked) {
+        eprintln!("L{level}: blocks as Go's by type: {t:?}");
+        assert!(t[3] > t[0], "L{level}: blocks by type: {t:?}");
+        assert!(
+            *level == -1 || t[5] > t[0] / 2,
+            "L{level}: blocks by type: {t:?}"
+        );
+    }
 }
 
 /// The block types of the data chunks of `stream`.

@@ -822,4 +822,6 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
 }
 
 #[cfg(test)]
+mod phrase_tests;
+#[cfg(test)]
 mod tests;
