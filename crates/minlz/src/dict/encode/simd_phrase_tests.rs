@@ -181,6 +181,70 @@ fn simd_phrases() {
     }
 }
 
+/// TestDictEncodeSetupB at the SIMD levels with setup B: blocks of contents of up to 128 KiB, with
+/// and without a repeat position and a phrase book, in blocks of up to 64 KiB, of new records and
+/// from the repeat position on, decode as check4 checks, and encode the same again after a block
+/// of another size, with tables from the pools.
+#[test]
+#[cfg_attr(miri, ignore = "large blocks")]
+fn simd_setup_b() {
+    let _g = force_setup(Some(Setup::B));
+    let recs = records(2, 64 << 10);
+    let sizes = [
+        1,
+        16,
+        17,
+        18,
+        19,
+        20,
+        32,
+        33,
+        100,
+        1 << 10,
+        (1 << 10) + 1,
+        4 << 10,
+        (4 << 10) + 1,
+        16 << 10,
+        (16 << 10) + 1,
+        64 << 10,
+    ];
+    let mut types = [0; 5];
+    for cl in [0, 1, 300, 4 << 10, 64 << 10, MAX_DICT_CONTENT_SIZE] {
+        let content = records(1, cl);
+        for rep in [None, Some(cl / 2)]
+            .into_iter()
+            .filter(|r| r.is_none_or(|r| r < cl))
+        {
+            for d in [
+                test_simd_dict(&content, rep, None, None).0,
+                test_simd_dict(&content, rep, None, Some(&record_entries())).0,
+            ] {
+                let rd = ref_dict(&d);
+                for n in sizes {
+                    let r = d.repeat().min(cl);
+                    let at = [&content[cl - r..], &recs[..n]].concat()[..n].to_vec();
+                    for src in [&recs[..n], &at[..]] {
+                        for level in [Level::FastestSimd, Level::BalancedSimd] {
+                            let name = format!(
+                                "content {cl}, repeat {rep:?}, book {}, {n} bytes, {level:?}",
+                                d.phrases().is_some()
+                            );
+                            let b = encode(&d, src, level);
+                            check4(&d, &rd, src, &b, &name);
+                            if let Some(h) = d.block_header(&b).unwrap() {
+                                types[h.typ as usize] += 1;
+                            }
+                            encode(&d, &recs[n / 3..], level);
+                            assert!(encode(&d, src, level) == b, "{name}: the block changed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(types[2] > 0 && types[4] > 0, "block types {types:?}");
+}
+
 /// TestDictEncodeSIMDPhrases: a block whose first chunk of operations holds no entries, and the
 /// second does. Its token tables before the first entry get the form of type 4.
 #[test]
