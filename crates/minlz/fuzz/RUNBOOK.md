@@ -35,6 +35,7 @@ cargo +nightly fuzz list
 #   dict_parse
 #   dict_decode
 #   dict_stream
+#   dict_roundtrip
 ```
 
 ## 1. Seed the corpus
@@ -138,6 +139,7 @@ cargo +nightly fuzz run simd_decode             -- -max_total_time=1200 -jobs=8 
 cargo +nightly fuzz run dict_parse              -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run dict_decode             -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run dict_stream             -- -max_total_time=1200 -jobs=8 -workers=8
+cargo +nightly fuzz run dict_roundtrip          -- -max_total_time=1200 -jobs=8 -workers=8
 ```
 
 `bash run.sh` runs every target in turn (`MAX_SECS`, `JOBS`, `WORKERS`;
@@ -252,6 +254,7 @@ If any target finds a crash, add the minimised seed to
 | `index_load`               | `Index::load` and `remove_index_headers` on any bytes → no panic; `append_to` → `load` round-trips. |
 | `dict_parse`               | Dictionary with its ID set to its hash: `Dict::parse` and the reference parser accept alike and agree on ID, content, repeat, comment, phrase book and tables; bytes kept; `with_comment` keeps the ID. |
 | `dict_decode`              | Selector byte: a fixture dictionary (below 0x80) or one from the input (3-byte size, ID set), then a block of types 2-5 (SIMD ≤ 1 MiB). `Dict::decode` (SIMD in place and after the content) and decoding after the content in dst, SIMD on every exec tier, all as the reference decoder. |
+| `dict_roundtrip`           | Selector byte: a fixture dictionary (below 0x80), or a content from the input (3-byte size, at most 128 KiB; bit 0 of the selector adds a repeat position from the next byte), then the data. Every level, the ultra ones up to 64 KiB: the block fits `max_encoded_len` and decodes back with `Dict::decode` and the reference decoder. |
 | `dict_stream`              | Flags byte. Decode mode: edits (chunk copies and removals), then a stream; the flags select the application dictionaries (`L6`, `c4k` of the fixtures), fixing the IDs of embedded dictionaries with checksums ignored, and 1000-byte reads. `Read`, `decode_concurrent` and `skip` agree on output, error and missing dictionary ID; decodable streams read alike from their index's entries with `build_at` and `ReadSeeker::read_at`. Round-trip mode: dictionary, level, block size and writer bytes, then data, written by `Writer` or `MtWriter` and read back every way. |
 | `pivco_*`                  | See [`README.md`](README.md). |
 

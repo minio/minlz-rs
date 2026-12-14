@@ -18,6 +18,7 @@ in Rust).
 | `pivco_table`              | `FuzzTable`, `FuzzLengths` | pivco `Table::set_lengths` / `build_lengths` on arbitrary lengths and histograms, round-tripping a payload. |
 | `dict_parse`               | `FuzzParseDict`          | `Dict::parse` and the reference parser agree on any dictionary (ID set to its hash first), and on its ID, content, repeat, comment, phrase book entries and tables; `with_comment` keeps the ID. |
 | `dict_decode`              | `FuzzDictDecode{MinLZ,SIMD}` | Blocks of types 2-5, with a fixture dictionary or one from the input: `Dict::decode` with SIMD blocks in place and after the content, and decoding after the content as stream readers do, SIMD blocks on every exec tier, all as the reference decoder. |
+| `dict_roundtrip`           | `FuzzDictEncode{Content,Phrases}` | Data encoded with a dictionary at every level (a fixture dictionary with phrase book and tables, or content from the input with an optional repeat position) fits `max_encoded_len` and decodes back with `Dict::decode` and the reference decoder. |
 | `dict_stream`              | `FuzzDictStreamRef`      | Streams with dictionaries, embedded and by ID, with chunks moved by edits: `Read`, `decode_concurrent` and `skip` agree, also up to an error and on a missing dictionary; decodable streams read alike from the entries of their index (`build_at`, `ReadSeeker`). A second mode round-trips through both writers with a fixture dictionary. Without a reference stream decoder, unlike Go. |
 
 ASan's redzones around libFuzzer's exact-size input and exact-capacity

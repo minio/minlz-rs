@@ -107,6 +107,7 @@ jobs:
           - dict_parse
           - dict_decode
           - dict_stream
+          - dict_roundtrip
         # arm64 runs the targets aimed at the NEON kernels: the pivco ones
         # compare every kernel tier, simd_decode and dict_decode run each
         # exec tier with its pivco tier. suffix keeps their caches and

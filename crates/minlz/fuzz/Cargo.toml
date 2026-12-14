@@ -108,3 +108,10 @@ path = "fuzz_targets/dict_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dict_roundtrip"
+path = "fuzz_targets/dict_roundtrip.rs"
+test = false
+doc = false
+bench = false
