@@ -20,7 +20,7 @@ use std::io;
 use crate::Error as BlockError;
 
 /// Error raised by the MinLZ stream codec.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
     /// The stream is structurally malformed (bad chunk header, truncated
@@ -45,7 +45,9 @@ pub enum Error {
     /// methods return it inside an [`io::ErrorKind::InvalidInput`] error; carries a short,
     /// stable reason for diagnostics — do not match on its exact text.
     Config(&'static str),
-    /// The stream names a dictionary by its ID (chunk 0x22) that the reader wasn't given.
+    /// The stream names a dictionary by its ID (chunk 0x22) that the reader wasn't given
+    /// (`SPEC_DICT.md` 3.2). The reader stops at the chunk that names it. It is not an error in
+    /// the stream, so its [`io::Error`] has the kind [`io::ErrorKind::NotFound`].
     /// Equivalent to Go `DictMissingError`.
     DictMissing(u64),
 }
@@ -89,6 +91,7 @@ impl From<Error> for io::Error {
     fn from(e: Error) -> io::Error {
         match e {
             cfg @ Error::Config(_) => io::Error::new(io::ErrorKind::InvalidInput, cfg),
+            missing @ Error::DictMissing(_) => io::Error::new(io::ErrorKind::NotFound, missing),
             other => io::Error::new(io::ErrorKind::InvalidData, other),
         }
     }

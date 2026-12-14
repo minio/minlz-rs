@@ -580,6 +580,48 @@ pub(crate) fn encode_chunk_body(
     Ok(if n < src.len() { n } else { 0 })
 }
 
+/// The chunk that a stream stores a block in, by the block's type: MinLZ blocks (types 0, 3 and
+/// 5) in chunk 0x02, SIMD blocks (types 1, 2 and 4) in chunk 0x10 (`SPEC_DICT.md` 3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkBlock {
+    MinLz,
+    Simd,
+}
+
+/// Encodes a block with the dictionary `dict` as a stream-chunk body to `dst[start..]`, as
+/// [`encode_chunk_body`] does without one, and returns its size and the chunk it goes in. The size
+/// is 0 if the block doesn't compress; the stream then stores it in a 0x01 chunk.
+///
+/// `src` is the content of `dict` followed by the block, `src[dict.content_size()..]`: stream
+/// writers keep the content in front of each input buffer, so encoders can resume after it where
+/// the block is. The content and the block fit [`MAX_BLOCK_SIZE`].
+///
+/// The encoders that fill this in keep to:
+/// - The body is the block without its indicator byte: for [`ChunkBlock::MinLz`] the header
+///   varint (the decoded size of the block or'ed with its type << 24) and the body of a block of
+///   type 0, 3 or 5; for [`ChunkBlock::Simd`] a SIMD block of type 1, 2 or 4.
+/// - SIMD blocks only at the SIMD levels, whose streams have the SIMD flag.
+/// - The size is less than that of the block, else 0.
+/// - `dst` grows to what the encoder needs past `start` and keeps its length: streams reuse it
+///   without zeroing it again, as with [`encode_chunk_body`].
+/// - The writer computes the checksum or hash, of the block alone.
+pub(crate) fn encode_chunk_body_dict(
+    dst: &mut Vec<u8>,
+    start: usize,
+    src: &[u8],
+    dict: &Dict,
+    level: Level,
+) -> Result<(usize, ChunkBlock), Error> {
+    // Until the dictionary encoders land: blocks of types 0 and 1, which decode with any dictionary.
+    let n = encode_chunk_body(dst, start, &src[dict.content_size()..], level)?;
+    let chunk = if level.is_simd() {
+        ChunkBlock::Simd
+    } else {
+        ChunkBlock::MinLz
+    };
+    Ok((n, chunk))
+}
+
 /// Writes `src` to `dst` as `varint(len) + body` at the classic levels, or as a SIMD block, and
 /// returns its size, or 0 if it doesn't compress into `dst` less its last [`ENCODE_SLACK`] bytes.
 fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {

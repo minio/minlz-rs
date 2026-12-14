@@ -209,6 +209,8 @@ impl<R: Read + Seek> ReadSeeker<R> {
             self.reader.stream_start = 0..=0;
             self.reader.decoded.clear();
             self.reader.decoded_pos = 0;
+            self.reader.dict = None;
+            self.reader.want_dict = false;
             let _ = self.reader.fill_buf()?;
         }
 
@@ -232,6 +234,10 @@ impl<R: Read + Seek> ReadSeeker<R> {
         self.reader.simd = true;
         self.reader.max_block = self.reader.max_block_user;
         self.reader.stream_start = 0..=u_off;
+        // Until the next identifier there is no dictionary, so blocks that use one are corrupt
+        // (`SPEC_DICT.md` 3.4: entries of a 0x40 index).
+        self.reader.dict = None;
+        self.reader.want_dict = false;
         // Hard-reset block state: clearing the decoded buffer makes the
         // next data chunk's `block_start += decoded.len()` a no-op, so
         // block_start at the new chunk equals u_off as desired.

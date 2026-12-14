@@ -21,17 +21,20 @@
 
 use std::io::{self, Write};
 
-use crate::block;
+use crate::block::{self, ChunkBlock};
+use crate::dict::Dict;
 use crate::index::Index;
 use crate::xxh3;
 
 use super::crc::masked_crc32c;
 use super::error::Error;
 use super::format::{
-    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
-    CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_PADDING, CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE,
-    MAX_BLOCK_SIZE, MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
-    MIN_BLOCK_SIZE, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, make_stream_header, put_uvarint,
+    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_EOF,
+    CHUNK_TYPE_MINLZ_COMPRESSED_DATA, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_PADDING,
+    CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE, DICT_ID_SIZE, MAX_BLOCK_SIZE,
+    MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_BLOCK_SIZE,
+    MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, make_dict_stream_header, make_stream_header,
+    put_uvarint,
 };
 
 /// Byte counts reported by [`Writer::written`] and [`MtWriter::written`](super::MtWriter::written).
@@ -53,6 +56,15 @@ pub struct WriterBuilder {
     flush_on_write: bool,
     generate_index: bool,
     append_index: bool,
+    dict: Option<StreamDict>,
+}
+
+/// The dictionary that a writer encodes blocks with, and whether its streams name it by its ID
+/// (chunk 0x22) or embed it (chunk 0x21).
+#[derive(Clone)]
+pub(super) struct StreamDict {
+    pub(super) dict: Dict,
+    pub(super) by_id: bool,
 }
 
 impl Default for WriterBuilder {
@@ -65,6 +77,7 @@ impl Default for WriterBuilder {
             flush_on_write: false,
             generate_index: true,
             append_index: false,
+            dict: None,
         }
     }
 }
@@ -77,8 +90,38 @@ impl WriterBuilder {
 
     /// Set the maximum uncompressed block size.  Must lie in
     /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]`; validated by [`build`](Self::build).
+    ///
+    /// With a [dictionary](Self::dict), blocks hold this size minus the size of its content
+    /// ([`Dict::content_size`]), so decoders need the same memory as without one. The size must
+    /// be larger than the content: for blocks of 64 KiB after 128 KiB of content, it is 192 KiB.
     pub fn block_size(mut self, n: usize) -> Self {
         self.block_size = n;
+        self
+    }
+
+    /// Encode blocks with the dictionary `d`, at every level, and embed it in the stream without
+    /// its comment (chunk 0x21), so readers need nothing else to decode the stream. Blocks get
+    /// smaller, as described at [`block_size`](Self::block_size). Equivalent to Go's `WriterDict`.
+    ///
+    /// Streams with a dictionary need a decoder for MinLZ format specification v1.2 or later.
+    /// Their indexes are not written yet: [`append_index`](Self::append_index) makes
+    /// [`build`](Self::build) fail, and [`Writer::close_index`] fails.
+    pub fn dict(mut self, d: Dict) -> Self {
+        self.dict = Some(StreamDict {
+            dict: d,
+            by_id: false,
+        });
+        self
+    }
+
+    /// Like [`dict`](Self::dict), but the stream only names the dictionary by its ID (chunk 0x22),
+    /// so readers must be given it, see [`ReaderBuilder::dicts`](super::ReaderBuilder::dicts),
+    /// also when an earlier stream in the same file embeds it. Equivalent to Go's `WriterDictID`.
+    pub fn dict_id(mut self, d: Dict) -> Self {
+        self.dict = Some(StreamDict {
+            dict: d,
+            by_id: true,
+        });
         self
     }
 
@@ -137,16 +180,15 @@ impl WriterBuilder {
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`] if `block_size` is outside
-    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or `padding` exceeds `MAX_BLOCK_SIZE`.
+    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or not larger than the content of the dictionary,
+    /// `padding` exceeds `MAX_BLOCK_SIZE`, or `append_index` is set with a dictionary.
     pub fn build<W: Write>(self, w: W) -> io::Result<Writer<W>> {
-        if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&self.block_size) {
-            return Err(
-                Error::Config("block_size must be in [MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]").into(),
-            );
-        }
-        if self.padding as usize > MAX_BLOCK_SIZE {
-            return Err(Error::Config("padding must be ≤ MAX_BLOCK_SIZE").into());
-        }
+        check_config(
+            self.block_size,
+            self.padding,
+            self.dict.as_ref(),
+            self.append_index,
+        )?;
         Ok(Writer::with_builder(w, self))
     }
 }
@@ -159,11 +201,18 @@ impl WriterBuilder {
 /// and the reader will fail with [`Error::Corrupt`].
 pub struct Writer<W> {
     w: W,
-    /// Buffered uncompressed input (filled up to `block_size`, then flushed).
+    /// Buffered uncompressed input (filled up to `block_size`, then flushed), after the content of
+    /// the dictionary, which blocks are encoded after.
     ibuf: Vec<u8>,
     /// Scratch for the chunk header + checksum + encoded block body; see [`encode_block`].
     obuf: Vec<u8>,
+    /// The uncompressed size of blocks: the maximum block size less the content.
     block_size: usize,
+    /// The maximum block size of the stream identifier.
+    max_block: usize,
+    dict: Option<StreamDict>,
+    /// The size of the content in front of `ibuf`, 0 without a dictionary.
+    cl: usize,
     level: block::Level,
     uncompressed: bool,
     padding: u32,
@@ -187,8 +236,13 @@ impl<W: Write> Writer<W> {
     }
 
     fn with_builder(w: W, b: WriterBuilder) -> Self {
-        let ibuf = Vec::with_capacity(b.block_size);
-        let index = if b.generate_index || b.append_index {
+        let mut ibuf = Vec::with_capacity(b.block_size);
+        let cl = b.dict.as_ref().map_or(0, |sd| sd.dict.content_size());
+        if let Some(sd) = &b.dict {
+            ibuf.extend_from_slice(sd.dict.content().bytes());
+        }
+        // Indexes of streams with a dictionary list them (0x41), which this writer can't yet.
+        let index = if (b.generate_index || b.append_index) && b.dict.is_none() {
             let mut idx = Index::default();
             idx.reset(b.block_size);
             Some(idx)
@@ -200,7 +254,10 @@ impl<W: Write> Writer<W> {
             w,
             ibuf,
             obuf: Vec::new(),
-            block_size: b.block_size,
+            block_size: b.block_size - cl,
+            max_block: b.block_size,
+            dict: b.dict,
+            cl,
             level: b.level,
             uncompressed: b.uncompressed,
             padding: b.padding,
@@ -217,13 +274,13 @@ impl<W: Write> Writer<W> {
     /// Reset the writer to wrap `w`, preserving options and buffers.
     pub fn reset(&mut self, w: W) {
         self.w = w;
-        self.ibuf.clear();
+        self.ibuf.truncate(self.cl);
         self.wrote_header = false;
         self.uncomp_written = 0;
         self.comp_written = 0;
         self.err = None;
         if let Some(idx) = self.index.as_mut() {
-            idx.reset(self.block_size);
+            idx.reset(self.max_block);
         }
     }
 
@@ -293,10 +350,14 @@ impl<W: Write> Writer<W> {
     }
 
     /// Like [`Self::finish`] but also returns the encoded index bytes.
-    /// Requires `generate_index` (the default) to have been left enabled.
+    /// Requires `generate_index` (the default) to have been left enabled, and no dictionary:
+    /// indexes of streams with a dictionary are not written yet.
     pub fn close_index(mut self) -> io::Result<(W, Vec<u8>)> {
         if let Some(e) = self.err.take() {
             return Err(e);
+        }
+        if self.dict.is_some() {
+            return Err(dict_index_unsupported());
         }
         if self.index.is_none() {
             return Err(io::Error::new(
@@ -355,66 +416,79 @@ impl<W: Write> Writer<W> {
         Ok(index_bytes)
     }
 
+    /// Writes the chunks that start the stream, once: the identifier, and the dictionary chunk.
     fn ensure_header(&mut self) -> io::Result<()> {
         if !self.wrote_header {
-            let h = make_stream_header(self.block_size, simd_stream(self.level, self.uncompressed));
-            self.write_all_tracked(&h)?;
+            let simd = simd_stream(self.level, self.uncompressed);
+            self.write_all_tracked(&stream_start(self.max_block, simd, self.dict.as_ref()))?;
+            if let Some(sd) = self.dict.as_ref().filter(|sd| !sd.by_id) {
+                let d = sd.dict.clone();
+                self.write_all_tracked(d.bare())?;
+            }
             self.wrote_header = true;
         }
         Ok(())
     }
 
-    /// Flush the contents of `ibuf` as one or more chunks.
+    /// Flush the contents of `ibuf`, at most one block, as a chunk.
     fn flush_ibuf(&mut self) -> io::Result<()> {
-        if self.ibuf.is_empty() {
+        if self.ibuf.len() == self.cl {
             return Ok(());
         }
-        // Take ownership so we can borrow self mutably for write_block.
-        let buf = std::mem::take(&mut self.ibuf);
-        let res = self.write_blocks(&buf);
-        // Restore the buffer (cleared) for reuse.
-        let mut buf = buf;
-        buf.clear();
+        self.ensure_header()?;
+        // Take ownership so we can borrow self mutably for emit_block.
+        let mut buf = std::mem::take(&mut self.ibuf);
+        let res = self.emit_block(&buf);
+        buf.truncate(self.cl);
         self.ibuf = buf;
         res
     }
 
     /// Emit `data` as one or more block chunks, chunking at `block_size`.
     fn write_blocks(&mut self, mut data: &[u8]) -> io::Result<()> {
-        self.ensure_header()?;
         while !data.is_empty() {
-            let n = data.len().min(self.block_size);
-            let (block, rest) = data.split_at(n);
-            self.emit_block(block)?;
+            let (block, rest) = data.split_at(data.len().min(self.block_size));
+            if self.cl > 0 {
+                // Blocks are encoded after the content, so they're copied behind it.
+                debug_assert_eq!(self.ibuf.len(), self.cl);
+                self.ibuf.extend_from_slice(block);
+                self.flush_ibuf()?;
+            } else {
+                self.ensure_header()?;
+                self.emit_block(block)?;
+            }
             data = rest;
-            self.uncomp_written += n as u64;
         }
         Ok(())
     }
 
-    /// Emit a single block as a compressed chunk (0x02, or 0x10 at the SIMD
-    /// levels) or a 0x01 uncompressed-data chunk, depending on whether
-    /// compression wins.
-    fn emit_block(&mut self, block: &[u8]) -> io::Result<()> {
+    /// Emit the block `src[cl..]`, after the content in `src`, as a compressed chunk (0x02 or
+    /// 0x10) or a 0x01 uncompressed-data chunk, depending on whether compression wins.
+    fn emit_block(&mut self, src: &[u8]) -> io::Result<()> {
+        let block = &src[self.cl..];
         if let Some(idx) = self.index.as_mut() {
             idx.add(self.comp_written, self.uncomp_written)?;
         }
         let n = if self.uncompressed {
             0
         } else {
-            encode_block(&mut self.obuf, block, self.level)?
+            let d = self.dict.as_ref().map(|sd| &sd.dict);
+            encode_block(&mut self.obuf, src, self.level, d)?
         };
         if n > 0 {
             // Borrow obuf separately so write_all_tracked can use self.w.
             let chunk = std::mem::take(&mut self.obuf);
             let res = self.write_all_tracked(&chunk[..n]);
             self.obuf = chunk;
-            return res;
+            res?;
+        } else {
+            let mut hdr = [0u8; CHUNK_HEADER_SIZE + CHECKSUM_SIZE];
+            put_uncompressed_header(&mut hdr, block);
+            self.write_all_tracked(&hdr)?;
+            self.write_all_tracked(block)?;
         }
-        let mut hdr = [0u8; CHUNK_HEADER_SIZE + CHECKSUM_SIZE];
-        put_uncompressed_header(&mut hdr, block);
-        self.write_all_tracked(&hdr)?;
-        self.write_all_tracked(block)
+        self.uncomp_written += block.len() as u64;
+        Ok(())
     }
 
     fn emit_eof(&mut self) -> io::Result<()> {
@@ -491,10 +565,10 @@ impl<W: Write> Write for Writer<W> {
         let mut written = 0;
         let mut p = p;
         // Drain into ibuf until it's full, then emit; if ibuf is empty and
-        // the input is at least block_size, bypass the copy.
+        // the input is at least block_size, bypass the copy, unless blocks follow a content.
         while !p.is_empty() {
-            let free = self.block_size - self.ibuf.len();
-            if self.ibuf.is_empty() && p.len() >= self.block_size {
+            let free = self.block_size - (self.ibuf.len() - self.cl);
+            if self.cl == 0 && self.ibuf.is_empty() && p.len() >= self.block_size {
                 let n = p.len() - (p.len() % self.block_size);
                 let n = n.min(p.len());
                 // Emit whole blocks directly from `p`.
@@ -507,7 +581,7 @@ impl<W: Write> Write for Writer<W> {
             self.ibuf.extend_from_slice(&p[..take]);
             written += take;
             p = &p[take..];
-            if self.ibuf.len() == self.block_size {
+            if take == free {
                 self.flush_ibuf()?;
             }
         }
@@ -531,29 +605,115 @@ pub(super) fn simd_stream(level: block::Level, uncompressed: bool) -> bool {
     !uncompressed && level.is_simd()
 }
 
-/// Writes `src` as a compressed chunk to the start of `dst` and returns the chunk size, or 0 if
-/// `src` doesn't compress (Go `Writer.encodeBlock`). `dst` keeps its length, which only grows, so
+/// Checks the options that both writers take (`block_size`, `padding`, `dict`, `append_index`).
+pub(super) fn check_config(
+    block_size: usize,
+    padding: u32,
+    dict: Option<&StreamDict>,
+    append_index: bool,
+) -> io::Result<()> {
+    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
+        return Err(Error::Config("block_size must be in [MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]").into());
+    }
+    if padding as usize > MAX_BLOCK_SIZE {
+        return Err(Error::Config("padding must be ≤ MAX_BLOCK_SIZE").into());
+    }
+    if let Some(sd) = dict {
+        // Go: "block size too small for a dictionary content".
+        if block_size <= sd.dict.content_size() {
+            return Err(
+                Error::Config("block_size must be larger than the dictionary content").into(),
+            );
+        }
+        if append_index {
+            return Err(Error::Config(
+                "indexes of streams with a dictionary are not supported yet",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// The error of `close_index` for streams with a dictionary, whose index would have to list them
+/// (chunk 0x41, `SPEC_DICT.md` 3.4): a 0x40 index of them would be wrong.
+pub(super) fn dict_index_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "minlz: indexes of streams with a dictionary are not supported yet",
+    )
+}
+
+/// Returns the chunks that start a stream with the maximum block size `max_block` (Go
+/// `startStream`): the stream identifier, and with a dictionary the dictionary chunk, without the
+/// dictionary that a 0x21 chunk embeds, [`Dict::bare`], which follows them.
+pub(super) fn stream_start(max_block: usize, simd: bool, dict: Option<&StreamDict>) -> Vec<u8> {
+    let Some(sd) = dict else {
+        return make_stream_header(max_block, simd).to_vec();
+    };
+    let mut b = make_dict_stream_header(max_block, simd).to_vec();
+    let at = b.len();
+    b.resize(at + CHUNK_HEADER_SIZE, 0);
+    if sd.by_id {
+        put_chunk_header(&mut b[at..], CHUNK_TYPE_DICT_ID, DICT_ID_SIZE);
+        b.extend_from_slice(&sd.dict.id().to_le_bytes());
+    } else {
+        put_chunk_header(&mut b[at..], CHUNK_TYPE_DICT, sd.dict.bare().len());
+    }
+    b
+}
+
+/// Writes the block `src[cl..]` as a compressed chunk to the start of `dst` and returns the chunk
+/// size, or 0 if it doesn't compress (Go `Writer.encodeBlock`). With `dict`, `src` starts with its
+/// content, of `cl` bytes, else `cl` is 0. `dst` keeps its length, which only grows, so
 /// [`block::encode_chunk_body`] reuses its bytes.
 pub(super) fn encode_block(
     dst: &mut Vec<u8>,
     src: &[u8],
     level: block::Level,
+    dict: Option<&Dict>,
 ) -> io::Result<usize> {
     let simd = simd_stream(level, false);
     let check = if simd { SIMD_HASH_SIZE } else { CHECKSUM_SIZE };
-    let n = block::encode_chunk_body(dst, CHUNK_HEADER_SIZE + check, src, level)
-        .map_err(Error::Block)?;
+    let at = CHUNK_HEADER_SIZE + check;
+    let (n, chunk) = match dict {
+        None => {
+            let n = block::encode_chunk_body(dst, at, src, level).map_err(Error::Block)?;
+            (
+                n,
+                if simd {
+                    ChunkBlock::Simd
+                } else {
+                    ChunkBlock::MinLz
+                },
+            )
+        }
+        Some(d) => block::encode_chunk_body_dict(dst, at, src, d, level).map_err(Error::Block)?,
+    };
     if n == 0 {
         return Ok(0);
     }
-    let n = check + n;
-    if simd {
-        dst[CHUNK_HEADER_SIZE..][..check].copy_from_slice(&xxh3::hash(src).to_le_bytes());
-        put_chunk_header(dst, CHUNK_TYPE_MINLZ_SIMD, n);
-    } else {
-        dst[CHUNK_HEADER_SIZE..][..check].copy_from_slice(&masked_crc32c(src).to_le_bytes());
-        put_chunk_header(dst, CHUNK_TYPE_MINLZ_COMPRESSED_DATA, n);
+    let block = &src[dict.map_or(0, Dict::content_size)..];
+    // The identifier allows SIMD chunks at the SIMD levels only.
+    debug_assert!(simd || chunk == ChunkBlock::MinLz);
+    let mut sum = [0; SIMD_HASH_SIZE];
+    let (typ, sum) = match chunk {
+        ChunkBlock::Simd => {
+            sum = xxh3::hash(block).to_le_bytes();
+            (CHUNK_TYPE_MINLZ_SIMD, &sum[..])
+        }
+        ChunkBlock::MinLz => {
+            sum[..CHECKSUM_SIZE].copy_from_slice(&masked_crc32c(block).to_le_bytes());
+            (CHUNK_TYPE_MINLZ_COMPRESSED_DATA, &sum[..CHECKSUM_SIZE])
+        }
+    };
+    if sum.len() != check {
+        // A MinLZ block at a SIMD level: the body moves to after the shorter checksum.
+        dst.copy_within(at..at + n, CHUNK_HEADER_SIZE + sum.len());
     }
+    dst[CHUNK_HEADER_SIZE..][..sum.len()].copy_from_slice(sum);
+    let n = sum.len() + n;
+    put_chunk_header(dst, typ, n);
     Ok(CHUNK_HEADER_SIZE + n)
 }
 

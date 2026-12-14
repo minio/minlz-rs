@@ -53,7 +53,17 @@ pub(crate) const CHUNK_TYPE_MINLZ_COMPRESSED_DATA: u8 = 0x02;
 pub(crate) const CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC: u8 = 0x03;
 pub(crate) const CHUNK_TYPE_MINLZ_SIMD: u8 = 0x10;
 pub(crate) const CHUNK_TYPE_EOF: u8 = 0x20;
+/// A dictionary, embedded (`SPEC_DICT.md` 3.2).
+pub(crate) const CHUNK_TYPE_DICT: u8 = 0x21;
+/// The ID of a dictionary that the application gives (`SPEC_DICT.md` 3.2).
+pub(crate) const CHUNK_TYPE_DICT_ID: u8 = 0x22;
 pub(crate) const MAX_NON_SKIPPABLE_CHUNK: u8 = 0x3f;
+/// The search info chunk of search tables, which a sidecar has after its identifier (`SPEC_DICT.md` 3.5).
+pub(crate) const CHUNK_TYPE_SEARCH_INFO: u8 = 0x44;
+/// A remote block reference, with which a sidecar references the dictionary chunk (`SPEC_DICT.md` 3.5).
+pub(crate) const CHUNK_TYPE_REMOTE_BLOCK_REF: u8 = 0x47;
+/// The size of the data of a 0x22 chunk.
+pub(crate) const DICT_ID_SIZE: usize = 8;
 
 pub(crate) const CHECKSUM_SIZE: usize = 4;
 pub(crate) const CHUNK_HEADER_SIZE: usize = 4;
@@ -163,6 +173,21 @@ pub(crate) fn make_stream_header(block_size: usize, simd: bool) -> [u8; STREAM_H
     ]
 }
 
+/// Build the stream-identifier chunk of a stream with a dictionary: that of
+/// [`make_stream_header`] with an extension byte that holds the dictionary flag
+/// (`SPEC_DICT.md` 3.1).
+pub(crate) fn make_dict_stream_header(
+    block_size: usize,
+    simd: bool,
+) -> [u8; STREAM_HEADER_LEN + 1] {
+    let mut h = [0; STREAM_HEADER_LEN + 1];
+    h[..STREAM_HEADER_LEN].copy_from_slice(&make_stream_header(block_size, simd));
+    h[1] += 1;
+    h[STREAM_HEADER_LEN - 1] |= STREAM_FLAG_EXT;
+    h[STREAM_HEADER_LEN] = STREAM_FLAG_DICT;
+    h
+}
+
 /// Decode a 3-byte little-endian chunk length.
 #[inline]
 pub(crate) fn read_chunk_len(b: &[u8]) -> usize {
@@ -238,6 +263,11 @@ mod tests {
             &[0xff, 0x06, 0x00, 0x00, b'M', b'i', b'n', b'L', b'z', 0x0b]
         );
         assert_eq!(make_stream_header(DEFAULT_BLOCK_SIZE, true)[9], 0x4b);
+        // makeHeader(64<<10, true, true): the length 7, bit 7 of the info byte, then the extension byte.
+        let h = make_dict_stream_header(64 << 10, true);
+        assert_eq!(&h, b"\xff\x07\x00\x00MinLz\xc6\x01");
+        let id = parse_stream_id(&h[CHUNK_HEADER_SIZE..]).unwrap();
+        assert!(id.dict && id.simd && id.max_block == 64 << 10);
     }
 
     #[test]

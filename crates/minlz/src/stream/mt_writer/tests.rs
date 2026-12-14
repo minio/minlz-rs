@@ -683,6 +683,7 @@ fn inject(w: &mut MtWriter<Vec<u8>>, uncompressed: Vec<u8>, obuf_pool: Arc<Buffe
         .unwrap();
     let job = BlockJob {
         uncompressed,
+        dict: None,
         level: crate::block::Level::Balanced,
         uncompressed_mode: false,
         result_tx,

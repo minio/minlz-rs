@@ -52,7 +52,7 @@ const MAX_COMMENT: usize = 16 << 10;
 /// Bounds the size of a dictionary: the ID, the flags, the comment, the repeat position, 19 tables
 /// of at most 129 bytes, and the blocks of the phrase book and the content, with every varint in
 /// 10 bytes.
-const MAX_SIZE: usize = ID_SIZE
+pub(crate) const MAX_SIZE: usize = ID_SIZE
     + 1
     + (10 + 11 + MAX_COMMENT)
     + 10
