@@ -935,3 +935,8 @@ the same license as the Go implementation.
 The AVX-512 histogram in `crates/minlz/src/pivco/kernel/avx512.rs` is a
 port of Harold Aptroot's histogram under the MIT License; see
 [`crates/minlz/src/pivco/kernel/LICENSE-histogram`](https://github.com/minio/minlz-rs/blob/main/crates/minlz/src/pivco/kernel/LICENSE-histogram).
+
+The dictionary content selection in `crates/minlz/src/dict/build/cover.rs` is
+based on zstd's fastCover, Copyright (c) Meta Platforms, Inc. and affiliates,
+under the BSD License; see
+[`crates/minlz/src/dict/build/LICENSE-zstd`](https://github.com/minio/minlz-rs/blob/main/crates/minlz/src/dict/build/LICENSE-zstd).
