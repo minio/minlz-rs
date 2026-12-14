@@ -81,6 +81,7 @@ mod table_pool;
 pub use format::{MAX_BLOCK_SIZE, max_encoded_len};
 
 use crate::Error;
+use crate::dict::{Dict, DictBlock, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 
 /// Spare bytes the classic encoders get past [`max_encoded_len`]. Like Go's `encodeBlockBest`,
 /// L3 checks its size limit before it writes a literal header and a copy, so its last emission
@@ -362,6 +363,87 @@ pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, into `dst` from `start`, keeping
+/// `dst[..start]`, all `dst` keeps on error.
+///
+/// The content stays in `dict` (the relocating layout): `dst` gets the output alone, and copies
+/// from before the block read the content in `dict`.
+pub(crate) fn decode_dict_at(
+    dst: &mut Vec<u8>,
+    start: usize,
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    dst.truncate(start);
+    let book = minlz_dict_book(dict, blk)?;
+    dst.reserve(blk.size);
+    // SAFETY: `blk.size` bytes are writable at `start`, and the decoder fills them on success.
+    // The content is padded, and the book is the dictionary's, whose directory leaves PAD bytes
+    // after each offset; neither is in `dst`.
+    unsafe {
+        let dst_ptr = dst.as_mut_ptr().add(start);
+        let cont = dict.content().padded();
+        decode::minlz_decode_reloc(dst_ptr, blk.size, blk.body, dict.repeat(), cont, book)?;
+        dst.set_len(start + blk.size);
+    }
+    Ok(())
+}
+
+/// Appends the decoded form of `blk`, a MinLZ block of type 3 or 5 of `dict`, to `dst`, which
+/// must end with the content of `dict` (the contiguous layout of `SPEC_DICT.md` Appendix B, as a
+/// stream reader keeps it in front of its blocks).
+///
+/// Copies from before the block read the content in `dst`, which is not checked against `dict`,
+/// and none reaches before it. On error `dst` keeps its length.
+///
+/// # Panics
+/// If `dst` is shorter than the content.
+#[allow(dead_code)] // The stream reader calls it.
+pub(crate) fn append_decoded_dict_after_content(
+    dst: &mut Vec<u8>,
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    let (cl, start) = (dict.content_size(), dst.len());
+    assert!(start >= cl, "dst holds no content of {cl} bytes");
+    let book = minlz_dict_book(dict, blk)?;
+    dst.reserve(blk.size);
+    // SAFETY: the content's `cl` bytes before `start` are initialised, and `blk.size` bytes are
+    // writable at `start`, which the decoder fills on success. The book is the dictionary's,
+    // whose directory leaves PAD bytes after each offset, outside `dst`.
+    unsafe {
+        let base = dst.as_mut_ptr().add(start - cl);
+        decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;
+        dst.set_len(start + blk.size);
+    }
+    Ok(())
+}
+
+/// Returns the phrase book that `blk`, a MinLZ block of `dict`, reads: none for type 3, that of
+/// `dict` for type 5. Checks the rule of `SPEC_DICT.md` 2.2 that the decoder doesn't: a block
+/// is not larger than its decoded size.
+fn minlz_dict_book<'a>(
+    dict: &'a Dict,
+    blk: &DictBlock<'_>,
+) -> Result<Option<decode::Book<'a>>, Error> {
+    if blk.body.len() > blk.size {
+        return Err(Error::Corrupt("compressed larger than decoded size"));
+    }
+    match blk.typ {
+        MINLZ_DICT_BLOCK_TYPE => Ok(None),
+        MINLZ_PHRASE_BLOCK_TYPE => match dict.phrases() {
+            Some(p) => Ok(Some(decode::Book {
+                buf: p.book(),
+                dir: p.dir(),
+            })),
+            None => Err(Error::Corrupt(
+                "block uses a phrase book the dictionary lacks",
+            )),
+        },
+        _ => Err(Error::Unsupported),
+    }
+}
+
 /// Returns the uncompressed length of a MinLZ block.
 ///
 /// Equivalent to Go's `DecodedLen(src)`.
@@ -591,5 +673,7 @@ pub fn overlap_tail_block(offset: usize, length: usize, trailing: usize) -> (Vec
     (encoded, want)
 }
 
+#[cfg(test)]
+mod dict_tests;
 #[cfg(test)]
 mod tests;
