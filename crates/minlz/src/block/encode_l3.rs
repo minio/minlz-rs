@@ -20,6 +20,7 @@
 //! `u64`. Blocks after the content of a dictionary start with tables that hold it, and with a
 //! phrase book are of type 5: they also take its entries at s, s+1 and s+2.
 
+use super::Sink;
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_copy_size, emit_literal, emit_literal_size_n,
     emit_repeat, emit_repeat_size, encode_copy2,
@@ -112,15 +113,15 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     }
     // The SIMD Smallest parser shares the tables (Go's encBestLPool and encBestSPool).
     let (mut l_table, mut s_table) = get_tables();
-    let (n, _) = inner::<false>(dst, src, &mut l_table, &mut s_table, 0, 1, None);
+    let (n, _) = inner::<false, ()>(dst, src, &mut l_table, &mut s_table, 0, 1, None);
     put_tables(l_table, s_table, src);
     n
 }
 
 /// Encodes the block after the content in buf, as a block of type 5 if d has a phrase book, and
-/// reports whether it has entries. Go's `(d *Dict) encodeBlockBest` and `bestRun`.
-// Sink: Go's encoder gives the builder's sink its entries and copies.
-pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
+/// reports whether it has entries, which S gets with the copies. Go's `(d *Dict)
+/// encodeBlockBest` and `bestRun`.
+pub(super) fn encode_dict<S: Sink>(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
     let (s0, r0) = (d.content_size(), d.repeat());
     if buf.len() - s0 < MIN_NON_LITERAL_BLOCK_SIZE {
         return (0, false);
@@ -130,8 +131,8 @@ pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool)
     let mut ents = false;
     let n = best_run(d, setup, buf, |l, s| {
         let r = match ph {
-            Some(_) => inner::<true>(dst, buf, l, s, s0, r0, ph),
-            None => inner::<false>(dst, buf, l, s, s0, r0, None),
+            Some(_) => inner::<true, S>(dst, buf, l, s, s0, r0, ph),
+            None => inner::<false, S>(dst, buf, l, s, s0, r0, None),
         };
         ents = r.1;
         r.0
@@ -168,11 +169,12 @@ pub(crate) fn best_run(
 
 /// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
 /// r0. The tables hold positions of the content, or are clean for s0 = 0. With T5 and the index ph
-/// of a phrase book, it encodes a block of type 5, and reports whether it has entries.
+/// of a phrase book, it encodes a block of type 5, and reports whether it has entries. S gets the
+/// entries and the copies.
 // Not inlined into the callers that own pooled tables or a dictionary's, whose drops the panic
 // paths need (see encode_l2). T5 keeps the encoder without entries as it was.
 #[inline(never)]
-fn inner<const T5: bool>(
+fn inner<const T5: bool, S: Sink>(
     dst: &mut [u8],
     src: &[u8],
     l_table: &mut [u64; L_TABLE_SIZE],
@@ -563,7 +565,9 @@ fn inner<const T5: bool>(
         if ent > 0 {
             d += emit_entry(&mut dst[d..], &src[next_emit..base], ent - 1);
             ents = true;
-            // Sink: entry(ent - 1).
+            if S::ON {
+                S::entry(ent - 1);
+            }
         } else if best.rep {
             d += emit_literal(&mut dst[d..], &src[next_emit..base]);
             // One past the repeats of 1 byte costs a byte more: 30 bytes, or 26 in type 5.
@@ -645,7 +649,9 @@ fn inner<const T5: bool>(
         }
         // Entries don't change the repeat offset.
         if ent == 0 {
-            // Sink: copy(base - s0, s_after - base, offset, best.rep).
+            if S::ON {
+                S::copy(base - s0, s_after - base, offset, best.rep);
+            }
             repeat = offset;
         }
 

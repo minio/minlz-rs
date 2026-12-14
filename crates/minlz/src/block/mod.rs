@@ -80,6 +80,7 @@ pub(crate) mod simd;
 mod table_pool;
 
 pub(crate) use encode_l3::REHASH_MAX as BEST_REHASH_MAX;
+pub(crate) use encode_phrase::phrase_keys;
 pub(crate) use encode_ultra::{Snap as UltraSnap, hash_bits as ultra_hash_bits};
 pub use format::{MAX_BLOCK_SIZE, max_encoded_len};
 
@@ -661,7 +662,7 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
 /// the phrase book of d (`Dict::uses_phrases`), else of type 3. It returns the size, or 0 if the
 /// encoder gives up, and whether the block has entries. The dictionary levels of Go's
 /// `encodeMinLZBlock`.
-pub(crate) fn encode_dict_block(
+pub(crate) fn encode_dict_block<S: Sink>(
     dst: &mut [u8],
     buf: &[u8],
     d: &Dict,
@@ -669,16 +670,37 @@ pub(crate) fn encode_dict_block(
 ) -> (usize, bool) {
     let t5 = d.uses_phrases(level);
     match level {
-        Level::Fastest if t5 => encode_phrase::encode_block5(dst, buf, d),
-        Level::Balanced if t5 => encode_phrase::encode_better5(dst, buf, d),
+        Level::Fastest if t5 => encode_phrase::encode_block5::<S>(dst, buf, d),
+        Level::Balanced if t5 => encode_phrase::encode_better5::<S>(dst, buf, d),
         Level::SuperFast => (encode_l0::encode_dict(dst, buf, d), false),
         Level::Fastest => (encode_l1::encode_dict(dst, buf, d), false),
         Level::Balanced => (encode_l2::encode_dict(dst, buf, d), false),
-        Level::Smallest => encode_l3::encode_dict(dst, buf, d),
-        Level::Ultra => encode_ultra::encode_dict(dst, buf, d),
+        Level::Smallest => encode_l3::encode_dict::<S>(dst, buf, d),
+        Level::Ultra => encode_ultra::encode_dict::<S>(dst, buf, d),
         _ => unreachable!("{level:?} is a SIMD level"),
     }
 }
+
+/// Gets what the classic encoders do with a block after the content of a dictionary, for the
+/// dictionary builder: the entries of the phrase book that they copy, and the copies and repeats
+/// that they write, in block order. Go's `dictSink`, whose sites these are. The encoders of
+/// blocks of type 5 report both, but Fastest's no copies, and Smallest and Ultra report them also
+/// in blocks of type 3. The encoders are generic over it, and call it only if [`Sink::ON`]: `()`
+/// takes nothing, so they compile as without one. A sink is a type, not a value, so that
+/// closures of the encoders capture nothing more; the builder's keeps what it gets per thread.
+pub(crate) trait Sink {
+    /// Whether the sink takes anything.
+    const ON: bool = false;
+
+    /// Gets an operation that copies entry idx of the phrase book.
+    fn entry(_idx: usize) {}
+
+    /// Gets a copy, or a repeat of the offset before, of n bytes at offset off that starts at
+    /// pos in the block. Copies from the content start before the block, at pos - off < 0.
+    fn copy(_pos: usize, _n: usize, _off: usize, _repeat: bool) {}
+}
+
+impl Sink for () {}
 
 /// Decode a MinLZ stream-chunk body (`varint(dlen) + body`).  `dst` is
 /// appended with the decoded bytes.
