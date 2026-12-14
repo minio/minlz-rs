@@ -26,7 +26,7 @@ use crate::reference::{
     DictWalker, RefDict, SimdWalker, decode_block_dict, parse_dict, walk_block_dict,
 };
 
-const LEVELS: [Level; 5] = [
+pub(super) const LEVELS: [Level; 5] = [
     Level::SuperFast,
     Level::Fastest,
     Level::Balanced,
@@ -61,16 +61,48 @@ fn is_ultra(level: Level) -> bool {
 }
 
 /// The tests encode large blocks only with optimizations.
-const SLOW: bool = cfg!(debug_assertions);
+pub(super) const SLOW: bool = cfg!(debug_assertions);
+
+/// The words of [`records`]. Go's `testDictWords`.
+const WORDS: [&str; 24] = [
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+    "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon", "phi", "chi",
+    "psi", "omega",
+];
+
+/// A phrase book for [`records`]: the parts of the records between their values, and words with
+/// what follows them. Go's `testDictRecordEntries`.
+pub(super) fn record_entries() -> Vec<Vec<u8>> {
+    let mut e: Vec<String> = [
+        ",\"user\":\"",
+        "\",\"tags\":[\"",
+        "\"],\"score\":",
+        ",\"key\":\"",
+        "\"}\n{\"id\":",
+    ]
+    .map(String::from)
+    .to_vec();
+    for w in WORDS {
+        e.extend([format!("{w}\",\""), format!("_{w}\",\"tags\":[\"")]);
+    }
+    for a in WORDS {
+        e.extend(WORDS.map(|b| format!("\"{a}_{b}\",\"tags\":[\"")));
+    }
+    e.into_iter().map(String::into_bytes).collect()
+}
+
+/// A dictionary of content with the repeat position, if any, and the phrase book of entries.
+pub(super) fn phrase_dict(content: &[u8], repeat: Option<usize>, entries: &[Vec<u8>]) -> Dict {
+    Dict::with_phrases(
+        content,
+        repeat,
+        &entries.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )
+}
 
 /// n bytes of text records made from seed. Records of any seed share their structure and words,
 /// like the data that dictionaries are made for. Go's `testDictRecords`, with another generator.
-fn records(seed: u64, n: usize) -> Vec<u8> {
-    const WORDS: [&str; 24] = [
-        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
-        "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon", "phi",
-        "chi", "psi", "omega",
-    ];
+pub(super) fn records(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut r = move |n: u64| {
         x ^= x << 13;
@@ -99,11 +131,11 @@ fn records(seed: u64, n: usize) -> Vec<u8> {
     b
 }
 
-fn new_dict(content: &[u8], repeat: Option<usize>) -> Dict {
+pub(super) fn new_dict(content: &[u8], repeat: Option<usize>) -> Dict {
     Dict::from_content(content, repeat).unwrap()
 }
 
-fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
+pub(super) fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
     let mut b = Vec::new();
     d.encode(&mut b, src, level).unwrap();
     b
@@ -141,7 +173,7 @@ fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: &
     }
 }
 
-fn ref_dict(d: &Dict) -> RefDict {
+pub(super) fn ref_dict(d: &Dict) -> RefDict {
     parse_dict(d.as_bytes()).unwrap()
 }
 
@@ -408,9 +440,16 @@ fn class_tables() {
         sizes.push(2_500_000);
     }
     let mut seen = [false; CLASS_COUNT];
-    for cl in [100, 2 << 10, 100 << 10] {
+    for (cl, book) in [100, 2 << 10, 100 << 10]
+        .into_iter()
+        .flat_map(|c| [(c, false), (c, true)])
+    {
         let content = records(1, cl);
-        let d = new_dict(&content, None);
+        // With a phrase book, Fastest and Balanced take the classes of type 5.
+        let d = match book {
+            false => new_dict(&content, None),
+            true => Dict::with_phrases(&content, None, &[]),
+        };
         for &n in &sizes {
             let src = &recs[..n];
             let buf = [&content[..], src].concat();
@@ -432,15 +471,19 @@ fn class_tables() {
             }
         }
     }
-    // The tables of Smallest with setup C aren't the dictionary's.
+    // The tables of Smallest with setup C aren't the dictionary's. Type 5 at Fastest and
+    // Balanced takes its largest classes for blocks over 2 MiB.
     let mut want = [true; CLASS_COUNT];
     want[BEST] = false;
+    if SLOW {
+        (want[BLOCK5_GO], want[BETTER5_GO]) = (false, false);
+    }
     assert_eq!(seen, want);
 }
 
 /// Checks that the tables of setup F in the pools of d are as the masters, and the heads of the
 /// trees of Ultra as the snapshots, and returns how many it checked. Go's `testDictMasters`.
-fn check_masters(d: &Dict, name: &str) -> usize {
+pub(super) fn check_masters(d: &Dict, name: &str) -> usize {
     let mut checked = 0;
     for (c, t) in d.encoder().tabs.iter().enumerate() {
         for w in lock(&t.clean).iter() {
@@ -476,25 +519,36 @@ fn encode_history() {
         sizes.push(600 << 10);
     }
     let mut checked = 0;
+    let book = record_entries();
     for setup in [Setup::C, Setup::A, Setup::F, Setup::B] {
         let _g = force_setup(Some(setup));
         for level in ALL_LEVELS {
-            // Small content keeps small blocks in the small size classes.
-            for content in [records(1, 2 << 10), records(1, 100 << 10)] {
+            // Small content keeps small blocks in the small size classes. A phrase book makes
+            // blocks of type 5.
+            for (content, ents) in [
+                (records(1, 2 << 10), None),
+                (records(1, 100 << 10), None),
+                (records(1, 2 << 10), Some(&book)),
+            ] {
+                let new = || match ents {
+                    None => new_dict(&content, Some(1000)),
+                    Some(e) => phrase_dict(&content, Some(1000), e),
+                };
                 for &n in &sizes {
                     if is_ultra(level) && n > 64 << 10 {
                         continue;
                     }
                     let b = &recs[..n];
-                    let want = encode(&new_dict(&content, Some(1000)), b, level);
-                    let d = new_dict(&content, Some(1000));
+                    let want = encode(&new(), b, level);
+                    let d = new();
                     // Blocks of other sizes write other slots.
                     for (i, m) in [n, 3 * n, n / 3, n].into_iter().enumerate() {
                         encode(&d, &recs[(i + 1) << 20..][..m], level);
                     }
                     let name = format!(
-                        "setup {setup:?}, {level:?}, content {}, {n} bytes",
-                        content.len()
+                        "setup {setup:?}, {level:?}, content {}, book {}, {n} bytes",
+                        content.len(),
+                        ents.is_some()
                     );
                     assert!(
                         encode(&d, b, level) == want,
@@ -530,8 +584,16 @@ fn restore_masters() {
     sizes.dedup();
     let recs = records(2, 2 << 20);
     let mut checked = 0;
-    for cl in [300, 2 << 10, 8 << 10, 32 << 10, 100 << 10] {
-        let d = new_dict(&records(1, cl), Some(cl / 2));
+    let book = record_entries();
+    for (cl, t5) in [300, 2 << 10, 8 << 10, 32 << 10, 100 << 10]
+        .into_iter()
+        .flat_map(|c| [(c, false), (c, true)])
+    {
+        // With a phrase book, Fastest and Balanced take the classes of type 5.
+        let d = match t5 {
+            false => new_dict(&records(1, cl), Some(cl / 2)),
+            true => phrase_dict(&records(1, cl), Some(cl / 2), &book),
+        };
         for level in ALL_LEVELS {
             for (i, &n) in sizes.iter().enumerate() {
                 // Ultra is slow on large blocks, for which it copies the heads instead of
@@ -540,7 +602,8 @@ fn restore_masters() {
                     continue;
                 }
                 encode(&d, &recs[i << 10..][..n], level);
-                checked += check_masters(&d, &format!("{level:?}, content {cl}, {n} bytes"));
+                let name = format!("{level:?}, content {cl}, book {t5}, {n} bytes");
+                checked += check_masters(&d, &name);
             }
         }
     }

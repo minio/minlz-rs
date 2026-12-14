@@ -22,7 +22,7 @@
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE};
+use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
 use crate::block::simd::{self, MIN_SAVING};
@@ -117,6 +117,7 @@ pub(crate) fn setup_for(level: Level, n: usize) -> Setup {
 /// A size class of the tables of blocks with setup B, for blocks of up to 1, 4, 16 and 64 KiB.
 /// The levels have the tables and parameters of Go's assembly encoders of those classes, with
 /// 32 bit entries: positions in the buffer of the content and the block.
+#[derive(Clone, Copy)]
 pub(crate) struct BClass {
     /// The bits of the table, or of the long and the short table of the Balanced levels.
     pub(crate) bits: [u8; 2],
@@ -134,7 +135,7 @@ pub(crate) const B_BALANCED: usize = 2;
 pub(crate) const B_FASTEST_SIMD: usize = 3;
 pub(crate) const B_BALANCED_SIMD: usize = 4;
 
-const fn bc(bits: [u8; 2], hash: u8, skip_log: u8, inc: u8) -> BClass {
+pub(crate) const fn bc(bits: [u8; 2], hash: u8, skip_log: u8, inc: u8) -> BClass {
     BClass {
         bits,
         hash,
@@ -303,7 +304,11 @@ pub(crate) const BEST: usize = 6;
 pub(crate) const SIMD_FAST_64K: usize = 7;
 pub(crate) const SIMD_BLOCK_64K: usize = 8;
 pub(crate) const SIMD_BETTER_64K: usize = 9;
-const CLASS_COUNT: usize = 10;
+/// The encoders of blocks of type 5 at Fastest and Balanced with setup A: 4 classes each, for
+/// content and block of up to 8M, 2M, 512K and 64K.
+pub(crate) const BLOCK5_GO: usize = 10;
+pub(crate) const BETTER5_GO: usize = BLOCK5_GO + 4;
+const CLASS_COUNT: usize = BETTER5_GO + 4;
 
 /// The type of the entries of the tables of a class. [`Kind::U64`] entries hold the position in
 /// the low 32 bits, and the previous one in the high.
@@ -357,6 +362,16 @@ const CLASSES: [Class; CLASS_COUNT] = [
     class(Kind::U16, [(13, 8), (0, 0)]),
     class(Kind::U16, [(14, 6), (0, 0)]),
     class(Kind::U16, [(16, 7), (13, 4)]),
+    // The type 5 encoders have the tables of Go's assembly encoders without a dictionary, in 32
+    // bit entries.
+    class(Kind::U32, [(15, 6), (0, 0)]),
+    class(Kind::U32, [(15, 6), (0, 0)]),
+    class(Kind::U32, [(14, 6), (0, 0)]),
+    class(Kind::U32, [(13, 6), (0, 0)]),
+    class(Kind::U32, [(17, 7), (14, 4)]),
+    class(Kind::U32, [(17, 7), (14, 4)]),
+    class(Kind::U32, [(16, 7), (13, 4)]),
+    class(Kind::U32, [(15, 6), (12, 4)]),
 ];
 
 /// The hash tables of a size class, as typed tables of an encoder. Go's `dictWork`.
@@ -445,6 +460,12 @@ impl Work {
     ) -> (&mut [u16; L], &mut [u16; S]) {
         let [l, s] = &mut self.u16;
         (arr(l), arr(s))
+    }
+
+    /// The tables of a class of 32 bit entries; the second is empty for a class with one table.
+    pub(crate) fn u32s(&mut self) -> (&mut [u32], &mut [u32]) {
+        let [l, s] = &mut self.u32;
+        (l, s)
     }
 
     pub(crate) fn u32x2<const L: usize, const S: usize>(
@@ -585,11 +606,10 @@ impl Dict {
         self.inner.enc.get_or_init(|| Box::new(DictEnc::new()))
     }
 
-    /// Reports whether blocks at level take entries of the phrase book, as blocks of type 5.
-    /// Go's `usesPhrases`: Fastest, Balanced, Smallest and Ultra, if the dictionary has a phrase
-    /// book. Type 5 is a later stage: until then those blocks are of type 3.
-    fn uses_phrases(&self, _level: Level) -> bool {
-        false
+    /// Reports whether blocks at level take entries of the phrase book, as blocks of type 5 or 4:
+    /// every level but SuperFast, if the dictionary has a phrase book. Go's `usesPhrases`.
+    pub(crate) fn uses_phrases(&self, level: Level) -> bool {
+        self.phrases().is_some() && level != Level::SuperFast
     }
 
     /// Returns a buffer from the pool of the dictionary with the content followed by src.
@@ -723,11 +743,12 @@ impl Dict {
     }
 }
 
-/// Encodes src as a block with the dictionary d at a classic level, appending to dst. Blocks
-/// are encoded after the content as type 3. Without content, a block of type 3 would decode as
-/// one of type 0. Blocks are stored as type 0 when that isn't smaller. Go's `encodeMinLZ`.
-// Type 5: Go writes blocks of type 5 at the levels that take entries (uses_phrases), also
-// without content, and the builder's sink gets what the encoders do. Both are later stages.
+/// Encodes src as a block with the dictionary d at a classic level, appending to dst. Blocks are
+/// encoded after the content, as type 5 at levels that take entries of the phrase book, otherwise
+/// as type 3. A block of type 5 without entries is one of type 3, and without content one of type
+/// 0. Blocks are stored as type 0 when that isn't smaller. Go's `encodeMinLZ`.
+// Sink: Go's builder encodes with a sink, which gets what the encoders do, and the plain Go
+// encoders where this takes block::append_encoded.
 pub(crate) fn encode_minlz(
     d: &Dict,
     dst: &mut Vec<u8>,
@@ -762,10 +783,10 @@ pub(crate) fn encode_minlz(
 }
 
 /// Encodes the block after the content of d in buf at a classic level as the body of a stream
-/// chunk at `dst[start..]`, its header varint and a block of type 3, as stream writers keep the
-/// content in front of their blocks. It returns the size, 0 if that isn't smaller than the block,
-/// or None for blocks that the plain encoders write: without content or entries, and below
-/// [`MIN_NON_LITERAL_BLOCK_SIZE`]. `dst` grows as needed and keeps its length.
+/// chunk at `dst[start..]`, its header varint and a block of type 0, 3 or 5, as stream writers
+/// keep the content in front of their blocks. It returns the size, 0 if that isn't smaller than
+/// the block, or None for blocks that the plain encoders write: without content or entries, and
+/// below [`MIN_NON_LITERAL_BLOCK_SIZE`]. `dst` grows as needed and keeps its length.
 pub(crate) fn encode_minlz_chunk(
     d: &Dict,
     dst: &mut Vec<u8>,
@@ -794,12 +815,21 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
     if n < MIN_NON_LITERAL_BLOCK_SIZE {
         return 0;
     }
-    let m = block::encode_dict_block(&mut dst[4..], buf, d, level);
-    if m == 0 {
+    let (m, ents) = block::encode_dict_block(&mut dst[4..], buf, d, level);
+    let typ = if m == 0 {
         return 0;
-    }
-    // The header of type 3 has 4 bytes, as 3<<24 has 26 bits.
-    put_uvarint_at(dst, (MINLZ_DICT_BLOCK_TYPE as u64) << 24 | n as u64);
+    } else if ents {
+        MINLZ_PHRASE_BLOCK_TYPE
+    } else if s0 > 0 {
+        MINLZ_DICT_BLOCK_TYPE
+    } else {
+        // Without entries or content, a block of type 5 is one of type 0.
+        let h = put_uvarint_at(dst, n as u64);
+        dst.copy_within(4..4 + m, h);
+        return h + m;
+    };
+    // The header of types 3 and 5 has 4 bytes, as 3<<24 has 26 bits.
+    put_uvarint_at(dst, (typ as u64) << 24 | n as u64);
     4 + m
 }
 
@@ -870,5 +900,7 @@ pub(crate) fn encode_simd_chunk(
     Ok(if m < n { m } else { 0 })
 }
 
+#[cfg(test)]
+mod phrase_tests;
 #[cfg(test)]
 mod tests;

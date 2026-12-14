@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Decoding MinLZ blocks of type 3 and 5 (`SPEC_DICT.md` 2.1, 2.5), ported from Go's
-//! `TestDictDecodeMinLZ*` (`dict_test.go`) and `FuzzDictDecodeMinLZ` (`fuzz_test.go`).
+//! `TestDictDecodeMinLZ*` and `TestDictEmitT5` (`dict_test.go`) and `FuzzDictDecodeMinLZ`
+//! (`fuzz_test.go`).
 //!
 //! [`decode_all`] decodes each block in both layouts, also with every buffer against guard pages,
 //! and checks that they agree.
@@ -21,8 +22,14 @@
 use std::collections::HashMap;
 
 use super::decode::{Book, minlz_decode_after, minlz_decode_reloc};
-use super::emit::{emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_repeat};
-use super::format::{COPY2_LIT_MAX_LEN, MAX_COPY2_OFFSET, MIN_COPY2_OFFSET, put_uvarint};
+use super::emit::{emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal};
+use super::encode_phrase::{
+    emit_copy_lits2_t5, emit_entry, emit_repeat_size_t5, emit_repeat_t5, entry_cost,
+    phrase_copy_cost,
+};
+use super::format::{
+    COPY2_LIT_MAX_LEN, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MIN_COPY2_OFFSET, put_uvarint,
+};
 use super::*;
 use crate::dict::{MINLZ_DICT_BLOCK_TYPE as T3, MINLZ_PHRASE_BLOCK_TYPE as T5, PAD};
 use crate::guard::Buffer;
@@ -85,17 +92,6 @@ fn test_dict(content: &[u8], rep: Option<usize>, entries: Option<&[&[u8]]>) -> D
     h.write(&[flags]);
     h.write(&rest);
     Dict::parse(&[&h.sum64().to_le_bytes()[..], &[flags], &rest].concat()).unwrap()
-}
-
-/// Writes a repeat of `length` bytes as type 5 blocks need it: one of 26-29 bytes as two, as
-/// those length values are entries there.
-fn emit_repeat_t5(dst: &mut [u8], length: usize) -> usize {
-    if (26..=29).contains(&length) {
-        // A first part of 22 bytes leaves a second of 4-7 (SPEC_DICT.md Appendix B).
-        let n = emit_repeat(dst, 22);
-        return n + emit_repeat(&mut dst[n..], length - 22);
-    }
-    emit_repeat(dst, length)
 }
 
 /// Builds a MinLZ block of type 3 or 5 op by op, and the output it decodes to. Go's
@@ -724,6 +720,67 @@ fn minlz_dict_empty_content() {
         bad.entry(28, 1, b"");
     }
     corrupt(&mut g, "no output", &d, &bad.block(T5));
+}
+
+/// TestDictEmitT5: the emitters of blocks of type 5 decode with every decoder, and write the
+/// sizes that the encoders count.
+#[test]
+fn minlz_dict_emit_t5() {
+    let mut g = Guards::new();
+    let mut rng = Rng(1);
+    let content = rng.content(70000);
+    // Go's testDictEntries: every length, and the longest.
+    let ents: Vec<Vec<u8>> = (0..300)
+        .map(|i| {
+            let l = [0, 1, 2, 31, 32, 33, 63, 64, 0, 7]
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| rng.intn(65));
+            rng.content(l)
+        })
+        .collect();
+    let refs: Vec<&[u8]> = ents.iter().map(Vec::as_slice).collect();
+    let d = test_dict(&content, None, Some(&refs));
+    let p = d.phrases().unwrap();
+    let mut b = TestBlock::new(&d);
+    let lits = b"0123456";
+    for e in [0, 63, 64, 255, 256, 299, 300, (1 << 14) - 1, 1 << 14, 65534] {
+        for ll in 0..lits.len() {
+            b.emit(|dst| {
+                let n = emit_entry(dst, &lits[..ll], e);
+                assert_eq!(n, entry_cost(ll, e) + ll, "entry {e} after {ll} literals");
+                n
+            });
+            b.out.extend_from_slice(&lits[..ll]);
+            b.out.extend_from_slice(p.entry(e as u16));
+        }
+    }
+    b.copy(1000, 4);
+    for l in 1..=300 {
+        b.emit(|dst| {
+            let n = emit_repeat_t5(dst, l);
+            assert_eq!(n, emit_repeat_size_t5(l), "repeat of {l} bytes");
+            n
+        });
+        b.copy_at(b.rep, l);
+    }
+    for off in [MIN_COPY2_OFFSET, 1000, MAX_COPY2_OFFSET] {
+        let mut l = 4;
+        while l < 300 {
+            for ll in 1..=MAX_COPY2_LITS {
+                b.emit(|dst| {
+                    let n = emit_copy_lits2_t5(dst, &lits[..ll], off, l);
+                    let cost = phrase_copy_cost(ll, off, l) + ll;
+                    assert_eq!(n, cost, "copy of {l} bytes at {off} after {ll} literals");
+                    n
+                });
+                b.out.extend_from_slice(&lits[..ll]);
+                b.copy_at(off, l);
+            }
+            l += 1 + l / 40;
+        }
+    }
+    check(&mut g, "emitters", &d, &b.block(T5), &b.want());
 }
 
 /// In type 5, a repeat of 26-29 bytes is written as two repeats, which continue the same copy,

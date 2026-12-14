@@ -14,7 +14,8 @@
 
 //! The ultra levels, a port of Go's `encode_ultra.go`: the parser of `Level::Ultra` and
 //! `Level::UltraSimd`, and the classic blocks of `Level::Ultra`, also after the content of a
-//! dictionary. The SIMD blocks are in `simd/parse_ultra.rs`.
+//! dictionary, and of type 5 with its phrase book, whose entries are edges of the dynamic
+//! program. The SIMD blocks are in `simd/parse_ultra.rs`.
 //!
 //! They parse like zstd's btultra2 (`zstd_opt.c`): a binary tree finds the matches at a position,
 //! and a forward dynamic program over segments of up to OPT_NUM bytes picks the cheapest path
@@ -28,12 +29,14 @@ use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_literal_size_n, emit_repeat,
     encode_copy2,
 };
+use super::encode_phrase::{emit_entry, emit_repeat_t5, entry_cost};
 use super::format::{
     COPY2_LIT_MAX_LEN, MAX_COPY1_OFFSET, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MAX_COPY3_LITS,
     MAX_COPY3_OFFSET, MIN_COPY2_OFFSET, MIN_COPY3_OFFSET,
 };
 use super::load_store::{load32, load64};
 use super::simd::{ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
+use crate::dict::PhraseChains;
 use crate::{Dict, Level};
 
 const OPT_NUM: usize = 4096;
@@ -66,7 +69,19 @@ pub(super) struct Match {
     pub(super) len: usize,
 }
 
-/// ll literals, then a match of ml bytes at off. u32 halves the memory of a block's sequences.
+/// The flag of the offsets of [`Seq`] and [`Opt`] that are entries of the phrase book: an entry
+/// idx is `ENTRY | idx`. Go's negative offsets.
+pub(super) const ENTRY: u32 = 1 << 31;
+
+/// An entry of the phrase book that matches at a position: its number and length.
+#[derive(Clone, Copy)]
+struct Ent {
+    idx: u32,
+    len: u32,
+}
+
+/// ll literals, then a match of ml bytes at off, or entry `off & !ENTRY` of ml bytes. u32 halves
+/// the memory of a block's sequences.
 #[derive(Clone, Copy)]
 pub(super) struct Seq {
     pub(super) ll: u32,
@@ -133,6 +148,8 @@ pub(super) struct Parser {
     pub(super) opt: Box<[Opt; OPT_NUM + 16]>,
     /// The matches get_all found.
     pub(super) ms: Vec<Match>,
+    /// The entries ent_all found.
+    es: Vec<Ent>,
     pub(super) seqs: Vec<Seq>,
     tmp: Vec<Seq>,
     pub(super) st: Stats,
@@ -165,31 +182,33 @@ pub(super) fn put(u: Box<Parser>, n: usize) {
 /// Encodes src as `encode_l3::encode_block` does, and shares its assumptions, except that src
 /// may be short: the encoders of streams get the last block of any size. Go's `encodeBlockUltra`.
 pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
-    classic(dst, src, None)
+    classic(dst, src, None).0
 }
 
-/// Encodes the block after the content in buf, Go's `(d *Dict) encodeBlockUltra`.
-// Type 5: with a phrase book, Go passes the index of its entries.
-pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> usize {
+/// Encodes the block after the content in buf, as a block of type 5 if d has a phrase book, and
+/// reports whether it has entries. Go's `(d *Dict) encodeBlockUltra`.
+pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
     classic(dst, buf, Some(d))
 }
 
-/// Encodes src, or with a dictionary d the block after its content in src. Go's `ultraClassic`.
-fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> usize {
+/// Encodes src, or with a dictionary d the block after its content in src, as a block of type 5
+/// if d has a phrase book, and reports whether it has entries. Go's `ultraClassic`.
+fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> (usize, bool) {
     let mut u = get();
     // Offsets are below src.len(), which sizes the tree.
     (u.simd, u.min_rep) = (false, 3);
     u.max_off = src.len().saturating_sub(1).min(MAX_COPY3_OFFSET);
     (u.short, u.op_cost) = (false, 0);
-    let (mut s0, mut r0, mut snap) = (0, 1, (None, false));
+    let (mut s0, mut r0, mut snap, mut ph) = (0, 1, (None, false), None);
     if let Some(d) = d {
         (s0, r0) = (d.content_size(), d.repeat());
         snap = d.ultra_snap(Level::Ultra, src);
+        ph = d.phrases().map(|p| p.chains());
     }
-    u.parse(src, s0, r0, snap);
-    let n = emit_classic(dst, src, &u.seqs, s0, r0);
+    u.parse(src, s0, r0, snap, ph);
+    let r = emit_classic(dst, src, &u.seqs, s0, r0, ph.is_some());
     put(u, src.len());
-    n
+    r
 }
 
 /// The tree of the content of a dictionary as `parse` inserts it, with heads of some bits. Go's
@@ -311,6 +330,7 @@ impl Parser {
                 Err(_) => unreachable!("the vector has OPT_NUM + 16 elements"),
             },
             ms: Vec::new(),
+            es: Vec::new(),
             seqs: Vec::new(),
             tmp: Vec::new(),
             st: Stats::new(),
@@ -521,10 +541,76 @@ impl Parser {
         self.st.off_p[s] as isize + raw as isize * 256
     }
 
+    /// Returns the entries of the phrase book that match at cur in ent_all: of each length the
+    /// one of the lowest number, which costs least, longest first. Go's `entAll`. cur + 8 <=
+    /// src.len() must hold.
+    fn ent_all(&mut self, ph: Option<PhraseChains<'_>>, src: &[u8], cur: usize) -> usize {
+        self.es.clear();
+        let Some(ph) = ph else {
+            return 0;
+        };
+        // SAFETY: by the caller.
+        let cv = unsafe { load64(src, cur) };
+        let mut last = 0;
+        for e in ph.chain(cv) {
+            if e.n != last && ph.is_at(e, src, cur, cv) {
+                self.es.push(Ent {
+                    idx: e.idx as u32,
+                    len: e.n as u32,
+                });
+                last = e.n;
+            }
+        }
+        self.es.len()
+    }
+
+    /// Prices the entries of ent_all from opt[cur] as relax prices matches, each at its whole
+    /// length, and returns the new last position. Entries leave the repeat offset as it is. Go's
+    /// `relaxEnts` for classic blocks.
+    // Type 4: SIMD blocks price an entry as a token and the raw bits of its number.
+    fn relax_ents(&mut self, cur: usize, mut last_pos: usize) -> usize {
+        debug_assert!(
+            self.es.is_empty() || !self.simd,
+            "SIMD blocks take no entries yet"
+        );
+        let st = self.opt[cur];
+        let ll = st.litlen as usize;
+        for i in 0..self.es.len() {
+            let e = self.es[i];
+            let pos = cur + e.len as usize;
+            if pos >= OPT_NUM {
+                continue;
+            }
+            // The price of opt[cur] has the header of the literals, which fused literals don't
+            // take.
+            let price = st.price as isize
+                + (entry_cost(ll, e.idx as usize) as isize - hdr(ll) as isize) * BYTE;
+            if pos > last_pos || price < self.opt[pos].price as isize {
+                while last_pos < pos {
+                    last_pos += 1;
+                    self.opt[last_pos] = Opt {
+                        price: MAX_PRICE,
+                        litlen: 1,
+                        ..Opt::default()
+                    };
+                }
+                self.opt[pos] = Opt {
+                    price: price as i32,
+                    off: ENTRY | e.idx,
+                    mlen: e.len,
+                    litlen: 0,
+                    rep: st.rep,
+                };
+            }
+        }
+        last_pos
+    }
+
     /// Prices the matches ms, at most SUFFICIENT long, from opt[cur], where r0 is the repeat
     /// offset that was searched, and keeps the cheaper path at the positions they reach. It
-    /// returns the new last position.
-    pub(super) fn relax(&mut self, cur: usize, mut last_pos: usize, r0: usize) -> usize {
+    /// returns the new last position. t5 prices classic blocks of type 5, which have no repeats of
+    /// 26-29 bytes: they take two.
+    pub(super) fn relax(&mut self, cur: usize, mut last_pos: usize, r0: usize, t5: bool) -> usize {
         let st = self.opt[cur];
         let (rep, litlen) = (st.rep as usize, st.litlen as usize);
         for i in 0..self.ms.len() {
@@ -562,7 +648,8 @@ impl Parser {
             }
             for ml in (start..=m.len).rev() {
                 let price = if !self.simd && off == rep {
-                    st.price as isize + hdr(ml) as isize * BYTE
+                    let split = t5 && ml.wrapping_sub(26) < 4;
+                    st.price as isize + (hdr(ml) + usize::from(split)) as isize * BYTE
                 } else if !self.simd {
                     st.price as isize + classic_copy(off, ml, litlen) as isize * BYTE
                 } else if ml <= MAX_LEN {
@@ -615,8 +702,16 @@ impl Parser {
     /// Sets seqs to the sequences of `src[s0..]`, after the content `src[..s0]`, starting with
     /// repeat offset r0. Literals follow the last one. snap, if set, is the tree of the content,
     /// which parse copies instead of inserting the content, and whether parse borrows its heads
-    /// from the pool of snap instead of copying them (see [`Snap::lend`]).
-    pub(super) fn parse(&mut self, src: &[u8], s0: usize, r0: usize, snap: (Option<&Snap>, bool)) {
+    /// from the pool of snap instead of copying them (see [`Snap::lend`]). ph, if set, is the index
+    /// of a phrase book, whose entries a classic block of type 5 copies.
+    pub(super) fn parse(
+        &mut self,
+        src: &[u8],
+        s0: usize,
+        r0: usize,
+        snap: (Option<&Snap>, bool),
+        ph: Option<PhraseChains<'_>>,
+    ) {
         let n = src.len();
         self.seqs.clear();
         self.hash_bits = hash_bits(n);
@@ -665,10 +760,17 @@ impl Parser {
         }
         let ilimit = n.saturating_sub(8);
         let (mut ip, mut anchor, mut rep) = (s0.max(1), s0, r0);
+        let t5 = ph.is_some();
+        if s0 == 0 && t5 && !self.simd {
+            // No match can start at 0, but an entry can. get_all then inserts 0 as the step to 1
+            // would.
+            ip = 0;
+        }
         while ip < ilimit {
             let litlen = ip - anchor;
             let r0 = self.rep_for(rep, litlen);
-            if self.get_all(src, ip, n, r0) == 0 {
+            let nm = self.get_all(src, ip, n, r0);
+            if nm + self.ent_all(ph, src, ip) == 0 {
                 ip += 1;
                 continue;
             }
@@ -678,9 +780,14 @@ impl Parser {
                 rep: rep as u32,
                 ..Opt::default()
             };
-            let l = self.ms[self.ms.len() - 1];
-            let (mut last, mut last_pos, mut cur) = (long_opt(l), l.len, 0);
-            if l.len <= SUFFICIENT {
+            let mut last_pos = nm.checked_sub(1).map_or(0, |i| self.ms[i].len);
+            let (mut last, mut cur) = (Opt::default(), 0);
+            if last_pos > SUFFICIENT {
+                last = long_opt(self.ms[nm - 1]);
+            } else {
+                if let Some(e) = self.es.first() {
+                    last_pos = last_pos.max(e.len as usize);
+                }
                 for pos in 1..=last_pos {
                     self.opt[pos] = Opt {
                         price: MAX_PRICE,
@@ -688,7 +795,8 @@ impl Parser {
                         ..Opt::default()
                     };
                 }
-                self.relax(0, last_pos, r0);
+                self.relax(0, last_pos, r0, t5);
+                self.relax_ents(0, last_pos);
                 self.opt[last_pos + 1].price = MAX_PRICE;
                 let mut immediate = false;
                 cur = 1;
@@ -733,16 +841,23 @@ impl Parser {
                     }
                     let st = self.opt[cur];
                     let r0 = self.rep_for(st.rep as usize, st.litlen as usize);
-                    if self.get_all(src, inr, n, r0) == 0 {
+                    let nm = self.get_all(src, inr, n, r0);
+                    if nm + self.ent_all(ph, src, inr) == 0 {
                         cur += 1;
                         continue;
                     }
-                    let l = self.ms[self.ms.len() - 1];
-                    if l.len > SUFFICIENT || cur + l.len >= OPT_NUM || inr + l.len >= n {
+                    if let Some(&l) = self.ms.last()
+                        && (l.len > SUFFICIENT || cur + l.len >= OPT_NUM || inr + l.len >= n)
+                        // As relax: a SIMD repeat without literals takes at least 4 bytes. After
+                        // an entry, which keeps the repeat offset, the 3-byte hash can find a
+                        // shorter one at the end of the window.
+                        && (l.len >= 4 || !self.simd || st.litlen > 0 || l.off != st.rep as usize)
+                    {
                         (last, last_pos, immediate) = (long_opt(l), cur + l.len, true);
                         break;
                     }
-                    last_pos = self.relax(cur, last_pos, r0);
+                    last_pos = self.relax(cur, last_pos, r0, t5);
+                    last_pos = self.relax_ents(cur, last_pos);
                     self.opt[last_pos + 1].price = MAX_PRICE;
                     cur += 1;
                 }
@@ -777,7 +892,10 @@ impl Parser {
                     self.st.update(&src[anchor..anchor + q.ll as usize], q, rep);
                 }
                 self.seqs.push(q);
-                rep = self.rep_after(q.off as usize, q.ml as usize);
+                // Entries keep the repeat offset.
+                if q.off & ENTRY == 0 {
+                    rep = self.rep_after(q.off as usize, q.ml as usize);
+                }
                 anchor += (q.ll + q.ml) as usize;
             }
             if self.simd {
@@ -1060,9 +1178,18 @@ fn classic_copy(off: usize, ml: usize, litlen: usize) -> usize {
 }
 
 /// Writes seqs and the literals after them to dst, and returns the size, or 0 if src doesn't
-/// compress. seqs start at s0 with repeat offset r0. Go's `ultraEmitClassic`.
-fn emit_classic(dst: &mut [u8], src: &[u8], seqs: &[Seq], s0: usize, r0: usize) -> usize {
-    let (mut d, mut anchor, mut rep) = (0, s0, r0);
+/// compress. seqs start at s0 with repeat offset r0. With t5, the block is of type 5, and it
+/// reports whether it has entries. Go's `ultraEmitClassic`.
+// Sink: Go's emitter gives the builder's sink the entries and copies.
+fn emit_classic(
+    dst: &mut [u8],
+    src: &[u8],
+    seqs: &[Seq],
+    s0: usize,
+    r0: usize,
+    t5: bool,
+) -> (usize, bool) {
+    let (mut d, mut anchor, mut rep, mut ents) = (0, s0, r0, false);
     let limit = (src.len() - s0) as isize - 5;
     for q in seqs {
         let lits = &src[anchor..anchor + q.ll as usize];
@@ -1071,34 +1198,47 @@ fn emit_classic(dst: &mut [u8], src: &[u8], seqs: &[Seq], s0: usize, r0: usize) 
         // dst, emit to a scratch buffer and keep it only if it fits.
         if dst.len() - d < nl + 16 {
             let mut tmp = vec![0; nl + 16];
-            let n = emit_op(&mut tmp, lits, off, ml, rep);
+            let n = emit_op(&mut tmp, lits, off, ml, rep, t5);
             if (d + n) as isize > limit {
-                return 0;
+                return (0, false);
             }
             dst[d..d + n].copy_from_slice(&tmp[..n]);
             d += n;
         } else {
-            d += emit_op(&mut dst[d..], lits, off, ml, rep);
+            d += emit_op(&mut dst[d..], lits, off, ml, rep, t5);
         }
-        rep = off;
+        if q.off & ENTRY == 0 {
+            // Sink: copy(anchor + nl - s0, ml, off, off == rep).
+            rep = off;
+        } else {
+            ents = true;
+            // Sink: entry(off & !ENTRY).
+        }
         anchor += nl + ml;
         if d as isize > limit {
-            return 0;
+            return (0, false);
         }
     }
     let nl = src.len() - anchor;
     if (d + nl + emit_literal_size_n(nl)) as isize > limit {
-        return 0;
+        return (0, false);
     }
-    d + emit_literal(&mut dst[d..], &src[anchor..])
+    (d + emit_literal(&mut dst[d..], &src[anchor..]), ents)
 }
 
-/// Writes lits, then a match of ml bytes at off in the encoding that the parser priced, and
-/// returns the size. dst must have room for 16 bytes more than the literals.
-fn emit_op(dst: &mut [u8], lits: &[u8], off: usize, ml: usize, rep: usize) -> usize {
+/// Writes lits, then a match of ml bytes at off in the encoding that the parser priced, or an
+/// entry for an offset with [`ENTRY`], and returns the size. With t5, the block is of type 5. dst
+/// must have room for 16 bytes more than the literals.
+fn emit_op(dst: &mut [u8], lits: &[u8], off: usize, ml: usize, rep: usize, t5: bool) -> usize {
     let nl = lits.len();
+    if off & ENTRY as usize != 0 {
+        return emit_entry(dst, lits, off & !(ENTRY as usize));
+    }
     if off == rep {
         let d = emit_literal(dst, lits);
+        if t5 {
+            return d + emit_repeat_t5(&mut dst[d..], ml);
+        }
         return d + emit_repeat(&mut dst[d..], ml);
     }
     if (1..=MAX_COPY2_LITS).contains(&nl)
@@ -1170,7 +1310,7 @@ mod tests {
                             }
                             want = hdr(nl) + nl + classic_copy(off, ml, nl);
                         }
-                        let got = emit_op(&mut dst, &lits[..nl], off, ml, rep);
+                        let got = emit_op(&mut dst, &lits[..nl], off, ml, rep, false);
                         assert_eq!(
                             got, want,
                             "{nl} literals, {ml} bytes at offset {off}, repeat {rep}"

@@ -20,6 +20,12 @@
 //! BMI2 and POPCNT. The loops keep the [memory rules](super::exec). Their stream reads are
 //! exact: tokens and raw bits are loaded masked (raw up to `nraw`), and literal lengths, offset
 //! symbols and, with [`ESC_WIDE`], escapes by expand loads, which only read the values they place.
+//!
+//! The entry loops for chunks of blocks of type 4 (Go `simdExecEnt*AVX512`) are the same loops
+//! with [`ESC_WIDE`] in [`exec_ent`]: the expansion also gives entries their numbers through the raw bits of the
+//! offsets, and the copy loop selects their source from the phrase book without a branch.
+//! There are no relocating AVX-512 loops, as in Go: with the content in place, AVX-512 runs the
+//! AVX2 ones.
 
 use core::arch::asm;
 use core::arch::x86_64::*;
@@ -63,6 +69,20 @@ struct Batch {
     offx: [u32; BATCH],
     llw: [u16; BATCH],
     mlw: [u16; BATCH],
+}
+
+/// A batch of the entry loops (Go's stack frame with `simdEscEnt`): the offsets, and the
+/// literal and match lengths as words, as with [`ESC_WIDE`]; the descriptors of the entries, 0
+/// for other operations, and their numbers; and the tokens without the entries, whose match
+/// length codes the loops then see as 0.
+#[repr(C, align(64))]
+struct EntBatch {
+    offx: [u32; BATCH],
+    llw: [u16; BATCH],
+    mlw: [u16; BATCH],
+    entx: [u32; BATCH],
+    entn: [u32; BATCH],
+    tokx: [u8; BATCH],
 }
 
 /// Marks the path that calls it as rare, so LLVM moves it out of the loop as Go's assembly does.
@@ -161,6 +181,33 @@ unsafe fn steps<const W: usize>(mut p: *mut u8, mut s: *const u8, n: usize) {
         k -= 1;
         if k == 0 {
             break;
+        }
+    }
+}
+
+/// Copies n bytes, n >= W, from s to p exactly (Go's `stepsExact`): in steps of W bytes, 32 or
+/// 64, from byte from on, then the last W bytes, which an offset of at least W makes valid.
+///
+/// # Safety
+/// s and p have n bytes, readable and writable.
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+unsafe fn steps_exact<const W: usize>(p: *mut u8, s: *const u8, from: usize, n: usize) {
+    let mut i = from;
+    // SAFETY: the caller's; every step ends at most at n.
+    unsafe {
+        while i + W < n {
+            if W == 64 {
+                store64(p.add(i), load64(s.add(i)));
+            } else {
+                store32(p.add(i), load32(s.add(i)));
+            }
+            i += W;
+        }
+        if W == 64 {
+            store64(p.add(n - W), load64(s.add(n - W)));
+        } else {
+            store32(p.add(n - W), load32(s.add(n - W)));
         }
     }
 }
@@ -715,6 +762,447 @@ pub(super) unsafe fn exec_flat_delta_avx512<const ESC: u8>(
     unsafe { exec::<true, true, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
 }
 
+/// Runs up to n operations of a chunk with entries of the phrase book of a block of type 4, see
+/// [`exec_ent`](super::exec::exec_ent), and returns how many it ran (Go `genSIMDExec512` with
+/// `simdEscEnt`). It is [`exec`] with [`ESC_WIDE`], whose expansion also gives each entry its
+/// number, from the raw bits of the offsets, and its descriptor, which the copy loop selects
+/// without a branch. It stops before an operation that could write at position end or later,
+/// and its copies of escaped lengths end exactly. Without delta, the copy loop raises the
+/// offsets, as it keeps the repeat offset of each operation. A separate function, so the type 1
+/// loops of [`exec`] compile as before.
+///
+/// One difference from Go, for the memory rules: a batch with a literal length above 33, which
+/// only invalid streams have, runs the checked copy loop, as its output is unbounded without
+/// an escape.
+///
+/// # Safety
+/// As for [`EntRawFn`](super::exec::EntRawFn).
+#[inline]
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_ent<const DELTA: bool, const FLAT: bool>(
+    dst: *mut u8,
+    lits: *const u8,
+    mut tok: *const u8,
+    mut ll: *const u8,
+    mut offc: *const u8,
+    raw: *const u8,
+    nraw: usize,
+    mut esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+    end_pos: usize,
+) -> usize {
+    // The copy loop runs at least one operation.
+    if n == 0 {
+        return 0;
+    }
+    let tok0 = tok;
+    // The last position an operation starts from: it writes 64 literals and 64 bytes after up
+    // to 64 literals.
+    let lim = end_pos.wrapping_sub(128) as isize;
+    let mut d = st[0];
+    // SAFETY: the run has n tokens, and st[1] is a literal position.
+    let (end, mut litp) = unsafe { (tok.add(n), lits.add(st[1])) };
+    // The offset in effect after the last expanded operation, in every lane.
+    let mut carry = _mm512_set1_epi32(st[2] as i32);
+    // The repeat offset before each operation with delta; without, the offset in effect after
+    // the operations run.
+    let mut last = st[2];
+    let mut s_pos = pos;
+    let zero = _mm512_setzero_si512();
+    let ones = _mm512_set1_epi32(-1);
+    let (c1, c2, c1f) = (
+        _mm512_set1_epi32(0x01010101),
+        _mm512_set1_epi32(0x02020202),
+        _mm512_set1_epi32(0x1f1f1f1f),
+    );
+    let (c7, c8, c15) = (
+        _mm512_set1_epi32(7),
+        _mm512_set1_epi32(8),
+        _mm512_set1_epi32(15),
+    );
+    let iota = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    // Dword lanes 0-7 select qword 0, lanes 8-15 qword 1.
+    let gidx = _mm512_maskz_mov_epi32(0xff00, c2);
+    let c0123 = _mm512_set1_epi32(0x03020100);
+    // Selects the low byte of each dword into all its bytes.
+    let lowb = _mm512_broadcast_i32x4(_mm_setr_epi8(
+        0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
+    ));
+    let (c34, c3f, c136) = (
+        _mm512_set1_epi8(34),
+        _mm512_set1_epi8(0x3f),
+        _mm512_set1_epi8(136u8 as i8),
+    );
+    let mut x = EntBatch {
+        offx: [0; BATCH],
+        llw: [0; BATCH],
+        mlw: [0; BATCH],
+        entx: [0; BATCH],
+        entn: [0; BATCH],
+        tokx: [0; BATCH],
+    };
+    loop {
+        // The largest offset of the batch, and of the one in effect before it, in each lane.
+        let mut omax = carry;
+        if !DELTA {
+            last = _mm_cvtsi128_si32(_mm512_castsi512_si128(carry)) as u32 as usize;
+        }
+        let m = (end as usize - tok as usize).min(BATCH);
+        let kv = _bzhi_u64(u64::MAX, m as u32);
+        // SAFETY: kv selects the next m tokens of the run.
+        let tokv = unsafe { _mm512_maskz_loadu_epi8(kv, tok.cast()) };
+        // The lanes of the batch's operations with literals, with entries, tokens 136 and up,
+        // which have no offset symbol, and with new offsets, and the tokens without the entries.
+        let k_lit = _mm512_test_epi8_mask(tokv, c2);
+        let k_ent = _mm512_mask_cmpge_epu8_mask(kv, tokv, c136);
+        let k_new = _mm512_mask_testn_epi8_mask(kv, tokv, c1) & !k_ent;
+        let tm = _mm512_maskz_mov_epi8(!k_ent, tokv);
+        // The escapes of the batch, and the operations with literal lengths above 33.
+        let (s_esc, big);
+        // SAFETY: the expand loads only read the values they place, the next literal lengths,
+        // escapes and offset symbols of the run, and the batch's arrays have 64 values.
+        let sym = unsafe {
+            _mm512_store_si512(x.tokx.as_mut_ptr().cast(), tm);
+            let l = _mm512_mask_expandloadu_epi8(zreg(), k_lit, ll.cast());
+            ll = ll.add(k_lit.count_ones() as usize);
+            let e0 = esc;
+            esc = resolve(l, tm, esc, &mut x.llw, &mut x.mlw);
+            s_esc = esc as usize - e0 as usize;
+            big = _mm512_cmpgt_epu8_mask(l, _mm512_set1_epi8(MAX_LEN as i8 + 1));
+            let s = _mm512_mask_expandloadu_epi8(zreg(), k_new, offc.cast());
+            offc = offc.add(k_new.count_ones() as usize);
+            s
+        };
+        // The offset symbols of the batch with 0 for repeats, their raw bit counts, the bit
+        // counts before each within its 8 operations, and the bit position of each 8 operations.
+        // nb = max(s>>3 - 1, 0), and entry numbers have code-34 raw bits. Their sums within 8
+        // operations fit in bytes.
+        let nb8 = _mm512_subs_epu8(_mm512_and_si512(_mm512_srli_epi16::<3>(sym), c1f), c1);
+        let c = _mm512_and_si512(_mm512_srli_epi16::<2>(tokv), c3f);
+        let nb8 = _mm512_mask_sub_epi8(nb8, k_ent, c, c34);
+        let mut y = nb8;
+        y = _mm512_add_epi8(y, _mm512_slli_epi64::<8>(y));
+        y = _mm512_add_epi8(y, _mm512_slli_epi64::<16>(y));
+        y = _mm512_add_epi8(y, _mm512_slli_epi64::<32>(y));
+        let exc8 = _mm512_sub_epi8(y, nb8);
+        let t8 = _mm512_sad_epu8(nb8, zero);
+        let mut q = t8;
+        q = _mm512_add_epi64(q, _mm512_alignr_epi64::<7>(q, zero));
+        q = _mm512_add_epi64(q, _mm512_alignr_epi64::<6>(q, zero));
+        q = _mm512_add_epi64(q, _mm512_alignr_epi64::<4>(q, zero));
+        let qabs = _mm512_add_epi64(_mm512_sub_epi64(q, t8), _mm512_set1_epi64(s_pos as i64));
+        s_pos += _mm_cvtsi128_si64(_mm512_castsi512_si128(_mm512_alignr_epi64::<7>(q, q))) as usize;
+
+        // Decodes the offsets of operations 16h to 16h+15 of the batch into offx, and the
+        // numbers of its entries into entn. Symbol 0 decodes as offset 0, which then takes the
+        // offset before it.
+        macro_rules! group {
+            ($h:literal) => {{
+                // The lane each operation takes its offset from: the last new offset up to
+                // it, or -1 for the carry.
+                let kg = _kshiftri_mask64::<{ 16 * $h }>(kbar(k_new)) as u16;
+                let mut from = _mm512_mask_mov_epi32(ones, kg, iota);
+                from = _mm512_max_epi32(_mm512_alignr_epi32::<15>(from, ones), from);
+                from = _mm512_max_epi32(_mm512_alignr_epi32::<14>(from, ones), from);
+                from = _mm512_max_epi32(_mm512_alignr_epi32::<12>(from, ones), from);
+                from = _mm512_max_epi32(_mm512_alignr_epi32::<8>(from, ones), from);
+                let s = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(sym));
+                let nb = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(nb8));
+                let mut bp = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(exc8));
+                let qs = _mm512_alignr_epi64::<{ 2 * $h }>(qabs, qabs);
+                bp = _mm512_add_epi32(_mm512_permutexvar_epi32(gidx, qs), bp);
+                // The 64 raw bytes from the byte holding the first bit position. The expansion
+                // gives offset symbols above 175, which the stats reject, up to 30 raw bits
+                // where OFF_TAB gives them none, so the position can pass the raw bits of the
+                // run: the window then is empty.
+                let wb = _mm_cvtsi128_si64(_mm512_castsi512_si128(qs)) as usize >> 3;
+                let kr = _bzhi_u64(u64::MAX, nraw.saturating_sub(wb).min(64) as u32);
+                // SAFETY: kr selects the bytes from wb up to nraw, if any; the masked load
+                // reads no other.
+                let mut w = unsafe { _mm512_maskz_loadu_epi8(kr, raw.wrapping_add(wb).cast()) };
+                // Gather the 4 bytes from each bit position, then shift and mask.
+                let mut xi = _mm512_sub_epi32(bp, _mm512_set1_epi32((wb << 3) as i32));
+                xi = _mm512_shuffle_epi8(_mm512_srli_epi32::<3>(xi), lowb);
+                xi = _mm512_add_epi8(c0123, xi);
+                w = _mm512_permutexvar_epi8(xi, w);
+                w = _mm512_srlv_epi32(w, _mm512_and_si512(c7, bp));
+                let hi = _mm512_sllv_epi32(ones, nb);
+                w = _mm512_andnot_si512(hi, w);
+                // The offset is (s&7 | min(s, 8)&8) << nb, plus the bits. The number of an
+                // entry is 2^nb-1 plus the bits: the bits that hi doesn't have.
+                let base = _mm512_ternarylogic_epi32::<0xd8>(_mm512_min_epu32(c8, s), s, c7);
+                let base = _mm512_sllv_epi32(base, nb);
+                let ke = (k_ent >> (16 * $h)) as u16;
+                w = _mm512_add_epi32(_mm512_mask_andnot_epi32(base, ke, hi, ones), w);
+                let from = _mm512_permutex2var_epi32(w, from, carry);
+                omax = _mm512_max_epu32(from, omax);
+                // The numbers, and descriptor 0 for every operation: the entries get theirs
+                // after the expansion.
+                // SAFETY: offx, entn and entx have 64 dwords.
+                unsafe {
+                    _mm512_store_si512(x.offx.as_mut_ptr().add(16 * $h).cast(), from);
+                    _mm512_store_si512(x.entn.as_mut_ptr().add(16 * $h).cast(), w);
+                    _mm512_store_si512(x.entx.as_mut_ptr().add(16 * $h).cast(), zero);
+                }
+                carry = _mm512_permutexvar_epi32(c15, from);
+            }};
+        }
+        group!(0);
+        if m > 16 {
+            group!(1);
+            if m > 32 {
+                group!(2);
+                if m > 48 {
+                    group!(3);
+                }
+            }
+        }
+        // The descriptors of the entries, from the directory. Go found a gather of 16 lanes
+        // slower than loading them one at a time, and a lookup in the copy loop delays the copies
+        // of all operations.
+        let mut k = k_ent;
+        while k != 0 {
+            let i = k.trailing_zeros() as usize;
+            // SAFETY: dir has mask + 1 entries.
+            x.entx[i] = unsafe { *dir.add(x.entn[i] as usize & mask) };
+            k &= k - 1;
+        }
+
+        // Runs the operations of the batch (Go's copyLoop). With check, offsets beyond the
+        // position are clamped to it: in a branch out of the loop, which our encoders never
+        // need, and for delta references with a move; and operations that could write at end
+        // or later stop the loop, and run in the Go loop.
+        //
+        // The operations keep the memory rules of the entry loops: each starts at lim or
+        // before, and writes up to 64 literals and 64 bytes after up to 64 literals, or with
+        // longer literals and matches checks their end and ends exactly. Literals are readable
+        // SLACK bytes past those they use, the escapes are the run's, offsets are at most the
+        // position, so sources are inside dst, and entries read 64 bytes of the book at their
+        // offset.
+        macro_rules! delta_ref {
+            ($check:literal) => {{
+                // The references use the offset from before this operation, clamped to the
+                // position.
+                let mut dr = last;
+                if FLAT {
+                    // Raised to 32 first. The position is at least 32, so the references don't
+                    // repeat.
+                    dr = dr.max(MAX_LEN);
+                }
+                if $check {
+                    dr = opaque(dr.min(d));
+                }
+                let rs = d - dr;
+                // SAFETY: rs is at most d, and the operation's 32 bytes at d are inside dst.
+                if !FLAT && dr < MAX_LEN {
+                    cold();
+                    unsafe { pattern(dr, dst, rs) }
+                } else {
+                    unsafe { load32(dst.add(rs)) }
+                }
+            }};
+        }
+        // The operation the copy loop stopped before, which runs in the Go loop.
+        let mut stop = m;
+        macro_rules! copy_loop {
+            ($check:literal) => {
+                for j in 0..m {
+                    if $check && d as isize > lim {
+                        cold();
+                        stop = j;
+                        break;
+                    }
+                    // SAFETY (all): literals are readable SLACK bytes from the next one, and
+                    // the operation's 128 bytes at d are inside dst.
+                    let mut lv = unsafe { load64(litp) };
+                    if DELTA {
+                        // The 32-byte references leave the upper half 0, so only the first 32
+                        // literals add.
+                        lv = _mm512_add_epi8(lv, _mm512_zextsi256_si512(delta_ref!($check)));
+                    }
+                    unsafe { store64(dst.add(d), lv) };
+                    let llv = x.llw[j] as usize;
+                    let mut o = x.offx[j] as usize;
+                    if llv > 64 {
+                        cold();
+                        // The literals and 64 bytes after them must stay before end, or the
+                        // operation runs in the Go loop.
+                        if (d + llv - 64) as isize > lim {
+                            stop = j;
+                            break;
+                        }
+                        unsafe { steps::<64>(dst.add(d + 64), litp.add(64), llv - 64) };
+                    }
+                    d += llv;
+                    // SAFETY: the operation's literals are inside lits.
+                    litp = unsafe { litp.add(llv) };
+                    if DELTA {
+                        last = o;
+                    }
+                    if FLAT {
+                        // Entries have code 0 here, so they aren't raised. Encoders only take
+                        // it with an escaped match (code 33) at offset 32, which keeps o:
+                        // escaped matches only raise it to 32.
+                        let t = x.tokx[j] as usize >> 2;
+                        if o < t {
+                            cold();
+                            o = if t == MAX_LEN + 1 { o.max(MAX_LEN) } else { t };
+                        }
+                    }
+                    if $check && o > d {
+                        // Matches copy from the offset clamped to the position.
+                        cold();
+                        o = d;
+                    }
+                    // Without the barrier, LLVM keeps o for the check of long matches instead of
+                    // taking d - src, as Go does, which costs a register on the pattern path.
+                    let src = opaque(d - o);
+                    // The descriptor of an entry, 0 for other operations.
+                    let e = x.entx[j] as usize;
+                    // Opaque, or LLVM compares the word and zero-extends it twice.
+                    let t = opaque(x.mlw[j] as usize);
+                    // SAFETY: src is at most d, and copies of more than 64 bytes end exactly,
+                    // before end, else the block is corrupt.
+                    if o < t {
+                        cold();
+                        // Offsets below the length: up to 32 bytes from the pattern table,
+                        // longer in 32-byte steps.
+                        if !FLAT && t <= MAX_LEN {
+                            unsafe { store32(dst.add(d), pattern(o, dst, src)) };
+                        } else {
+                            // Matches longer than 32 bytes need an offset of at least 32.
+                            if !FLAT && o < MAX_LEN {
+                                st[3] = 1;
+                            }
+                            if (d + t).wrapping_sub(128) as isize > lim {
+                                st[3] = 1;
+                                stop = j;
+                                break;
+                            }
+                            unsafe { steps_exact::<32>(dst.add(d), dst.add(src), 0, t) };
+                        }
+                    } else {
+                        // One 64-byte copy when the offset is at least the length: the source
+                        // bytes it needs are all written. Entries copy from the phrase book:
+                        // their descriptors are not 0, and their match lengths are. An entry
+                        // past the count of the phrase book has descriptor 0, and copies
+                        // nothing as a match of 0 bytes.
+                        let sp = if e != 0 {
+                            book.wrapping_add(e & 0xffffff)
+                        } else {
+                            dst.wrapping_add(src).cast_const()
+                        };
+                        unsafe { store64(dst.add(d), load64(sp)) };
+                        if t > 64 {
+                            cold();
+                            if (d + t).wrapping_sub(128) as isize > lim {
+                                st[3] = 1;
+                                stop = j;
+                                break;
+                            }
+                            unsafe { steps_exact::<64>(dst.add(d), dst.add(src), 64, t) };
+                        }
+                    }
+                    d += t + (e >> 24);
+                }
+            };
+        }
+        // Positions only grow, so when neither the offsets of the batch nor the one in effect
+        // before it are beyond the position at its start, no operation of the batch clamps;
+        // nor can one of the batch start past lim when operations without escapes output at
+        // most 32 literals and 64 bytes, and each escape adds at most 256. Then the batch runs
+        // without the checks. Literal lengths above 33 have no such bound.
+        if _mm512_reduce_max_epu32(omax) as usize <= d
+            && big == 0
+            && (d + (m << 7) + (s_esc << 8)) as isize <= lim
+        {
+            copy_loop!(false);
+        } else {
+            copy_loop!(true);
+        }
+        if stop < m {
+            // Operations from stop on run in the Go loop.
+            // SAFETY: stop < m tokens of the run.
+            tok = unsafe { tok.add(stop) };
+            if !DELTA && stop > 0 {
+                // The offset after the operations run: that of the last one, or the one before
+                // the batch.
+                last = x.offx[stop - 1] as usize;
+            }
+            break;
+        }
+        // SAFETY: the batch's m tokens are the run's.
+        tok = unsafe { tok.add(m) };
+        if tok >= end {
+            if !DELTA {
+                last = _mm_cvtsi128_si32(_mm512_castsi512_si128(carry)) as u32 as usize;
+            }
+            break;
+        }
+    }
+    st[0] = d;
+    st[1] = litp as usize - lits as usize;
+    st[2] = last;
+    tok as usize - tok0 as usize
+}
+
+/// Writes the [`EntRawFn`](super::exec::EntRawFn) loops of the AVX-512 tier.
+macro_rules! ent_fns {
+    ($($(#[$doc:meta])* $name:ident = <$delta:literal, $flat:literal>;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        /// As for [`EntRawFn`](super::exec::EntRawFn).
+        #[target_feature(
+            enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt"
+        )]
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn $name(
+            dst: *mut u8,
+            lits: *const u8,
+            tok: *const u8,
+            ll: *const u8,
+            offc: *const u8,
+            raw: *const u8,
+            nraw: usize,
+            esc: *const u8,
+            n: usize,
+            pos: usize,
+            st: &mut [usize; 4],
+            book: *const u8,
+            dir: *const u32,
+            mask: usize,
+            end: usize,
+        ) -> usize {
+            // SAFETY: the caller's.
+            unsafe {
+                exec_ent::<$delta, $flat>(
+                    dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st, book, dir, mask, end,
+                )
+            }
+        }
+    )*};
+}
+
+ent_fns! {
+    /// Runs up to n operations of a chunk with entries, from bit pos of raw, and returns how
+    /// many it ran (Go `simdExecEntAVX512`).
+    exec_ent_avx512 = <false, false>;
+    /// [`exec_ent_avx512`] for chunks with delta literals (Go `simdExecEntDeltaAVX512`).
+    exec_ent_delta_avx512 = <true, false>;
+    /// [`exec_ent_avx512`] for chunks with the no-overlap flag (Go `simdExecEntFlatAVX512`).
+    exec_ent_flat_avx512 = <false, true>;
+    /// [`exec_ent_flat_avx512`] for chunks with delta literals (Go
+    /// `simdExecEntFlatDeltaAVX512`).
+    exec_ent_flat_delta_avx512 = <true, true>;
+}
+
 /// Runs f on the bytes of b, which is not empty, in steps of 64 with the lanes past its end 0,
 /// and their lanes (Go `simdStats512Load`, `simdStats512Next`). Returns whether no step
 /// returned a bad lane.
@@ -808,11 +1296,51 @@ pub(super) unsafe fn off_stats_avx512(b: &[u8]) -> (usize, usize, bool) {
     (sum(acc), cnt, ok)
 }
 
+/// Returns the statistics of b, tokens of a block of type 4, which is not empty (Go
+/// `simdEntStatsAVX512`): the sum of the match length codes, twice the tokens with the literal
+/// bit, the repeats, how many have code 33 and entry codes (tokens from 136 on), and the sum of
+/// the entry codes. ok is false for tokens above 199, and for entry tokens with bit 0 set.
+///
+/// # Safety
+/// The CPU has [`AVX512`](crate::cpu::AVX512).
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+pub(super) unsafe fn ent_stats_avx512(
+    b: &[u8],
+) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let zero = _mm512_setzero_si512();
+    let (mut codes, mut lit, mut rep, mut entc) = (zero, zero, zero, zero);
+    let (mut esc, mut ent) = (0, 0);
+    let (m3f, m2, m1) = (
+        _mm512_set1_epi8(0x3f),
+        _mm512_set1_epi8(2),
+        _mm512_set1_epi8(1),
+    );
+    let (c33, c136, c199) = (
+        _mm512_set1_epi8(33),
+        _mm512_set1_epi8(136u8 as i8),
+        _mm512_set1_epi8(199u8 as i8),
+    );
+    let ok = each64(b, |t, _| {
+        let ke = _mm512_cmpge_epu8_mask(t, c136);
+        ent += ke.count_ones() as usize;
+        let x = _mm512_and_si512(_mm512_srli_epi16::<2>(t), m3f);
+        esc += _mm512_cmpeq_epi8_mask(x, c33).count_ones() as usize;
+        entc = _mm512_add_epi64(_mm512_sad_epu8(_mm512_maskz_mov_epi8(ke, x), zero), entc);
+        codes = _mm512_add_epi64(_mm512_sad_epu8(x, zero), codes);
+        lit = _mm512_add_epi64(_mm512_sad_epu8(_mm512_and_si512(t, m2), zero), lit);
+        rep = _mm512_add_epi64(_mm512_sad_epu8(_mm512_and_si512(t, m1), zero), rep);
+        _mm512_cmpgt_epu8_mask(t, c199) | _mm512_mask_test_epi8_mask(ke, t, m1)
+    });
+    (sum(codes), sum(lit), sum(rep), esc, ent, sum(entc), ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::block::simd::decode::Chunk;
-    use crate::block::simd::exec::{ESC_NONE, ExecFlatRawFn, exec_flat_go, exec_go};
+    use crate::block::simd::exec::{
+        Book, ESC_NONE, ExecFlatRawFn, UNLIMITED, exec_flat_go, exec_go,
+    };
     use crate::block::simd::{OFF_TAB, PAD, SLACK};
     use crate::guard::Buffer;
 
@@ -941,6 +1469,7 @@ mod tests {
             let mut fs = vec![
                 ("branch", kernel::<ESC_BRANCH>(delta, flat)),
                 ("wide", kernel::<ESC_WIDE>(delta, flat)),
+                ("entry", ent_kernel(delta, flat)),
             ];
             if v[3].is_empty() {
                 fs.push(("none", kernel::<ESC_NONE>(delta, flat)));
@@ -988,6 +1517,28 @@ mod tests {
             },
             (false, true) => exec_flat_avx512::<E>,
             (true, true) => exec_flat_delta_avx512::<E>,
+        }
+    }
+
+    /// The entry loop of delta and flat, as an [`ExecFlatRawFn`]: with the empty phrase book of
+    /// blocks of type 2, and no end, it runs every operation.
+    fn ent_kernel(delta: bool, flat: bool) -> ExecFlatRawFn {
+        macro_rules! ent {
+            ($f:ident) => {
+                // SAFETY: as for the caller's call; the book is the empty one, and the
+                // operations end SLACK bytes before dst.
+                |a, b, c, d, e, f, g, h, i, j, k| unsafe {
+                    let bk = Book::EMPTY;
+                    let (p, q) = (bk.buf.as_ptr(), bk.dir.as_ptr());
+                    $f(a, b, c, d, e, f, g, h, i, j, k, p, q, 0, UNLIMITED);
+                }
+            };
+        }
+        match (delta, flat) {
+            (false, false) => ent!(exec_ent_avx512),
+            (true, false) => ent!(exec_ent_delta_avx512),
+            (false, true) => ent!(exec_ent_flat_avx512),
+            (true, true) => ent!(exec_ent_flat_delta_avx512),
         }
     }
 }

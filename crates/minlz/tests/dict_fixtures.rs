@@ -37,12 +37,11 @@ const DECODE_PENDING: &[u8] = &[];
 const IDENTICAL_LEVELS: &[i32] = &[-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262];
 
 /// Reports whether Go's blocks at level take entries of a phrase book, if the dictionary has one
-/// (Go's `usesPhrases`): blocks of types 4 and 5, which the Rust encoders don't write yet. Every
-/// level but SuperFast takes them: Fastest, Balanced, Smallest and Ultra, and every SIMD level,
-/// SuperFastSimd included, with or without delta literals. The encoders of types 4 and 5 remove
+/// (Go's `usesPhrases`), in blocks of type 4, which the Rust encoders don't write yet: every SIMD
+/// level, SuperFastSimd included, with or without delta literals. The encoder of type 4 removes
 /// this.
 fn takes_entries(d: &Dict, level: i32) -> bool {
-    d.info().phrase_entries.is_some() && level != -1
+    d.info().phrase_entries.is_some() && Level::try_from(level).unwrap().is_simd()
 }
 
 struct Fixtures {
@@ -193,8 +192,9 @@ fn blocks_decode() {
 fn blocks_encode_as_go() {
     let fx = Fixtures::load();
     let mut dicts = HashMap::new();
-    let (mut checked, mut pending) = (0, 0);
-    let mut by_level = std::collections::BTreeMap::new();
+    let mut pending = 0;
+    // Blocks checked by level and type.
+    let mut checked = std::collections::BTreeMap::<i32, [usize; 6]>::new();
     for b in fx
         .blocks()
         .into_iter()
@@ -219,11 +219,15 @@ fn blocks_encode_as_go() {
             b.input,
             b.level
         );
-        checked += 1;
-        *by_level.entry(b.level).or_insert(0) += 1;
+        checked.entry(b.level).or_default()[block_type(b.block) as usize] += 1;
     }
-    eprintln!("{checked} blocks as Go's, {pending} with entries pending, by level {by_level:?}");
-    assert!(checked >= 200, "only {checked} blocks");
+    for (level, t) in &checked {
+        eprintln!("L{level}: blocks as Go's by type: {t:?}");
+    }
+    let n: usize = checked.values().flatten().sum();
+    let t5: usize = checked.values().map(|t| t[5]).sum();
+    eprintln!("{n} blocks as Go's, {pending} with entries pending");
+    assert!(n >= 200 && t5 >= 30, "only {checked:?} blocks");
 }
 
 /// Every level encodes every input with every dictionary to a block that decodes.
@@ -402,13 +406,36 @@ fn cycled(corpus: &[u8], start: usize, n: usize) -> Vec<u8> {
     corpus.iter().cycle().skip(start).take(n).copied().collect()
 }
 
+/// Dictionaries with phrase books that Go builds from samples of corpus, with 16 KiB of content,
+/// for the classic levels that take entries: Fastest, Balanced, Smallest and Ultra.
+fn go_built(go: &GoDict, k: usize, corpus: &[u8]) -> Vec<Dict> {
+    let p = |n: &str| go.dir.join(n).to_str().unwrap().to_string();
+    let out = p(&format!("built{k}"));
+    let mut args = ["build", "-levels", "1,2,3,8", "-size", "16384", &out]
+        .map(String::from)
+        .to_vec();
+    for (i, s) in corpus[..256 << 10].chunks(2 << 10).enumerate() {
+        let f = p(&format!("sample{k}-{i}"));
+        std::fs::write(&f, s).unwrap();
+        args.push(f);
+    }
+    go.run(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    [1, 2, 3, 8]
+        .map(|l| {
+            Dict::parse(&std::fs::read(Path::new(&out).join(format!("L{l}.mzd"))).unwrap()).unwrap()
+        })
+        .into()
+}
+
 /// Every level encodes blocks of 16 bytes to 4 MiB after content of 0, 300, 64 KiB with a repeat
 /// position and 128 KiB, of JSON records or text, byte for byte as Go does with its noasm
 /// encoders: every setup and size class they take by default. Blocks after content with a repeat
 /// position start with its bytes, so they start with a repeat. The SIMD levels also encode the
 /// records with the fixture dictionaries S5, S6 and S7 without their phrase books, whose
 /// dictionary tables blocks select (`dictgo strip`; with a phrase book, the SIMD levels take
-/// entries). Large blocks at Ultra and Smallest are slow without optimizations.
+/// entries). The classic levels also take dictionaries with phrase books: those of the fixtures
+/// built for them, the one without content, and some that Go builds from the corpus. Large
+/// blocks at Ultra and Smallest are slow without optimizations.
 #[test]
 fn rust_encodes_as_go_live() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -419,6 +446,19 @@ fn rust_encodes_as_go_live() {
     let fx = Fixtures::load();
     let corpora = [fx.input("stream").to_vec(), sawyer_words(600 << 10)];
     let tabled = ["S5", "S6", "S7"].map(|n| GoDict::new(go.clone(), "strip").strip(&fx.dict(n)));
+    let builder = GoDict::new(go.clone(), "build");
+    // The dictionaries with phrase books of each corpus.
+    let phrased: Vec<Vec<Dict>> = corpora
+        .iter()
+        .enumerate()
+        .map(|(k, corpus)| {
+            let mut ds: Vec<Dict> = ["L1", "L2", "L3", "L8", "phrases"]
+                .map(|n| fx.dict(n))
+                .into();
+            ds.extend(go_built(&builder, k, corpus));
+            ds
+        })
+        .collect();
     const LEVELS: [i32; 13] = [-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262];
     const SIZES: [usize; 19] = [
         16,
@@ -442,13 +482,13 @@ fn rust_encodes_as_go_live() {
         4 << 20,
     ];
     let slow = cfg!(debug_assertions);
-    // Blocks checked by level and block type 0-3, and SIMD blocks that select dictionary tables.
-    let checked: [[AtomicUsize; 4]; LEVELS.len()] = Default::default();
+    // Blocks checked by level and block type, and SIMD blocks that select dictionary tables.
+    let checked: [[AtomicUsize; 6]; LEVELS.len()] = Default::default();
     let tables = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for (i, level) in LEVELS.into_iter().enumerate() {
-            let (go, corpora, checked, tabled, tables) =
-                (go.clone(), &corpora, &checked, &tabled, &tables);
+            let (go, corpora, checked, tabled, phrased, tables) =
+                (go.clone(), &corpora, &checked, &tabled, &phrased, &tables);
             sc.spawn(move || {
                 let go = GoDict::new(go, &format!("live{i}"));
                 let simd = Level::try_from(level).unwrap().is_simd();
@@ -468,6 +508,9 @@ fn rust_encodes_as_go_live() {
                     ];
                     if simd && k == 0 {
                         dicts.extend(tabled.iter().map(|d| (d.clone(), None)));
+                    }
+                    if !simd {
+                        dicts.extend(phrased[k].iter().map(|d| (d.clone(), None)));
                     }
                     for (d, rp) in &dicts {
                         let cs = d.content_size();
@@ -523,11 +566,16 @@ fn rust_encodes_as_go_live() {
         let (own, other) = if Level::try_from(*level).unwrap().is_simd() {
             (c[2], c[0] + c[1] + c[3])
         } else {
-            (c[3], c[0] + c[1] + c[2])
+            assert!(
+                *level == -1 || c[5] > c[0] / 2,
+                "L{level}: {} of type 5",
+                c[5]
+            );
+            (c[3] + c[5], c[0] + c[1] + c[2])
         };
         assert!(
             own > other,
-            "L{level}: {own} blocks of the dictionary type, {other} others"
+            "L{level}: {own} blocks of the dictionary types, {other} others"
         );
     }
     let tables = tables.into_inner();

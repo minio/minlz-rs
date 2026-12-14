@@ -70,6 +70,7 @@ mod encode_l0;
 mod encode_l1;
 mod encode_l2;
 mod encode_l3;
+mod encode_phrase;
 mod encode_ultra;
 pub(crate) mod format;
 mod hash;
@@ -656,13 +657,23 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
 }
 
 /// Encodes the block after the content of d in buf at a classic level to dst, which has room for
-/// the block plus 2 + [`ENCODE_SLACK`] bytes, and returns its size, or 0 if the encoder gives up.
-/// The dictionary levels of Go's `encodeMinLZBlock`.
-pub(crate) fn encode_dict_block(dst: &mut [u8], buf: &[u8], d: &Dict, level: Level) -> usize {
+/// the block plus 2 + [`ENCODE_SLACK`] bytes, as a block of type 5 if the level takes entries of
+/// the phrase book of d (`Dict::uses_phrases`), else of type 3. It returns the size, or 0 if the
+/// encoder gives up, and whether the block has entries. The dictionary levels of Go's
+/// `encodeMinLZBlock`.
+pub(crate) fn encode_dict_block(
+    dst: &mut [u8],
+    buf: &[u8],
+    d: &Dict,
+    level: Level,
+) -> (usize, bool) {
+    let t5 = d.uses_phrases(level);
     match level {
-        Level::SuperFast => encode_l0::encode_dict(dst, buf, d),
-        Level::Fastest => encode_l1::encode_dict(dst, buf, d),
-        Level::Balanced => encode_l2::encode_dict(dst, buf, d),
+        Level::Fastest if t5 => encode_phrase::encode_block5(dst, buf, d),
+        Level::Balanced if t5 => encode_phrase::encode_better5(dst, buf, d),
+        Level::SuperFast => (encode_l0::encode_dict(dst, buf, d), false),
+        Level::Fastest => (encode_l1::encode_dict(dst, buf, d), false),
+        Level::Balanced => (encode_l2::encode_dict(dst, buf, d), false),
         Level::Smallest => encode_l3::encode_dict(dst, buf, d),
         Level::Ultra => encode_ultra::encode_dict(dst, buf, d),
         _ => unreachable!("{level:?} is a SIMD level"),

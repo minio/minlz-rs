@@ -887,6 +887,58 @@ fn dict_round_trips() {
     }
 }
 
+/// The writers encode the blocks of a stream with a phrase book as `Dict::encode` does, of type 5
+/// with entries and of type 0 without content and entries, at the classic levels, which take
+/// entries but for SuperFast.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn dict_phrase_blocks() {
+    let fx = Fixtures::load();
+    // The records of the dictionaries of the fixtures.
+    let data = &fx.files["inputs/stream"];
+    let mut types = [0; 6];
+    for (name, d) in [("L2", fx.dict("L2")), ("phrases", fx.dict("phrases"))] {
+        for level in LEVELS[1..6].iter().flatten() {
+            for conc in [0, 3] {
+                let c = Cfg {
+                    level: Some(*level),
+                    conc,
+                    ..Cfg::new(&d, 64 << 10)
+                };
+                let tag = format!("{name}, {level:?}, concurrency {conc}");
+                let s = c.write(data);
+                check_read(&tag, &s, data, &[]);
+                let (mut b, mut pos) = (&s[..], 0);
+                while b.len() >= CHUNK_HEADER_SIZE {
+                    let n = read_chunk_len(&b[1..]);
+                    let chunk = &b[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + n];
+                    let size = match b[0] {
+                        CHUNK_TYPE_UNCOMPRESSED_DATA => n - CHECKSUM_SIZE,
+                        CHUNK_TYPE_MINLZ_COMPRESSED_DATA => {
+                            let body = &chunk[CHECKSUM_SIZE..];
+                            let mut want = Vec::new();
+                            let src = &data[pos..];
+                            let size = get_uvarint(body).unwrap().0 as usize & ((1 << 24) - 1);
+                            d.encode(&mut want, &src[..size], *level).unwrap();
+                            assert!(want[1..] == *body, "{tag}: the block at {pos} differs");
+                            types[block_type(&want) as usize] += 1;
+                            size
+                        }
+                        _ => 0,
+                    };
+                    pos += size;
+                    b = &b[CHUNK_HEADER_SIZE + n..];
+                }
+                assert_eq!(pos, data.len(), "{tag}");
+            }
+        }
+    }
+    assert!(
+        types[0] > 0 && types[3] > 0 && types[5] > 0,
+        "blocks by type: {types:?}"
+    );
+}
+
 /// The largest blocks: 8 MiB less a content of 128 KiB.
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
