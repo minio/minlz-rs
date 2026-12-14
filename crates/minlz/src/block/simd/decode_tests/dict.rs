@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use super::block::recode;
 use super::fuzz::mutate;
 use super::*;
+use crate::block::dict_tests::reference_decode;
 use crate::block::format::get_uvarint;
 use crate::block::simd::decode::{Chunk, FORCE_PLACE, decode_simd_dict, ent_stats, off_stats};
 use crate::block::simd::exec::{Tier, exec_ent, simd_tiers};
@@ -288,9 +289,17 @@ fn test_dict_corrupt(name: &str, d: &Dict, block: &[u8]) {
 }
 
 /// Checks block with the reference decoder for dictionaries: it decodes to want, or fails if want
-/// is None (Go `testDictReference`). The reference (`dict-ref`) is merged separately; until then
-/// this checks nothing.
-fn test_dict_reference(_d: &Dict, _block: &[u8], _want: Option<&[u8]>) {}
+/// is None (Go `testDictReference`).
+#[track_caller]
+fn test_dict_reference(d: &Dict, block: &[u8], want: Option<&[u8]>) {
+    let got = reference_decode(d, block);
+    assert_eq!(
+        got.as_deref().ok(),
+        want,
+        "reference: {:?}",
+        got.as_ref().err()
+    );
+}
 
 /// Runs f on every tier, with the pivco tier of its instruction set, as `fuzz_tiers` pairs them:
 /// the other pairs of [`simd_tiers`] run the same loops on the same streams. For loops over many

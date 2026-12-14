@@ -398,7 +398,7 @@ fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> 
 }
 
 /// Decodes `block` with the reference decoder and `d` parsed by the reference.
-fn reference_decode(d: &Dict, block: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn reference_decode(d: &Dict, block: &[u8]) -> Result<Vec<u8>, String> {
     use crate::reference::{RefDict, decode_block_dict, parse_dict};
     thread_local! {
         static DICTS: std::cell::RefCell<Vec<(u64, std::rc::Rc<RefDict>)>> = const { std::cell::RefCell::new(Vec::new()) };
