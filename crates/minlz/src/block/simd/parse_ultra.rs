@@ -18,10 +18,14 @@
 use std::cell::Cell;
 
 use super::MAX_LEN;
-use super::encode::{BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table};
+use super::encode::{
+    BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table, log2,
+};
+use crate::block::UltraSnap;
 use crate::block::encode_ultra::{
     self, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
 };
+use crate::{Dict, Level};
 
 /// The largest SIMD block that is parsed twice, to find the streams that are stored.
 const TWO_PASS_MAX: usize = 16 << 10;
@@ -39,37 +43,47 @@ thread_local! {
     static BUFS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Encodes src to dst at LevelUltraSIMD with the state s, the part of Go's `encodeBlockSIMD` for
-/// it, and returns s and the size of the block, or 0.
-pub(super) fn encode(dst: &mut [u8], src: &[u8], s: Box<Scratch>) -> (Box<Scratch>, usize) {
-    // Smaller blocks gain less from short matches than their operations cost to decode.
-    let (s, long) = if src.len() > SAMPLED {
-        let (s, short) = sample_short(s, src);
+/// Encodes src to dst at LevelUltraSIMD with the state s, the part of Go's
+/// `encodeBlockSIMDDict` for it, and returns s and the size of the block, or 0. With d, src is the
+/// content of d followed by the block.
+pub(super) fn encode(
+    dst: &mut [u8],
+    src: &[u8],
+    d: Option<&Dict>,
+    s: Box<Scratch>,
+) -> (Box<Scratch>, usize) {
+    let block = &src[d.map_or(0, Dict::content_size)..];
+    // Smaller blocks gain less from short matches than their operations cost to decode. The
+    // samples are parsed without the content.
+    let (s, long) = if block.len() > SAMPLED {
+        let (s, short) = sample_short(s, block);
         (s, !short)
     } else {
         (s, true)
     };
-    let (mut s, mut n) = run(dst, src, LEVEL_ULTRA, long, s);
-    if try_fallback(&mut s.c, src, n) {
-        (s, n) = fallback(dst, src, n, s);
+    let (mut s, mut n) = run(dst, src, d, LEVEL_ULTRA, long, s);
+    if try_fallback(&mut s.c, block, n) {
+        (s, n) = fallback(dst, src, d, n, s);
     }
-    if src.len() > KEEP_MAX {
+    if block.len() > KEEP_MAX {
         drop(BUFS.take());
     }
     (s, n)
 }
 
-/// Encodes src to out at level with the state s and LevelUltraSIMD's free tables, without short
-/// matches if long, and returns s and the size of the block.
+/// Encodes src, after the content of d if set, to out at level with the state s and
+/// LevelUltraSIMD's free tables, without short matches if long, and returns s and the size of
+/// the block.
 fn run(
     out: &mut [u8],
     src: &[u8],
+    d: Option<&Dict>,
     level: i32,
     long: bool,
     s: Box<Scratch>,
 ) -> (Box<Scratch>, usize) {
     let mut e = Encoder::with_scratch(out, s);
-    (e.free_tables, e.ultra_long) = (true, long);
+    (e.free_tables, e.ultra_long, e.dict) = (true, long, d);
     e.parse(src, level);
     let n = e.finish();
     (e.s, n)
@@ -94,7 +108,7 @@ pub(super) fn sample_short(mut s: Box<Scratch>, src: &[u8]) -> (Box<Scratch>, bo
         let smp = &src[at..at + SAMPLE_SIZE];
         for (size, long) in sizes.iter_mut().zip([false, true]) {
             let m;
-            (s, m) = run(&mut b[..n], smp, LEVEL_ULTRA, long, s);
+            (s, m) = run(&mut b[..n], smp, None, LEVEL_ULTRA, long, s);
             *size += if m == 0 { smp.len() } else { m };
         }
     }
@@ -112,27 +126,36 @@ pub(super) fn try_fallback(c: &mut Coder, src: &[u8], n: usize) -> bool {
         return true;
     }
     c.histogram(src, 256);
-    let mut h0 = 0.0;
+    // The order-0 entropy in 1/256 bits, in integers, as Go since minio/minlz#131: float math, which
+    // Go may fuse into FMA on some platforms, could flip the decision.
+    let mut h0 = src.len() as i64 * log2(src.len() as u64) as i64;
     for &f in c.hist.iter() {
-        if f > 0 {
-            h0 += f as f64 * go_log2(src.len() as f64 / f as f64);
+        if f > 1 {
+            h0 -= f as i64 * log2(f) as i64;
         }
     }
-    (8 * n) as f64 > 0.9 * h0
+    // 8n > 0.9·h0/256
+    80 * 256 * n as i64 > 9 * h0
 }
 
-/// Encodes src with the parse of LevelSmallestSIMD and the free tables of LevelUltraSIMD, and
-/// moves it to dst when it is smaller than the n bytes there. On data of few symbols without long
-/// matches, such as hex or DNA, the adaptive prices can settle on many short matches: at the
-/// prices they make, each is cheaper than its literals, but fewer matches would cost less in
-/// total. Go's `ultraFallback`.
-fn fallback(dst: &mut [u8], src: &[u8], n: usize, s: Box<Scratch>) -> (Box<Scratch>, usize) {
+/// Encodes src, after the content of d if set, with the parse of LevelSmallestSIMD and the free
+/// tables of LevelUltraSIMD, and moves it to dst when it is smaller than the n bytes there. On
+/// data of few symbols without long matches, such as hex or DNA, the adaptive prices can settle
+/// on many short matches: at the prices they make, each is cheaper than its literals, but fewer
+/// matches would cost less in total. Go's `ultraFallback`.
+fn fallback(
+    dst: &mut [u8],
+    src: &[u8],
+    d: Option<&Dict>,
+    n: usize,
+    s: Box<Scratch>,
+) -> (Box<Scratch>, usize) {
     let mut b = BUFS.take();
     if b.len() < dst.len() {
         b.resize(dst.len(), 0);
     }
     // The block may take the room of dst, no more.
-    let (s, m) = run(&mut b[..dst.len()], src, LEVEL_SMALLEST, false, s);
+    let (s, m) = run(&mut b[..dst.len()], src, d, LEVEL_SMALLEST, false, s);
     let n = if m > 0 && (n == 0 || m < n) {
         dst[..m].copy_from_slice(&b[..m]);
         m
@@ -143,69 +166,24 @@ fn fallback(dst: &mut [u8], src: &[u8], n: usize, s: Box<Scratch>) -> (Box<Scrat
     (s, n)
 }
 
-/// Go's `math.Log2` of x >= 1, bit for bit, as amd64 computes it: its assembly `Log` does the
-/// operations of Go's `log`. The fallback gate compares with it, and `f64::log2` is the platform's
-/// libm, which may round differently. Go on arm64 fuses the multiply-adds of `log` and `log2`,
-/// which Rust doesn't, so its last bits can differ from this.
-fn go_log2(x: f64) -> f64 {
-    let (frac, exp) = frexp(x);
-    // Make sure exact powers of two give an exact answer.
-    if frac == 0.5 {
-        return (exp - 1) as f64;
-    }
-    go_log(frac) * std::f64::consts::LOG2_E + exp as f64
-}
-
-/// Go's `math.Log` of a normal x > 0: FreeBSD's `e_log.c`.
-fn go_log(x: f64) -> f64 {
-    let ln2_hi = f64::from_bits(0x3fe62e42fee00000);
-    let ln2_lo = f64::from_bits(0x3dea39ef35793c76);
-    let l1 = f64::from_bits(0x3fe5555555555593);
-    let l2 = f64::from_bits(0x3fd999999997fa04);
-    let l3 = f64::from_bits(0x3fd2492494229359);
-    let l4 = f64::from_bits(0x3fcc71c51d8e78af);
-    let l5 = f64::from_bits(0x3fc7466496cb03de);
-    let l6 = f64::from_bits(0x3fc39a09d078c69f);
-    let l7 = f64::from_bits(0x3fc2f112df3e5244);
-
-    let (mut f1, mut ki) = frexp(x);
-    if f1 < std::f64::consts::FRAC_1_SQRT_2 {
-        f1 *= 2.0;
-        ki -= 1;
-    }
-    let f = f1 - 1.0;
-    let k = ki as f64;
-
-    let s = f / (2.0 + f);
-    let s2 = s * s;
-    let s4 = s2 * s2;
-    let t1 = s2 * (l1 + s4 * (l3 + s4 * (l5 + s4 * l7)));
-    let t2 = s4 * (l2 + s4 * (l4 + s4 * l6));
-    let r = t1 + t2;
-    let hfsq = 0.5 * f * f;
-    k * ln2_hi - ((hfsq - (s * (hfsq + r) + k * ln2_lo)) - f)
-}
-
-/// Go's `math.Frexp` of a normal x > 0: x = frac * 2^exp, with frac in [0.5, 1).
-fn frexp(x: f64) -> (f64, i64) {
-    const MASK: u64 = 0x7ff << 52;
-    let b = x.to_bits();
-    let exp = ((b & MASK) >> 52) as i64 - 1022;
-    (f64::from_bits(b & !MASK | 1022 << 52), exp)
-}
-
 impl<'a> Encoder<'a> {
-    /// Parses src for LevelUltraSIMD.
+    /// Parses src for LevelUltraSIMD, from self.pos after the content of a dictionary, whose tree
+    /// the parse copies.
+    // Type 4: with a phrase book, Go's parse also takes its entries.
     pub(super) fn encode_block_ultra(&mut self, src: &'a [u8]) {
         let mut u = encode_ultra::get();
-        parse_simd(&mut u, src, !self.ultra_long);
+        let snap = match self.dict {
+            Some(d) if self.pos > 0 => d.ultra_snap(Level::UltraSimd, src),
+            _ => (None, false),
+        };
+        parse_simd(&mut u, src, self.pos, self.rep, snap, !self.ultra_long);
         self.emit_ultra(src, &u.seqs);
         encode_ultra::put(u, src.len());
     }
 
-    /// Adds seqs and the literals after them. Go's `ultraEmitSIMD`.
+    /// Adds seqs, which start at self.pos, and the literals after them. Go's `ultraEmitSIMD`.
     pub(super) fn emit_ultra(&mut self, src: &'a [u8], seqs: &[Seq]) {
-        let mut anchor = 0;
+        let mut anchor = self.pos;
         for q in seqs {
             let (ml, off) = (q.ml as usize, q.off as usize);
             let lits = &src[anchor..anchor + q.ll as usize];
@@ -234,26 +212,35 @@ impl<'a> Encoder<'a> {
     }
 }
 
-/// Sets u.seqs to the sequences of src for a SIMD block. With short, the parse also takes repeats
-/// of 1 byte and new offsets of 3, which pay on binary data: a byte at the repeat offset or 3
-/// nearby bytes cost less than their literals. Each operation then costs OP_COST more, so only
-/// those that save more than that are taken. Go's `parseSIMD`.
-pub(super) fn parse_simd(u: &mut Parser, src: &[u8], short: bool) {
+/// Sets u.seqs to the sequences of src for a SIMD block, which starts at s0 with repeat offset r0,
+/// after the content of a dictionary whose tree snap has, if set (see `Parser::parse`). With
+/// short, the parse also takes repeats of 1 byte and new offsets of 3, which pay on binary data: a
+/// byte at the repeat offset or 3 nearby bytes cost less than their literals. Each operation then
+/// costs OP_COST more, so only those that save more than that are taken. Go's `parseSIMD`.
+pub(super) fn parse_simd(
+    u: &mut Parser,
+    src: &[u8],
+    s0: usize,
+    r0: usize,
+    snap: (Option<&UltraSnap>, bool),
+    short: bool,
+) {
     (u.simd, u.min_rep, u.max_off) = (true, 2, src.len() - 1);
     (u.short, u.op_cost) = (short, 0);
     if short {
         (u.min_rep, u.op_cost) = (1, OP_COST);
     }
-    u.st.init(src);
-    if src.len() > STORED_MAX && src.len() <= TWO_PASS_MAX {
+    u.st.init(&src[s0..]);
+    let n = src.len() - s0;
+    if n > STORED_MAX && n <= TWO_PASS_MAX {
         // Streams of few values are stored, which the statistics don't know. A first parse finds
         // them, and its statistics start the second, as zstd's first block.
         let first = u.st;
-        u.parse(src, 0, 1, (None, false), None);
+        u.parse(src, s0, r0, snap, None);
         u.st.stored = stored_streams(&u.st, &first);
         u.st.rescale();
     }
-    u.parse(src, 0, 1, (None, false), None);
+    u.parse(src, s0, r0, snap, None);
 }
 
 /// Returns the stored bits of the operation streams whose values from first to cur put stores:
@@ -296,7 +283,7 @@ fn stored_streams(cur: &Stats, first: &Stats) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUFS, KEEP_MAX, go_log2};
+    use super::{BUFS, KEEP_MAX};
 
     /// A thread keeps the buffer of the samples and the fallback after blocks of up to KEEP_MAX
     /// bytes only. The fallback runs on all of them, as zeros code below 1/32.
@@ -308,38 +295,6 @@ mod tests {
         for (n, keep) in [(KEEP_MAX, true), (KEEP_MAX + 1, false)] {
             crate::encode(&mut dst, &src[..n], crate::Level::UltraSimd).unwrap();
             assert_eq!(BUFS.take().capacity() > 0, keep, "{n} bytes");
-        }
-    }
-
-    /// go_log2 is Go's `math.Log2` on amd64 bit for bit: the FNV-1a hash of the bits of
-    /// `Log2(n/c)` for 200000 block sizes n and counts c, and a few values, from Go 1.26.1 amd64.
-    #[test]
-    #[cfg_attr(miri, ignore = "200000 logarithms")]
-    fn go_log2_matches_go() {
-        let (mut h, mut x) = (0xcbf29ce484222325u64, 1u64);
-        for i in 0..200000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let n = 1 + x % (8 << 20);
-            let c = 1 + (x >> 23) % if i % 3 == 0 { n.min(4096) } else { n };
-            let v = go_log2(n as f64 / c as f64).to_bits();
-            for k in 0..8 {
-                h ^= v >> (8 * k) & 0xff;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-        }
-        assert_eq!(h, 0x2c14ad9b2f16f4d4);
-        for (x, want) in [
-            (1.0, 0),
-            (2.0, 0x3ff0000000000000),
-            (3.0, 0x3ff95c01a39fbd69),
-            (1.5, 0x3fe2b803473f7ad2),
-            (8388608.0 / 3.0, 0x40356a3fe5c60429),
-            (8388608.0 / 8388607.0, 0x3e8715477c400000),
-            (1e6 / 7.0, 0x40311fcc7730ba0f),
-        ] {
-            assert_eq!(go_log2(x).to_bits(), want, "{x}");
         }
     }
 }

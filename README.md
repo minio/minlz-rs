@@ -851,6 +851,21 @@ blocks, which every MinLZ decoder can read: `Level::SuperFast` at
 `--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.  The
 default block size is 8 MiB, as in Go.  `mz --help` lists every flag.
 
+Dictionaries work as in Go's mz, which also builds them (`mz dict build`;
+see [DICTIONARIES.md](https://github.com/minio/minlz/blob/main/DICTIONARIES.md)):
+
+```sh
+mz c --dict d.mzd input.json             # the stream includes the dictionary
+mz c --dict d.mzd --dict.id input.json   # the stream only names it by its ID
+mz d --dict d.mzd input.json.mz          # give it, or let mz find <id>.mzd
+```
+
+`mz d`, `cat`, `tail` and `verify` look for the dictionary a stream names
+in the `--dict` files (repeated or comma-separated), then as `<id>.mzd`
+next to the input, in the current directory, in `--dict.dir` and in the
+directories of `MZ_DICT_PATH`.  Blocks (`--block`) don't name their
+dictionary: decompress them with the `--dict` they were compressed with.
+
 ## Spec compliance
 
 This crate implements the **MinLZ specification v1.1**, including SIMD

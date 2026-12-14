@@ -214,38 +214,41 @@ impl<'a> Encoder<'a> {
         encode_l3::put_tables(l_table, s_table, src);
     }
 
-    /// The body of encode_block_best.
+    /// The body of encode_block_best. A block after the content of a dictionary starts at
+    /// self.pos, and the tables hold the content.
     ///
-    /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s stays below
-    /// s_limit, the zeroed tables hold 0 or positions below s, and repeat sources are below s.
-    /// The Scorer checks that candidates are below the position they match.
+    /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
+    /// s stays below s_limit, the tables hold 0, positions of the content or positions below s,
+    /// and repeat sources are below s. The Scorer checks that candidates are below the position
+    /// they match.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    fn parse_best(
+    pub(super) fn parse_best(
         &mut self,
         src: &'a [u8],
         l_table: &mut [u64; 1 << L_TABLE_BITS],
         s_table: &mut [u64; 1 << S_TABLE_BITS],
     ) {
+        let block = &src[self.pos..];
         let (mut token_bits, mut symbol_bits, mut ll_bits) = (4 * 16, 7 * 16, 0);
         // Up to 2 KB the operation streams are stored at 8 bits a value, and a match that splits
         // a literal run adds a literal length. Slightly lower costs than that measure best.
-        if src.len() <= 2 << 10 {
+        if block.len() <= 2 << 10 {
             (token_bits, symbol_bits, ll_bits) = (7 * 16, 8 * 16, 6 * 16);
         }
-        // Literals cost the mean code length of src, which fits the data better than a fixed
-        // cost.
+        // Literals cost the mean code length of the block, which fits the data better than a
+        // fixed cost.
         let mut lit_bits = 8 * 16;
-        let n = self.lit_bits(src);
-        if n + BLOCK_BITS + self.table_bits() < 8 * src.len() {
-            lit_bits = (16 * n / src.len()) as isize;
+        let n = self.lit_bits(block);
+        if n + BLOCK_BITS + self.table_bits() < 8 * block.len() {
+            lit_bits = (16 * n / block.len()) as isize;
         }
 
         let s_limit = src.len() - INPUT_MARGIN;
         let mut m = Scorer {
             src,
             s_limit,
-            next_emit: 0,
+            next_emit: self.pos,
             lit_bits,
             token_bits,
             symbol_bits,
@@ -253,9 +256,8 @@ impl<'a> Encoder<'a> {
             split_cost: self.knobs.split_cost && self.no_overlap,
             best: Match::default(),
         };
-        let mut s = 1;
-        let mut repeat = 1;
-        // SAFETY: src.len() > MIN_SAVING.
+        let (mut s, mut repeat) = (self.pos.max(1), self.rep);
+        // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
 
         'outer: loop {

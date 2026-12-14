@@ -619,20 +619,15 @@ pub(crate) fn encode_chunk_body_dict(
         src[..cl] == *dict.content().bytes(),
         "no content before the block"
     );
-    if !level.is_simd()
-        && let Some(n) = crate::dict::encode::encode_minlz_chunk(dict, dst, start, src, level)
-    {
+    if level.is_simd() {
+        let n = crate::dict::encode::encode_simd_chunk(dict, dst, start, src, level)?;
+        return Ok((n, ChunkBlock::Simd));
+    }
+    if let Some(n) = crate::dict::encode::encode_minlz_chunk(dict, dst, start, src, level) {
         return Ok((n, ChunkBlock::MinLz));
     }
-    // Until the SIMD dictionary encoders land, SIMD levels write blocks of type 1, which decode
-    // with any dictionary.
     let n = encode_chunk_body(dst, start, &src[cl..], level)?;
-    let chunk = if level.is_simd() {
-        ChunkBlock::Simd
-    } else {
-        ChunkBlock::MinLz
-    };
-    Ok((n, chunk))
+    Ok((n, ChunkBlock::MinLz))
 }
 
 /// Writes `src` to `dst` as `varint(len) + body` at the classic levels, or as a SIMD block, and

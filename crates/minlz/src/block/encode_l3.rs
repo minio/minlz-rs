@@ -126,19 +126,33 @@ pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool)
         return (0, false);
     }
     let ph = d.phrases().map(|p| p.chains());
-    let mut enc = |l: &mut [u64; L_TABLE_SIZE], s: &mut [u64; S_TABLE_SIZE]| match ph {
-        Some(_) => inner::<true>(dst, buf, l, s, s0, r0, ph),
-        None => inner::<false>(dst, buf, l, s, s0, r0, None),
-    };
     let setup = setup_for(Level::Smallest, buf.len() - s0);
+    let mut ents = false;
+    let n = best_run(d, setup, buf, |l, s| {
+        let r = match ph {
+            Some(_) => inner::<true>(dst, buf, l, s, s0, r0, ph),
+            None => inner::<false>(dst, buf, l, s, s0, r0, None),
+        };
+        ents = r.1;
+        r.0
+    });
+    (n, ents)
+}
+
+/// Calls enc with tables of the Smallest encoders that hold the content of d before its block in
+/// buf, as setup says, and returns its result. Go's `bestRun`.
+pub(crate) fn best_run(
+    d: &Dict,
+    setup: Setup,
+    buf: &[u8],
+    enc: impl FnOnce(&mut [u64; L_TABLE_SIZE], &mut [u64; S_TABLE_SIZE]) -> usize,
+) -> usize {
+    let s0 = d.content_size();
     if setup == Setup::F {
-        let mut r = (0, false);
-        d.dict_run(BEST, setup, buf, s0, |w| {
+        return d.dict_run(BEST, setup, buf, s0, |w| {
             let (l, s) = w.u64x2();
-            r = enc(l, s);
-            r.0
+            enc(l, s)
         });
-        return r;
     }
     // The clean tables of the level hold 10 MiB, which put_tables cleans after the block, content
     // included.
@@ -146,10 +160,10 @@ pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool)
     let mut w = Work::of_u64(l, s);
     d.dict_prepare(BEST, setup, &mut w, true, buf, s0);
     let (l, s) = w.u64x2();
-    let r = enc(l, s);
+    let n = enc(l, s);
     let (l, s) = w.into_u64();
     put_tables(l, s, buf);
-    r
+    n
 }
 
 /// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset

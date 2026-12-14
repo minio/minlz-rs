@@ -48,7 +48,7 @@ pub(crate) use tables::DictTables;
 pub const MAX_DICT_CONTENT_SIZE: usize = 128 << 10;
 
 /// The longest entry of a phrase book.
-const MAX_ENTRY: usize = 64;
+pub(crate) const MAX_ENTRY: usize = 64;
 /// The largest decoded phrase book: the count, 65535 lengths and as many entries of 64 bytes.
 const MAX_PHRASE_BOOK: usize = 2 + 65535 + 65535 * MAX_ENTRY;
 /// The number of zero bytes after the decoded content and phrase book, so copies can read past
@@ -338,14 +338,11 @@ impl Dict {
 
     /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
     pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
-        if !level.is_simd() {
-            return encode::encode_minlz(self, dst, src, level);
+        if level.is_simd() {
+            encode::encode_simd(self, dst, src, level)
+        } else {
+            encode::encode_minlz(self, dst, src, level)
         }
-        if src.len() > MAX_BLOCK_SIZE - self.content_size() {
-            return Err(Error::TooLarge);
-        }
-        // Blocks without the dictionary decode with it too.
-        block::append_encoded(dst, src, level)
     }
 
     /// Decodes a block that may use the dictionary into `dst`. Blocks of type 0 and 1 decode as

@@ -25,6 +25,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
+use crate::block::simd::{self, MIN_SAVING};
 use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, UltraSnap};
 
 /// Reports whether a block of n bytes fits in [`MAX_BLOCK_SIZE`] after content bytes of content.
@@ -131,6 +132,8 @@ pub(crate) struct BClass {
 pub(crate) const B_SUPER_FAST: usize = 0;
 pub(crate) const B_FASTEST: usize = 1;
 pub(crate) const B_BALANCED: usize = 2;
+pub(crate) const B_FASTEST_SIMD: usize = 3;
+pub(crate) const B_BALANCED_SIMD: usize = 4;
 
 pub(crate) const fn bc(bits: [u8; 2], hash: u8, skip_log: u8, inc: u8) -> BClass {
     BClass {
@@ -289,6 +292,8 @@ impl Hasher {
 const TAIL: usize = 7;
 
 /// The size classes of the Go encoders, which have masters of their own: indexes of [`CLASSES`].
+/// The SIMD parsers have the classes of the classic encoders, but for 64 KiB: Go's
+/// `dictSIMDGo64K` and the two after it.
 pub(crate) const FAST_GO_64K: usize = 0;
 pub(crate) const FAST_GO: usize = 1;
 pub(crate) const BLOCK_GO_64K: usize = 2;
@@ -296,9 +301,12 @@ pub(crate) const BLOCK_GO: usize = 3;
 pub(crate) const BETTER_GO_64K: usize = 4;
 pub(crate) const BETTER_GO: usize = 5;
 pub(crate) const BEST: usize = 6;
+pub(crate) const SIMD_FAST_64K: usize = 7;
+pub(crate) const SIMD_BLOCK_64K: usize = 8;
+pub(crate) const SIMD_BETTER_64K: usize = 9;
 /// The encoders of blocks of type 5 at Fastest and Balanced with setup A: 4 classes each, for
 /// content and block of up to 8M, 2M, 512K and 64K.
-pub(crate) const BLOCK5_GO: usize = 7;
+pub(crate) const BLOCK5_GO: usize = 10;
 pub(crate) const BETTER5_GO: usize = BLOCK5_GO + 4;
 const CLASS_COUNT: usize = BETTER5_GO + 4;
 
@@ -338,7 +346,8 @@ const fn class(kind: Kind, tabs: [(u8, u8); 2]) -> Class {
     }
 }
 
-/// The tables of the encoders in `block/encode_l0.rs` to `encode_l3.rs`. Go's `dictClasses`.
+/// The tables of the encoders in `block/encode_l0.rs` to `encode_l3.rs` and of the SIMD parsers
+/// in `block/simd/parse_*.rs`. Go's `dictClasses`.
 const CLASSES: [Class; CLASS_COUNT] = [
     class(Kind::U16, [(12, 8), (0, 0)]),
     class(Kind::U32, [(13, 8), (0, 0)]),
@@ -350,6 +359,9 @@ const CLASSES: [Class; CLASS_COUNT] = [
         replay_max: block::BEST_REHASH_MAX,
         ..class(Kind::U64, [(20, 8), (18, 4)])
     },
+    class(Kind::U16, [(13, 8), (0, 0)]),
+    class(Kind::U16, [(14, 6), (0, 0)]),
+    class(Kind::U16, [(16, 7), (13, 4)]),
     // The type 5 encoders have the tables of Go's assembly encoders without a dictionary, in 32
     // bit entries.
     class(Kind::U32, [(15, 6), (0, 0)]),
@@ -819,6 +831,73 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
     // The header of types 3 and 5 has 4 bytes, as 3<<24 has 26 bits.
     put_uvarint_at(dst, (typ as u64) << 24 | n as u64);
     4 + m
+}
+
+/// Encodes src as a block with the dictionary d at a SIMD level, appending to dst: of type 2, also
+/// without content, as the block may select dictionary tables, or stored as type 0 when that isn't
+/// smaller. Go's `(d *Dict) encodeSIMD`.
+// Type 4: Go writes blocks of type 4 at the levels that take entries of a phrase book (all SIMD
+// levels), and the builder's sink gets what the encoder does. Both are later stages.
+pub(crate) fn encode_simd(
+    d: &Dict,
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+) -> Result<(), Error> {
+    let (n, s0) = (src.len(), d.content_size());
+    if !block_fits(s0, n) {
+        return Err(Error::TooLarge);
+    }
+    // No SIMD block saves enough of so few bytes, so they don't build the tables of d.
+    if n <= MIN_SAVING {
+        block::encode_uncompressed(dst, src);
+        return Ok(());
+    }
+    let b;
+    let buf = if s0 > 0 {
+        b = d.block_buf(src);
+        &b[..]
+    } else {
+        src
+    };
+    // The indicator byte and the room of the encoder, as without a dictionary.
+    let max = block::max_encoded_len(n).ok_or(Error::TooLarge)?;
+    let start = dst.len();
+    block::reserve_room(dst, max);
+    dst.resize(start + max, 0);
+    let m = simd::encode_block_simd_dict(&mut dst[start + 1..], buf, level.into(), Some(d));
+    if m == 0 {
+        dst.truncate(start);
+        block::encode_uncompressed(dst, src);
+    } else {
+        dst[start] = 0;
+        dst.truncate(start + 1 + m);
+    }
+    Ok(())
+}
+
+/// Encodes the block after the content of d in buf at a SIMD level as the body of a stream chunk
+/// at `dst[start..]`, a block of type 2, as stream writers keep the content in front of their
+/// blocks. It returns the size, or 0 if the block doesn't compress. `dst` grows as needed and
+/// keeps its length. The SIMD part of Go's `(w *Writer) encodeBlock` with a dictionary.
+pub(crate) fn encode_simd_chunk(
+    d: &Dict,
+    dst: &mut Vec<u8>,
+    start: usize,
+    buf: &[u8],
+    level: Level,
+) -> Result<usize, Error> {
+    let n = buf.len() - d.content_size();
+    // No SIMD block is this small.
+    if n <= MIN_SAVING {
+        return Ok(0);
+    }
+    let end = start + block::max_encoded_len(n).ok_or(Error::TooLarge)?;
+    if dst.len() < end {
+        dst.resize(end, 0);
+    }
+    let m = simd::encode_block_simd_dict(&mut dst[start..end], buf, level.into(), Some(d));
+    Ok(if m < n { m } else { 0 })
 }
 
 #[cfg(test)]

@@ -186,7 +186,7 @@ fn dict_phrase_encode_allocs() {
 }
 
 /// TestDictEncodeAllocs: encoding with a dictionary takes its buffers and tables from pools, at
-/// the classic levels, for small blocks too, and so does a block that is stored.
+/// every level, for small blocks too, and so does a block that is stored.
 #[test]
 fn dict_encode_allocs() {
     let text = text();
@@ -207,13 +207,8 @@ fn dict_encode_allocs() {
         ("64K", &src[..64 << 10]),
         ("stored", &noise),
     ] {
-        for level in [
-            Level::SuperFast,
-            Level::Fastest,
-            Level::Balanced,
-            Level::Smallest,
-            Level::Ultra,
-        ] {
+        for level in [-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262] {
+            let level = Level::try_from(level).unwrap();
             check_allocs(&format!("{what} level {level:?}"), || {
                 d.encode(&mut dst, src, level).unwrap();
             });
