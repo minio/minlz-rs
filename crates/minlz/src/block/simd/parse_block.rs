@@ -65,22 +65,26 @@ impl<'a> Encoder<'a> {
         table_pool::put(&U16_14, table);
     }
 
-    /// The body of encode_block and encode_block_64k, which differ only in their tables.
+    /// The body of encode_block and encode_block_64k, which differ only in their tables. A block
+    /// after the content of a dictionary starts at self.pos, and table holds the content.
     ///
-    /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s and the entries
-    /// of the zeroed table stay at most s_limit, and candidates and repeat sources are below s.
+    /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
+    /// s and the entries of the table stay at most s_limit, and candidates and repeat sources are
+    /// below s: the table holds 0, positions of the content or positions it stored.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    fn parse_block<E: Entry, const N: usize>(&mut self, src: &'a [u8], table: &mut [E; N]) {
+    pub(super) fn parse_block<E: Entry, const N: usize>(
+        &mut self,
+        src: &'a [u8],
+        table: &mut [E; N],
+    ) {
         const SKIP_LOG: usize = 6;
         const CHECK_REP: usize = 1;
         let table_bits = N.trailing_zeros();
         let s_limit = src.len() - INPUT_MARGIN;
-        let mut next_emit = 0;
-        let mut s = 1;
-        // SAFETY: src.len() > MIN_SAVING.
+        let (mut next_emit, mut s, mut repeat) = (self.pos, self.pos.max(1), self.rep);
+        // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
-        let mut repeat = 1;
         'outer: loop {
             let mut candidate;
             loop {
