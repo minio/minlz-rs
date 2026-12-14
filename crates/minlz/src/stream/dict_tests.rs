@@ -56,7 +56,7 @@ const LEVELS: [Option<Level>; 14] = [
 
 /// Log-like records with a small vocabulary (Go `testDictRecords`), which a dictionary of other
 /// records helps compress.
-fn records(seed: u64, n: usize) -> Vec<u8> {
+pub(super) fn records(seed: u64, n: usize) -> Vec<u8> {
     const WORDS: [&str; 12] = [
         "GET",
         "PUT",
@@ -94,7 +94,7 @@ fn records(seed: u64, n: usize) -> Vec<u8> {
     b
 }
 
-fn random(seed: u64, n: usize) -> Vec<u8> {
+pub(super) fn random(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     (0..n)
         .map(|_| {
@@ -107,13 +107,13 @@ fn random(seed: u64, n: usize) -> Vec<u8> {
 }
 
 /// The dictionaries, inputs and blocks of `tests/fixtures/dict.zip`, written by Go.
-struct Fixtures {
+pub(super) struct Fixtures {
     files: HashMap<String, Vec<u8>>,
     blocks: Vec<(String, String, Vec<u8>)>,
 }
 
 impl Fixtures {
-    fn load() -> Fixtures {
+    pub(super) fn load() -> Fixtures {
         let files: HashMap<String, Vec<u8>> = crate::unzip::dict_fixtures().into_iter().collect();
         let manifest = String::from_utf8(files["manifest.txt"].clone()).unwrap();
         let blocks = manifest
@@ -127,13 +127,13 @@ impl Fixtures {
         Fixtures { files, blocks }
     }
 
-    fn dict(&self, name: &str) -> Dict {
+    pub(super) fn dict(&self, name: &str) -> Dict {
         Dict::parse(&self.files[&format!("dicts/{name}.mzd")]).unwrap()
     }
 
     /// A Go block of type `typ` with the dictionary `dict`, of the largest input of at most `max`
     /// bytes, with its input.
-    fn block(&self, dict: &str, typ: u8, max: usize) -> (&[u8], &[u8]) {
+    pub(super) fn block(&self, dict: &str, typ: u8, max: usize) -> (&[u8], &[u8]) {
         self.blocks
             .iter()
             .map(|(d, input, b)| (d, &self.files[&format!("inputs/{input}")][..], b))
@@ -151,7 +151,7 @@ fn block_type(block: &[u8]) -> u8 {
 
 // -------------------- chunks --------------------
 
-fn chunk(typ: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn chunk(typ: u8, data: &[u8]) -> Vec<u8> {
     let mut c = vec![
         typ,
         data.len() as u8,
@@ -164,13 +164,13 @@ fn chunk(typ: u8, data: &[u8]) -> Vec<u8> {
 
 /// The chunk of type `typ` with `check`, then `block` without its indicator byte (Go
 /// `testDictChunk`).
-fn block_chunk_as(typ: u8, check: &[u8], block: &[u8]) -> Vec<u8> {
+pub(super) fn block_chunk_as(typ: u8, check: &[u8], block: &[u8]) -> Vec<u8> {
     chunk(typ, &[check, &block[1..]].concat())
 }
 
 /// The chunk of `block`, the encoded form of `src`: 0x10 for SIMD blocks, else 0x02 (Go
 /// `testDictBlockChunk`).
-fn block_chunk(src: &[u8], block: &[u8]) -> Vec<u8> {
+pub(super) fn block_chunk(src: &[u8], block: &[u8]) -> Vec<u8> {
     if matches!(block_type(block), 1 | 2 | 4) {
         return block_chunk_as(CHUNK_TYPE_MINLZ_SIMD, &xxh3::hash(src).to_le_bytes(), block);
     }
@@ -178,29 +178,29 @@ fn block_chunk(src: &[u8], block: &[u8]) -> Vec<u8> {
     block_chunk_as(CHUNK_TYPE_MINLZ_COMPRESSED_DATA, &crc, block)
 }
 
-fn uncompressed_chunk(src: &[u8]) -> Vec<u8> {
+pub(super) fn uncompressed_chunk(src: &[u8]) -> Vec<u8> {
     chunk(
         CHUNK_TYPE_UNCOMPRESSED_DATA,
         &[&masked_crc32c(src).to_le_bytes()[..], src].concat(),
     )
 }
 
-fn eof(n: usize) -> Vec<u8> {
+pub(super) fn eof(n: usize) -> Vec<u8> {
     let mut v = [0; 10];
     let k = put_uvarint(&mut v, n as u64);
     chunk(CHUNK_TYPE_EOF, &v[..k])
 }
 
-fn dict_chunk(d: &Dict) -> Vec<u8> {
+pub(super) fn dict_chunk(d: &Dict) -> Vec<u8> {
     chunk(CHUNK_TYPE_DICT, d.as_bytes())
 }
 
-fn id_chunk(d: &Dict) -> Vec<u8> {
+pub(super) fn id_chunk(d: &Dict) -> Vec<u8> {
     chunk(CHUNK_TYPE_DICT_ID, &d.id().to_le_bytes())
 }
 
 /// A 0x47 chunk with one reference (Go `appendRemoteBlockRef`).
-fn remote_ref(offset: u64, size: u64) -> Vec<u8> {
+pub(super) fn remote_ref(offset: u64, size: u64) -> Vec<u8> {
     let mut b = [0; 20];
     let n = put_uvarint(&mut b, offset);
     let n = n + put_uvarint(&mut b[n..], size);
@@ -231,7 +231,7 @@ fn chunks(stream: &[u8]) -> Vec<(u8, usize)> {
 
 // -------------------- reading --------------------
 
-fn reader<'a>(stream: &'a [u8], dicts: &[Dict]) -> Reader<&'a [u8]> {
+pub(super) fn reader<'a>(stream: &'a [u8], dicts: &[Dict]) -> Reader<&'a [u8]> {
     ReaderBuilder::new()
         .dicts(dicts.iter().cloned())
         .build(stream)
@@ -267,11 +267,11 @@ fn check_read(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
     }
 }
 
-fn stream_err(e: &io::Error) -> Option<&Error> {
+pub(super) fn stream_err(e: &io::Error) -> Option<&Error> {
     e.get_ref().and_then(|i| i.downcast_ref::<Error>())
 }
 
-fn is_corrupt(e: &io::Error) -> bool {
+pub(super) fn is_corrupt(e: &io::Error) -> bool {
     matches!(
         stream_err(e),
         Some(Error::Corrupt | Error::Block(BlockError::Corrupt(_)))
@@ -282,14 +282,14 @@ fn is_too_large(e: &io::Error) -> bool {
     matches!(stream_err(e), Some(Error::TooLarge))
 }
 
-fn is_missing(e: &io::Error, id: u64) -> bool {
+pub(super) fn is_missing(e: &io::Error, id: u64) -> bool {
     e.kind() == io::ErrorKind::NotFound
         && matches!(stream_err(e), Some(&Error::DictMissing(m)) if m == id)
 }
 
 /// Checks that Read, decode_concurrent and Skip of `stream` fail as `want` says, with readers of
 /// `builder` (Go `testDictErr`). Skips don't decode the blocks they skip, but check the chunks.
-fn check_err(
+pub(super) fn check_err(
     name: &str,
     stream: &[u8],
     want: impl Fn(&io::Error) -> bool,
@@ -316,17 +316,17 @@ fn check_err(
 /// How a test writes a stream: with `Writer` (`conc` 0) or `MtWriter`, by `method`: 0 in small
 /// writes, 1 in one write, 2 with flush_on_write (Writer) or encode_buffer (MtWriter).
 #[derive(Clone)]
-struct Cfg {
-    level: Option<Level>,
-    block_size: usize,
-    dict: Option<Dict>,
-    by_id: bool,
-    conc: usize,
-    method: usize,
+pub(super) struct Cfg {
+    pub(super) level: Option<Level>,
+    pub(super) block_size: usize,
+    pub(super) dict: Option<Dict>,
+    pub(super) by_id: bool,
+    pub(super) conc: usize,
+    pub(super) method: usize,
 }
 
 impl Cfg {
-    fn new(dict: &Dict, block_size: usize) -> Cfg {
+    pub(super) fn new(dict: &Dict, block_size: usize) -> Cfg {
         Cfg {
             level: Some(Level::Balanced),
             block_size,
@@ -337,7 +337,7 @@ impl Cfg {
         }
     }
 
-    fn write(&self, data: &[u8]) -> Vec<u8> {
+    pub(super) fn write(&self, data: &[u8]) -> Vec<u8> {
         if self.conc == 0 {
             let mut b = WriterBuilder::new().block_size(self.block_size);
             b = match self.level {
