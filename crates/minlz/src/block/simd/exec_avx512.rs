@@ -425,13 +425,15 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 let mut bp = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<$h>(exc8));
                 let qs = _mm512_alignr_epi64::<{ 2 * $h }>(qabs, qabs);
                 bp = _mm512_add_epi32(_mm512_permutexvar_epi32(gidx, qs), bp);
-                // The 64 raw bytes from the byte holding the first bit position.
+                // The 64 raw bytes from the byte holding the first bit position. Offset symbols
+                // that the stats reject (0 and 176 up) take up to 30 bits here, so in a chunk
+                // that skipped the stats the position can pass nraw: the mask then loads
+                // nothing, and the offsets, wrong but clamped, keep the memory rules.
                 let wb = _mm_cvtsi128_si64(_mm512_castsi512_si128(qs)) as usize >> 3;
-                debug_assert!(wb <= nraw);
-                let kr = _bzhi_u64(u64::MAX, (nraw - wb).min(64) as u32);
-                // SAFETY: the bit positions of the run are inside raw, and kr selects the
-                // bytes from wb up to nraw.
-                let mut w = unsafe { _mm512_maskz_loadu_epi8(kr, raw.add(wb).cast()) };
+                let kr = _bzhi_u64(u64::MAX, nraw.saturating_sub(wb).min(64) as u32);
+                // SAFETY: kr selects the bytes from wb up to nraw, if any, and a masked load
+                // touches no memory outside its mask.
+                let mut w = unsafe { _mm512_maskz_loadu_epi8(kr, raw.wrapping_add(wb).cast()) };
                 // Gather the 4 bytes from each bit position, then shift and mask.
                 let mut xi = _mm512_sub_epi32(bp, _mm512_set1_epi32((wb << 3) as i32));
                 xi = _mm512_shuffle_epi8(_mm512_srli_epi32::<3>(xi), lowb);
