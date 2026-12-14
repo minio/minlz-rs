@@ -241,7 +241,7 @@ impl Snap {
             u.hash[x] = self.hash[x];
         }
         let h = std::mem::replace(&mut u.hash, own);
-        self.lock().push(h);
+        crate::dict::encode::pool_put(&self.heads, h);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u32>>> {

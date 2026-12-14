@@ -22,7 +22,7 @@
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use super::{Dict, MINLZ_DICT_BLOCK_TYPE};
+use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE};
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
 use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, UltraSnap};
@@ -532,6 +532,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The idle tables or buffers that each pool of a dictionary keeps. A pool grows to the number of
+/// encodes that ran at once, and Go's garbage collector empties idle pools; these keep at most
+/// this many, so a burst of concurrent encodes doesn't hold, at Smallest, 10 MiB each for the life
+/// of the dictionary. An encode that finds the pool empty copies the master again.
+pub(crate) const POOL_KEEP: usize = 2;
+
+/// Returns v to pool, unless it already holds [`POOL_KEEP`].
+pub(crate) fn pool_put<T>(pool: &Mutex<Vec<T>>, v: T) {
+    let mut p = lock(pool);
+    if p.len() < POOL_KEEP {
+        p.push(v);
+    }
+}
+
 /// A buffer of a dictionary's pool: the content followed by a block. It goes back on drop.
 struct BlockBuf<'a> {
     pool: &'a Mutex<Vec<Vec<u8>>>,
@@ -547,7 +561,10 @@ impl std::ops::Deref for BlockBuf<'_> {
 
 impl Drop for BlockBuf<'_> {
     fn drop(&mut self) {
-        lock(self.pool).push(std::mem::take(&mut self.buf));
+        // Buffers of blocks over 1 MiB aren't kept, as Ultra's parsers aren't.
+        if self.buf.capacity() <= MAX_DICT_CONTENT_SIZE + (1 << 20) {
+            pool_put(self.pool, std::mem::take(&mut self.buf));
+        }
     }
 }
 
@@ -633,7 +650,7 @@ impl Dict {
                 w.load(self.dict_master(c));
             }
         }
-        lock(pool).push(w);
+        pool_put(pool, w);
         r
     }
 

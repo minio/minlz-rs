@@ -293,6 +293,12 @@ fn encode_concurrent() {
             });
         }
     });
+    // The pools keep at most POOL_KEEP of what the threads used at once.
+    let enc = d.encoder();
+    assert!(lock(&enc.bufs).len() <= POOL_KEEP);
+    for t in &enc.tabs {
+        assert!(lock(&t.work).len() <= POOL_KEEP && lock(&t.clean).len() <= POOL_KEEP);
+    }
 }
 
 /// The defaults of setup_for, Go's `dictSetupFor`.
