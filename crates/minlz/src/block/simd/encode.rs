@@ -25,9 +25,15 @@ use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
 };
+use crate::block::encode_l3;
 use crate::block::format::{put_uvarint, put_uvarint_at};
 use crate::block::load_store::{load8, load64};
-use crate::pivco;
+use crate::dict::encode::{
+    B_BALANCED_SIMD, B_CLASSES, B_FASTEST_SIMD, B_LONG, B_SHORT, BETTER_GO, BLOCK_GO, FAST_GO,
+    SIMD_BETTER_64K, SIMD_BLOCK_64K, SIMD_FAST_64K, Setup, b_class_of, b_run, setup_for,
+};
+use crate::dict::{DictTables, SIMD_DICT_BLOCK_TYPE};
+use crate::{Dict, Level, pivco};
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
 pub(crate) const LEVEL_SUPER_FAST: i32 = 4;
@@ -303,6 +309,17 @@ pub(crate) struct Encoder<'a> {
     delta_short: bool,
     out: Out<'a>,
     pub(crate) knobs: Knobs,
+    /// The dictionary of a block of type 2, or None. src then starts with its content, and the
+    /// block, at pos when it starts, follows it (`SPEC_DICT.md` 2.1).
+    pub(super) dict: Option<&'a Dict>,
+}
+
+/// The parsers of the levels below Smallest, which take the tables of a dictionary's setup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parser {
+    Fast,
+    Block,
+    Better,
 }
 
 thread_local! {
@@ -318,12 +335,25 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
     if src.len() <= MIN_SAVING {
         return 0;
     }
+    encode_block_simd_dict(dst, src, level, None)
+}
+
+/// Encodes buf as [`encode_block_simd`] does src, as a block of type 2 that uses d, or of type 1
+/// without d. With d, buf is the content of d followed by the block, which must have more than
+/// [`MIN_SAVING`] bytes. Go's `encodeBlockSIMDDict`.
+pub(crate) fn encode_block_simd_dict(
+    dst: &mut [u8],
+    buf: &[u8],
+    level: i32,
+    d: Option<&Dict>,
+) -> usize {
     let s = ENCODERS.take().unwrap_or_else(Scratch::new);
     let (s, n) = if level == LEVEL_ULTRA {
-        parse_ultra::encode(dst, src, s)
+        parse_ultra::encode(dst, buf, d, s)
     } else {
         let mut e = Encoder::with_scratch(dst, s);
-        e.parse(src, level);
+        e.dict = d;
+        e.parse(buf, level);
         let n = e.finish();
         (e.s, n)
     };
@@ -369,6 +399,11 @@ pub(super) unsafe fn match_back(src: &[u8], a: usize, b: usize, max: usize) -> u
         n += 1;
     }
     n
+}
+
+/// The [`Level`] of Go's int SIMD level.
+fn level_of(level: i32) -> Level {
+    Level::try_from(level).expect("a SIMD level")
 }
 
 /// split_budget returns the split cost a chunk of n operations allows with budget.
@@ -418,45 +453,53 @@ impl<'a> Encoder<'a> {
                 limit: 0,
             },
             knobs: Knobs::default(),
+            dict: None,
         }
     }
 
-    /// parse codes the operations of src, which must have more than MIN_SAVING bytes: the
-    /// parsers' loads are unchecked.
+    /// parse codes the operations of src, which starts with the content of self.dict, if any. The
+    /// block must have more than MIN_SAVING bytes: the parsers' loads are unchecked. The tables of
+    /// 16 bit positions, for src of up to 64 KB, hold the positions of the content too.
     pub(crate) fn parse(&mut self, src: &'a [u8], level: i32) {
-        assert!(src.len() > MIN_SAVING);
+        // The block size sets what it must save.
+        let n = src.len() - self.dict.map_or(0, Dict::content_size);
+        assert!(n > MIN_SAVING);
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
         self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
         (self.fast_code, self.lit_save) = (0, 0);
         (self.no_overlap, self.budget) = (self.knobs.no_overlap, false);
+        // After the content of a dictionary, at pos > 0, the tables come from the dictionary.
+        // Type 4: with a phrase book, Go's parsePhrases parses first, and Smallest and Ultra take
+        // the index of its entries.
+        let dict = self.dict.filter(|d| d.content_size() > 0);
         match level & !LEVEL_DELTA {
             LEVEL_SUPER_FAST => {
                 (self.fast_code, self.lit_save) = (1, 4);
                 if delta == 0 {
                     (self.no_overlap, self.budget) = (true, !self.knobs.no_overlap);
                 }
-                self.reset(src, delta, src.len() >> 3);
-                if src.len() <= 64 << 10 {
-                    self.encode_fast_block_64k(src);
-                } else {
-                    self.encode_fast_block(src);
+                self.reset(src, delta, n >> 3);
+                match dict {
+                    Some(d) => self.parse_dict(d, src, level, Parser::Fast),
+                    None if src.len() <= 64 << 10 => self.encode_fast_block_64k(src),
+                    None => self.encode_fast_block(src),
                 }
             }
             LEVEL_FASTEST => {
                 (self.fast_code, self.lit_save) = (4096, 5);
-                self.reset(src, delta, src.len() >> 5);
-                if src.len() <= 64 << 10 {
-                    self.encode_block_64k(src);
-                } else {
-                    self.encode_block(src);
+                self.reset(src, delta, n >> 5);
+                match dict {
+                    Some(d) => self.parse_dict(d, src, level, Parser::Block),
+                    None if src.len() <= 64 << 10 => self.encode_block_64k(src),
+                    None => self.encode_block(src),
                 }
             }
             LEVEL_BALANCED => {
-                self.reset(src, delta, src.len() >> 5);
-                if src.len() <= 64 << 10 {
-                    self.encode_block_better_64k(src);
-                } else {
-                    self.encode_block_better(src);
+                self.reset(src, delta, n >> 5);
+                match dict {
+                    Some(d) => self.parse_dict(d, src, level, Parser::Better),
+                    None if src.len() <= 64 << 10 => self.encode_block_better_64k(src),
+                    None => self.encode_block_better(src),
                 }
             }
             LEVEL_ULTRA => {
@@ -465,7 +508,16 @@ impl<'a> Encoder<'a> {
             }
             _ => {
                 self.reset(src, 256, 0);
-                self.encode_block_best(src);
+                match dict {
+                    Some(d) => {
+                        let setup = setup_for(level_of(level), n);
+                        encode_l3::best_run(d, setup, src, |l, s| {
+                            self.parse_best(src, l, s);
+                            0
+                        });
+                    }
+                    None => self.encode_block_best(src),
+                }
             }
         }
         if self.n_tok > 0 {
@@ -474,10 +526,74 @@ impl<'a> Encoder<'a> {
         debug_assert_eq!(self.pos, src.len(), "operations do not cover the block");
     }
 
+    /// Parses src, which starts with the content of d, with parser k, whose tables hold the
+    /// content as the setup of level says. Go's `parseDict`, without its assembly parsers.
+    fn parse_dict(&mut self, d: &'a Dict, src: &'a [u8], level: i32, k: Parser) {
+        let setup = setup_for(level_of(level), src.len() - self.pos);
+        if setup == Setup::B {
+            self.parse_dict_b(d, src, k);
+            return;
+        }
+        let small = src.len() <= 64 << 10;
+        let c = match (k, small) {
+            (Parser::Fast, true) => SIMD_FAST_64K,
+            (Parser::Fast, false) => FAST_GO,
+            (Parser::Block, true) => SIMD_BLOCK_64K,
+            (Parser::Block, false) => BLOCK_GO,
+            (Parser::Better, true) => SIMD_BETTER_64K,
+            (Parser::Better, false) => BETTER_GO,
+        };
+        d.dict_run(c, setup, src, self.pos, |w| {
+            match (k, small) {
+                (Parser::Fast, true) => self.parse_fast(src, w.u16::<{ 1 << 13 }>()),
+                (Parser::Fast, false) => self.parse_fast(src, w.u32::<{ 1 << 13 }>()),
+                (Parser::Block, true) => self.parse_block(src, w.u16::<{ 1 << 14 }>()),
+                (Parser::Block, false) => self.parse_block(src, w.u32::<{ 1 << 15 }>()),
+                (Parser::Better, true) => {
+                    let (l, s) = w.u16x2::<{ 1 << 16 }, { 1 << 13 }>();
+                    self.parse_better(src, l, s);
+                }
+                (Parser::Better, false) => {
+                    let (l, s) = w.u32x2::<{ 1 << 17 }, { 1 << 14 }>();
+                    self.parse_better(src, l, s);
+                }
+            }
+            0
+        });
+    }
+
+    /// Parses src, which starts with the content of d, with setup B, at LevelFastestSIMD or
+    /// LevelBalancedSIMD. Go's `parseDictB`.
+    // Type 4: with a phrase book, Go's simdBlockPhrases and simdBetterPhrases parse instead.
+    fn parse_dict_b(&mut self, d: &'a Dict, src: &'a [u8], k: Parser) {
+        let c = b_class_of(src.len() - self.pos);
+        let dt = d.b_content(B_LONG);
+        match k {
+            Parser::Block => b_run(B_FASTEST_SIMD, c, |t| {
+                self.parse_block_b(src, t, dt, &B_CLASSES[B_FASTEST_SIMD][c]);
+                0
+            }),
+            Parser::Better => {
+                let (dts, cl) = (d.b_content(B_SHORT), &B_CLASSES[B_BALANCED_SIMD][c]);
+                b_run(B_BALANCED_SIMD, c, |t| {
+                    let (l, s) = t.split_at_mut(1 << cl.bits[0]);
+                    self.parse_better_b(src, l, s, dt, dts, cl);
+                    0
+                })
+            }
+            Parser::Fast => unreachable!("LevelSuperFastSIMD has no setup B"),
+        };
+    }
+
     /// reset starts a block for src, which must save at least save bytes. delta_div is as
-    /// self.delta_div.
+    /// self.delta_div. With self.dict, the block starts after the content, with the repeat
+    /// offset of the dictionary.
     pub(super) fn reset(&mut self, src: &'a [u8], delta_div: isize, save: usize) {
-        let n = src.len();
+        let (s0, rep, typ) = match self.dict {
+            Some(d) => (d.content_size(), d.repeat(), SIMD_DICT_BLOCK_TYPE as u64),
+            None => (0, 1, BLOCK_TYPE),
+        };
+        let n = src.len() - s0;
         let size = if delta_div > 0 { 2 * n } else { n };
         let s = &mut *self.s;
         if s.buf.len() < size {
@@ -486,7 +602,7 @@ impl<'a> Encoder<'a> {
         self.dlits = if delta_div > 0 { n } else { 0 };
         self.out.n = 0;
         self.out.limit = n as isize - MIN_SAVING.max(save) as isize;
-        self.out.append_uvarint(BLOCK_TYPE << 24 | n as u64);
+        self.out.append_uvarint(typ << 24 | n as u64);
         self.out.append(&[CHUNK_LIMIT]);
         // Operations are fewer than n/2, so this bounds the chunks and literal blocks.
         // Each chunk can switch between plain and delta literals, which starts a literal block.
@@ -502,8 +618,8 @@ impl<'a> Encoder<'a> {
         (self.n_raw, self.n_lits, self.chunks) = (0, 0, 0);
         (self.op_lits, self.chunk_lits) = (0, 0);
         (self.acc, self.nacc, self.overlap, self.delta_short) = (0, 0, false, false);
-        (self.split_cost, self.chunk_pos) = (0, 0);
-        (self.src, self.tail, self.pos, self.rep) = (src, &[], 0, 1);
+        (self.split_cost, self.chunk_pos) = (0, s0);
+        (self.src, self.tail, self.pos, self.rep) = (src, &[], s0, rep);
         self.delta_div = delta_div;
         s.c.have = [false; LITS + 1];
     }
@@ -853,12 +969,18 @@ impl<'a> Encoder<'a> {
             }
             let s = &mut *self.s;
             let (rec, size) = (s.chunk_recs.len(), self.out.n + s.chunk_recs.len());
-            let (out, recs, fc) = (&mut self.out, &mut s.chunk_recs, self.fast_code);
+            let (out, recs) = (&mut self.out, &mut s.chunk_recs);
+            let pc = PutCfg {
+                fast_code: self.fast_code,
+                lit_save: 0,
+                table_bits: tb,
+                tabs: self.dict.and_then(Dict::tables),
+            };
             recs.push(flags);
-            s.c.put(out, recs, TOK, &s.tok[..self.n_tok], fc, 0, tb);
-            s.c.put(out, recs, LL, &s.ll[..self.n_ll], fc, 0, tb);
-            s.c.put(out, recs, OFFC, &s.offc[..self.n_offc], fc, 0, tb);
-            s.c.put(out, recs, ESC, &s.esc[..self.n_esc], fc, 0, tb);
+            s.c.put(out, recs, TOK, &s.tok[..self.n_tok], pc);
+            s.c.put(out, recs, LL, &s.ll[..self.n_ll], pc);
+            s.c.put(out, recs, OFFC, &s.offc[..self.n_offc], pc);
+            s.c.put(out, recs, ESC, &s.esc[..self.n_esc], pc);
             if out.room() < self.n_raw {
                 out.limit = -1;
             } else {
@@ -909,6 +1031,12 @@ impl<'a> Encoder<'a> {
         s.switches.push(self.n_lits);
         let lits = [&s.buf[..], &s.buf[self.dlits..]];
         let cuts = s.split.lit_blocks(self.split_lits, lits, &s.switches, tb);
+        let pc = PutCfg {
+            fast_code: self.fast_code,
+            lit_save: self.lit_save,
+            table_bits: tb,
+            tabs: self.dict.and_then(Dict::tables),
+        };
         let mut i = 0;
         for c in cuts.windows(2) {
             // Blocks don't span runs.
@@ -921,15 +1049,7 @@ impl<'a> Encoder<'a> {
                 (LITS, 0)
             };
             let v = &s.buf[at + c[0]..at + c[1]];
-            s.c.put(
-                &mut self.out,
-                &mut s.lit_recs,
-                k,
-                v,
-                self.fast_code,
-                self.lit_save,
-                tb,
-            );
+            s.c.put(&mut self.out, &mut s.lit_recs, k, v, pc);
             if !self.out.fits(s.lit_recs.len()) {
                 return 0;
             }
@@ -1102,7 +1222,7 @@ fn entropy_bits(h: &[u64], n: usize) -> usize {
 }
 
 /// Returns log2(x) for x > 0 in 1/256 units, from the 9 top bits of x (Go's `simdLog2`).
-fn log2(x: u64) -> usize {
+pub(super) fn log2(x: u64) -> usize {
     let b = 63 - x.leading_zeros() as usize;
     (b << 8) + LOG2_FRAC[((x << (63 - b)) >> 55 & 0xff) as usize] as usize
 }
@@ -1149,24 +1269,20 @@ impl Coder {
     }
 
     /// put appends the values v of stream k to out, and their entry to recs. k is DELTA for delta
-    /// literals. It takes the smallest of storing v, the current table and new tables for v,
-    /// which cost table_bits on top of their size.
+    /// literals. It takes the smallest of storing v, the current table, the dictionary tables and
+    /// new tables for v, which cost table_bits on top of their size.
     /// With lit_save, literals are stored unless coding them saves more than that part of their
     /// size (see Encoder::lit_save).
-    /// With fast_code, it takes the current table when that is smaller than storing,
-    /// and otherwise only tries one new table.
+    /// With fast_code, it takes the current or a dictionary table when that is smaller than
+    /// storing, and otherwise only tries one new table.
     /// If v doesn't fit, the block fails.
-    #[allow(clippy::too_many_arguments)]
-    fn put(
-        &mut self,
-        out: &mut Out,
-        recs: &mut Vec<u8>,
-        k: usize,
-        v: &[u8],
-        fast_code: usize,
-        lit_save: u32,
-        table_bits: usize,
-    ) {
+    fn put(&mut self, out: &mut Out, recs: &mut Vec<u8>, k: usize, v: &[u8], pc: PutCfg) {
+        let PutCfg {
+            fast_code,
+            lit_save,
+            table_bits,
+            tabs,
+        } = pc;
         let layout = k;
         let k = k.min(LITS);
         // The values of the stream are below syms.
@@ -1182,11 +1298,28 @@ impl Coder {
         } else {
             BLOCK_BITS
         };
+        // The tables of the dictionary for v: delta literals take those of the literals.
+        let dict_tabs = tabs.map_or(&[][..], |t| t.stream(k));
         // As MIN_CODED, for block_bits. The escapes of a chunk can be more than a pivco block holds.
         if v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE {
             self.histogram(v, syms);
-            if self.have[k] && take(&self.cur[k], &self.hist, syms, block_bits, &mut best_bits) {
+            if self.have[k]
+                && take(
+                    &self.cur[k].lens,
+                    &self.hist,
+                    syms,
+                    block_bits,
+                    &mut best_bits,
+                )
+            {
                 best = Some(Pick::Cur);
+            }
+            // Dictionary tables cost no table bytes, as decoders build them once (SPEC_DICT.md
+            // 2.3).
+            for (i, t) in dict_tabs.iter().enumerate() {
+                if take(t.lens(), &self.hist, syms, block_bits, &mut best_bits) {
+                    best = Some(Pick::Dict(i));
+                }
             }
             if fast_code == 0 || best.is_none() {
                 // No prefix code codes v in fewer bits than its entropy, so new tables that can't
@@ -1203,7 +1336,7 @@ impl Coder {
                     let t = &mut self.tmp[0];
                     t.set_code(k, &self.hist);
                     let extra = table_bits + 8 * t.n + block_bits;
-                    if take(t, &self.hist, syms, extra, &mut best_bits) {
+                    if take(&t.lens, &self.hist, syms, extra, &mut best_bits) {
                         best = Some(Pick::Tmp(0));
                     }
                 }
@@ -1213,7 +1346,7 @@ impl Coder {
                     let t = &mut self.tmp[1];
                     t.set_class(layout, &self.hist, syms);
                     let extra = table_bits + 8 * t.n + block_bits;
-                    if take(t, &self.hist, syms, extra, &mut best_bits) {
+                    if take(&t.lens, &self.hist, syms, extra, &mut best_bits) {
                         best = Some(Pick::Tmp(1));
                     }
                 }
@@ -1221,19 +1354,21 @@ impl Coder {
         }
         let room = out.room();
         if let Some(pick) = best {
-            let t = match pick {
-                Pick::Cur => &mut self.cur[k],
-                Pick::Tmp(i) => &mut self.tmp[i],
+            // Dictionary tables have no table bytes: they are built and shared, and never become
+            // current.
+            let (t, mode, n) = match pick {
+                Pick::Cur => (&self.cur[k].t, CURRENT, 0),
+                Pick::Dict(i) => (&dict_tabs[i], DictTables::mode(k, i), 0),
+                Pick::Tmp(i) => {
+                    let t = &mut self.tmp[i];
+                    // Tables are only built when used.
+                    t.t.set_lengths(&t.lens).expect("invalid table");
+                    (&t.t, t.mode, t.n)
+                }
             };
-            let (mut mode, mut n) = (CURRENT, 0);
-            if let Pick::Tmp(_) = pick {
-                (mode, n) = (t.mode, t.n);
-                // Tables are only built when used.
-                t.t.set_lengths(&t.lens).expect("invalid table");
-            }
             // Only tokens and literal blocks store their number of values (SPEC_SIMD.md 2.2).
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
-            if let Some(size) = t.t.block_size(&self.hist[..syms]).map(|b| hdr + b)
+            if let Some(size) = t.block_size(&self.hist[..syms]).map(|b| hdr + b)
                 && size <= room
                 && size + n < limit
             {
@@ -1241,7 +1376,7 @@ impl Coder {
                 if hdr > 0 {
                     o[..2].copy_from_slice(&(v.len() as u16).to_le_bytes());
                 }
-                if self.pv.encode(&mut o[hdr..], v, &t.t).is_ok() {
+                if self.pv.encode(&mut o[hdr..], v, t).is_ok() {
                     put_uvarint(recs, (size << 3 | mode) as u64);
                     out.n += size;
                     if let Pick::Tmp(i) = pick {
@@ -1262,17 +1397,34 @@ impl Coder {
     }
 }
 
-/// The table put takes.
+/// What put codes a stream with, besides the values: Encoder's fast_code, lit_save, what a new
+/// table costs on top of its size, and the dictionary tables, if any.
+#[derive(Clone, Copy)]
+struct PutCfg<'a> {
+    fast_code: usize,
+    lit_save: u32,
+    table_bits: usize,
+    tabs: Option<&'a DictTables>,
+}
+
+/// The table put takes: the current one, one of the dictionary, or a new one.
 #[derive(Clone, Copy)]
 enum Pick {
     Cur,
+    Dict(usize),
     Tmp(usize),
 }
 
-/// Go's try in put: reports whether t codes the histogram h[..syms], with extra bits, in fewer
-/// bits than best_bits, which it then lowers to that.
-fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut usize) -> bool {
-    match t.cost(h, syms) {
+/// Go's try in put: reports whether the code lengths lens code the histogram h[..syms], with
+/// extra bits, in fewer bits than best_bits, which it then lowers to that.
+fn take(
+    lens: &[u8; 256],
+    h: &[u64; 256],
+    syms: usize,
+    extra: usize,
+    best_bits: &mut usize,
+) -> bool {
+    match cost(lens, h, syms) {
         (n, true) if n + extra < *best_bits => {
             *best_bits = n + extra;
             true
@@ -1281,16 +1433,22 @@ fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut us
     }
 }
 
+/// Returns the size in bits of histogram h[..syms] coded with the code lengths lens, and false if
+/// a value has no code.
+fn cost(lens: &[u8; 256], h: &[u64; 256], syms: usize) -> (usize, bool) {
+    let (mut n, mut ok) = (0u64, true);
+    for (&f, &l) in h[..syms].iter().zip(lens) {
+        n += f * l as u64;
+        ok = ok && (f == 0 || l != 0);
+    }
+    (n as usize, ok)
+}
+
 impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        let (mut n, mut ok) = (0u64, true);
-        for (&f, &l) in h[..syms].iter().zip(&self.lens) {
-            n += f * l as u64;
-            ok = ok && (f == 0 || l != 0);
-        }
-        (n as usize, ok)
+        cost(&self.lens, h, syms)
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.

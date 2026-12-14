@@ -41,7 +41,7 @@ const FLAG_COMMENT: u8 = 8;
 /// The alphabet of the random operations and contents.
 const ALPHABET: &[u8] = b"aaabbcdef\x00\xff";
 
-type Tabs = [Vec<TestDictTab>; LITS + 1];
+pub(crate) type Tabs = [Vec<TestDictTab>; LITS + 1];
 
 /// A stored MinLZ block of b, as dictionaries hold their sections.
 fn stored(b: &[u8]) -> Vec<u8> {
@@ -81,7 +81,7 @@ fn test_tables(tabs: &Tabs) -> Vec<u8> {
 /// Returns as many tables as a dictionary can have, which give every value of their stream a
 /// code: in turn code and class lengths, for the literals the delta layout first, and other
 /// codes for the last two (Go `testFullTables`).
-fn full_tables() -> Tabs {
+pub(crate) fn full_tables() -> Tabs {
     let mut tabs = Tabs::default();
     for (k, ts) in tabs.iter_mut().enumerate() {
         for i in 0..4 - k / LITS {
@@ -117,7 +117,7 @@ fn full_tables() -> Tabs {
 /// Returns a dictionary of content, with the repeat position rep, the tables tabs and a phrase
 /// book of entries if they are given, and the same for [`TestBuilder`] (Go `testSIMDDict`).
 /// A SIMD block stores its comment.
-fn test_simd_dict(
+pub(crate) fn test_simd_dict(
     content: &[u8],
     rep: Option<usize>,
     tabs: Option<&Tabs>,

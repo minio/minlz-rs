@@ -16,7 +16,7 @@
 //! independently of the encoder, and the decoder tests (`block.rs`, `exec.rs`, `fuzz.rs`).
 
 mod block;
-mod dict;
+pub(crate) mod dict;
 mod exec;
 mod fuzz;
 
@@ -97,7 +97,7 @@ pub(super) const fn ent(ll: usize, ent: usize) -> TestOp {
 /// initial repeat offset, the entries of the phrase book, and the dictionary tables of each
 /// stream (Go `simdTestDict`).
 #[derive(Clone, Debug, Default)]
-pub(super) struct TestDict {
+pub(crate) struct TestDict {
     pub(super) content: Vec<u8>,
     pub(super) rep: usize,
     pub(super) entries: Vec<Vec<u8>>,
@@ -491,9 +491,9 @@ pub(super) fn test_tok4_class_lens() -> (Vec<u8>, [u8; 256]) {
 /// A dictionary table (SPEC_DICT.md 1.3): its mode, and its code or class lengths (Go
 /// `testDictTab`).
 #[derive(Clone, Debug)]
-pub(super) struct TestDictTab {
-    pub(super) mode: usize,
-    pub(super) l: Vec<u8>,
+pub(crate) struct TestDictTab {
+    pub(crate) mode: usize,
+    pub(crate) l: Vec<u8>,
 }
 
 impl TestDictTab {

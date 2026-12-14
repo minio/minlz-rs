@@ -1504,7 +1504,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, short);
+            parse_simd(&mut u, b, 0, 1, (None, false), short);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1548,7 +1548,7 @@ fn ultra_simd_ops() {
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
     let mut u = Parser::new();
-    parse_simd(&mut u, src, false);
+    parse_simd(&mut u, src, 0, 1, (None, false), false);
     let mut first = Stats::new();
     first.init(src);
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
@@ -1602,7 +1602,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), short);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1619,7 +1619,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), true);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,
@@ -1701,4 +1701,64 @@ fn ultra_fallback_gate() {
         smallest.len()
     );
     assert!(decode_block(&ultra) == Ok(hex), "roundtrip mismatch");
+}
+
+/// put with dictionary tables (Go's TestDictEncodeSIMDTables at put): the dictionary table that
+/// codes a stream best is taken with the mode that selects it and no table bytes, also for delta
+/// literals, which take the tables of the literals, and never becomes current, while a table of
+/// the block's own does. The current table is tried first, so it keeps a tie.
+#[test]
+fn put_takes_dict_tables() {
+    use super::super::decode_tests::TestDictTab;
+    use super::super::decode_tests::dict::{Tabs, test_simd_dict};
+    let code = |v: &[u8], syms: usize| {
+        let mut h = [0u64; 256];
+        v.iter().for_each(|&b| h[b as usize] += 1);
+        let mut lens = [0; 256];
+        assert!(pivco::build_lengths(&h[..syms], &mut lens));
+        TestDictTab {
+            mode: CODE_LENS,
+            l: lens[..syms].to_vec(),
+        }
+    };
+    let ll: Vec<u8> = (0..2000).map(|i| [1, 1, 1, 2, 2, 3, 5, 9][i % 8]).collect();
+    // Literal lengths of 0 have no code, as decoders check.
+    let all_ll: Vec<u8> = (1..2 * CODE_BYTES[LL] as u8).collect();
+    let lits: Vec<u8> = b"to be or not to be".repeat(100);
+    let mut tabs = Tabs::default();
+    tabs[LL] = vec![
+        code(&all_ll, 2 * CODE_BYTES[LL]),
+        code(&ll, 2 * CODE_BYTES[LL]),
+    ];
+    tabs[LITS] = vec![code(&lits, 256)];
+    let d = test_simd_dict(b"content", None, Some(&tabs), None).0;
+    let mut s = Scratch::new();
+    let mut buf = vec![0; 1 << 16];
+    let mut out = Out {
+        b: &mut buf,
+        n: 0,
+        limit: 1 << 16,
+    };
+    let pc = PutCfg {
+        fast_code: 0,
+        lit_save: 0,
+        table_bits: TABLE_BITS,
+        tabs: d.tables(),
+    };
+    // Returns the mode of the record of a put, and the bytes of its table.
+    let mut put = |c: &mut Coder, k: usize, v: &[u8], pc: PutCfg| {
+        let mut recs = Vec::new();
+        c.put(&mut out, &mut recs, k, v, pc);
+        let (e, n) = get_uvarint(&recs).unwrap();
+        ((e & 7) as usize, recs.len() - n)
+    };
+    assert_eq!(put(&mut s.c, LL, &ll, pc), (5, 0));
+    assert!(!s.c.have[LL], "a dictionary table became current");
+    assert_eq!(put(&mut s.c, LITS, &lits, pc), (5, 0));
+    assert_eq!(put(&mut s.c, DELTA, &lits, pc), (5, 0));
+    // Without them, the stream takes a table of its own, which becomes current and keeps a tie.
+    let (mode, table) = put(&mut s.c, LL, &ll, PutCfg { tabs: None, ..pc });
+    assert!(mode == CODE_LENS || mode == CLASS_LENS, "mode {mode}");
+    assert!(table > 0 && s.c.have[LL]);
+    assert_eq!(put(&mut s.c, LL, &ll, pc), (CURRENT, 0));
 }
