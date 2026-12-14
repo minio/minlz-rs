@@ -20,9 +20,6 @@
 //! The samples come as zstd takes them: concatenated in `data`, with the length of each in `lens`.
 //! The builder reads the samples of a stream into one buffer, so the training needs no copy of them.
 
-// Nothing uses this until the builder stage, which removes this line.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -52,6 +49,7 @@ pub(super) struct Params {
 
 impl Params {
     /// Segment size k and d-mer size d, with zstd's defaults f = 20 and accel = 1.
+    #[cfg(test)]
     pub(super) fn new(k: usize, d: usize) -> Self {
         Params {
             k,
@@ -133,6 +131,7 @@ impl std::error::Error for Error {}
 /// zstd selects the same bytes, then makes room for its header within size by keeping the front:
 /// the content of a zstd dictionary trained with the same samples, parameters and maximum size is
 /// a prefix of this content.
+#[cfg(test)]
 pub(super) fn fast_cover(
     data: &[u8],
     lens: &[usize],
@@ -152,6 +151,10 @@ pub(super) fn fast_cover(
 /// Returns for each `(keep, size, params)` up to size bytes of content that [`fast_cover`] selects
 /// from the samples with params, from the d-mers that keep doesn't have: content to add to keep.
 /// The params must have the same f, accel and per_sample. Each size of d-mers is counted once.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the builder's pass 2 refills contents with it")
+)]
 pub(super) fn refill(
     data: &[u8],
     lens: &[usize],

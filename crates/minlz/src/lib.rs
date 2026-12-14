@@ -99,6 +99,7 @@ mod fuzz_seeds;
 #[cfg(test)]
 mod guard;
 pub mod index;
+mod pcg;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub mod pivco;

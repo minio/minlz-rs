@@ -5,12 +5,17 @@
 //	dictgo info DICT                                    minlz.ParseDict: prints the ID and the info, or the error
 //	dictgo enc -dict DICT -level N IN OUT               Dict.Encode at Go's int level N
 //	dictgo dec -dict DICT IN OUT                        Dict.Decode
-//	dictgo build -levels L,L [-size N] [-effort N] [-concurrency N] OUTDIR SAMPLE...
+//	dictgo build -levels L,L [BUILD OPTIONS] OUTDIR SAMPLE...
 //	                                                    minlz.BuildDicts, one <OUTDIR>/L<level>.mzd per level
-//	dictgo buildstream -levels L,L -bs N [-size N] [-effort N] [-concurrency N] OUTDIR FILE
+//	dictgo buildstream -levels L,L -bs N [BUILD OPTIONS] OUTDIR FILE
 //	                                                    minlz.BuildStreamDicts
 //	dictgo fixtures [-text FILE] ZIP
 //	dictgo strip DICT OUT                               DICT without its phrase book and comment (a new ID)
+//
+// BUILD OPTIONS: -size N -effort N -concurrency N -memory N -phrases N -tables N (each unset or 0 for the default,
+// -phrases and -tables -1). With -pack, each SAMPLE file of build holds samples, each a uvarint of its size and
+// its bytes, which avoids command lines too long for many samples. Both print per level a line
+// "L<level> <id> <n> bytes, ..." and a line "fields <level> <id> <n> <the DictBuild fields from Without to TestBytes>".
 //
 // See _DICT_PORT.md and crates/minlz/tests/dict_fixtures.rs.
 package main
@@ -70,6 +75,10 @@ func main() {
 	effort := fs.Int("effort", 0, "build effort, 0 for the default")
 	conc := fs.Int("concurrency", 0, "build concurrency, 0 for the default")
 	bs := fs.Int("bs", 1<<20, "stream block size")
+	memory := fs.Int64("memory", 0, "build memory, 0 for the default")
+	phrases := fs.Int("phrases", -1, "most phrase book entries, -1 for the default")
+	tables := fs.Int("tables", -1, "most dictionary tables, -1 for the default")
+	pack := fs.Bool("pack", false, "build: each SAMPLE file holds samples, each a uvarint size and its bytes")
 	text := fs.String("text", "testdata/Mark.Twain-Tom.Sawyer.txt", "Tom Sawyer text, for fixtures")
 	check(fs.Parse(os.Args[2:]))
 	var opts []minlz.DictBuildOption
@@ -81,6 +90,15 @@ func main() {
 	}
 	if *conc > 0 {
 		opts = append(opts, minlz.DictBuildConcurrency(*conc))
+	}
+	if *memory > 0 {
+		opts = append(opts, minlz.DictBuildMemory(*memory))
+	}
+	if *phrases >= 0 {
+		opts = append(opts, minlz.DictBuildPhrases(*phrases))
+	}
+	if *tables >= 0 {
+		opts = append(opts, minlz.DictBuildTables(*tables))
 	}
 	switch cmd, n := os.Args[1], fs.NArg(); {
 	case cmd == "new" && n == 2:
@@ -104,12 +122,21 @@ func main() {
 		out, err := readDict(*dict).Decode(nil, in)
 		check(err)
 		check(os.WriteFile(fs.Arg(1), out, 0o644))
-	case cmd == "build" && n >= 3:
+	case cmd == "build" && n >= 2:
 		var samples [][]byte
 		for _, f := range fs.Args()[1:] {
 			b, err := os.ReadFile(f)
 			check(err)
-			samples = append(samples, b)
+			for *pack && len(b) > 0 {
+				v, n := binary.Uvarint(b)
+				if n <= 0 || v > uint64(len(b)-n) {
+					check(fmt.Errorf("%s: bad sample pack", f))
+				}
+				samples, b = append(samples, b[n:n+int(v)]), b[n+int(v):]
+			}
+			if !*pack {
+				samples = append(samples, b)
+			}
 		}
 		builds, err := minlz.BuildDicts(samples, levels(*lvls), opts...)
 		check(err)
@@ -144,6 +171,9 @@ func writeBuilds(dir string, builds []minlz.DictBuild) {
 	for _, b := range builds {
 		check(os.WriteFile(filepath.Join(dir, fmt.Sprintf("L%d.mzd", b.Level)), b.Dict.Bytes(), 0o644))
 		fmt.Printf("L%d %016x %d bytes, test samples %d -> %d\n", b.Level, b.Dict.ID(), len(b.Dict.Bytes()), b.Without, b.Size)
+		fmt.Printf("fields %d %016x %d %d %d %d %d %d %d %d %d %d %d %d\n", b.Level, b.Dict.ID(), len(b.Dict.Bytes()),
+			b.Without, b.Content, b.Phrases, b.Size, b.StoredContent, b.StoredPhrases, b.StoredTables,
+			b.TrainSamples, b.TestSamples, b.TrainBytes, b.TestBytes)
 	}
 }
 
