@@ -48,6 +48,7 @@ mod parse_best;
 mod parse_better;
 mod parse_block;
 mod parse_fast;
+mod parse_phrases;
 mod parse_ultra;
 
 pub(crate) use encode::{MAX_LONG, encode_block_simd, encode_block_simd_dict, match_at};
@@ -90,6 +91,11 @@ pub(crate) const MAX_CHUNKS: usize = 128;
 /// The most literal blocks of a block.
 pub(crate) const MAX_LIT_BLOCKS: usize = 1024;
 pub(crate) const MAX_LEN: usize = 32;
+/// The number of token values of blocks with entries (`SPEC_DICT.md` 2.4).
+pub(crate) const ENT_TOKS: usize = 200;
+/// The match length code of entry numbers without raw bits: codes ENT_CODE to ENT_CODE + 15 copy
+/// entries (`SPEC_DICT.md` 2.4).
+pub(crate) const ENT_CODE: usize = MAX_LEN + 2;
 /// How far the fast loops write past the end of an operation: the AVX-512 loops for chunks with
 /// many escapes copy 64 bytes at a time.
 pub(crate) const SLACK: usize = 64;

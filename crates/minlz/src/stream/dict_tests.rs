@@ -889,7 +889,7 @@ fn dict_round_trips() {
 
 /// The writers encode the blocks of a stream with a phrase book as `Dict::encode` does, of type 5
 /// with entries and of type 0 without content and entries, at the classic levels, which take
-/// entries but for SuperFast.
+/// entries but for SuperFast, and of type 4 with entries at the SIMD levels.
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
 fn dict_phrase_blocks() {
@@ -898,7 +898,7 @@ fn dict_phrase_blocks() {
     let data = &fx.files["inputs/stream"];
     let mut types = [0; 6];
     for (name, d) in [("L2", fx.dict("L2")), ("phrases", fx.dict("phrases"))] {
-        for level in LEVELS[1..6].iter().flatten() {
+        for level in LEVELS[1..].iter().flatten() {
             for conc in [0, 3] {
                 let c = Cfg {
                     level: Some(*level),
@@ -914,8 +914,13 @@ fn dict_phrase_blocks() {
                     let chunk = &b[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + n];
                     let size = match b[0] {
                         CHUNK_TYPE_UNCOMPRESSED_DATA => n - CHECKSUM_SIZE,
-                        CHUNK_TYPE_MINLZ_COMPRESSED_DATA => {
-                            let body = &chunk[CHECKSUM_SIZE..];
+                        t @ (CHUNK_TYPE_MINLZ_COMPRESSED_DATA | CHUNK_TYPE_MINLZ_SIMD) => {
+                            let check = if t == CHUNK_TYPE_MINLZ_SIMD {
+                                SIMD_HASH_SIZE
+                            } else {
+                                CHECKSUM_SIZE
+                            };
+                            let body = &chunk[check..];
                             let mut want = Vec::new();
                             let src = &data[pos..];
                             let size = get_uvarint(body).unwrap().0 as usize & ((1 << 24) - 1);
@@ -934,7 +939,7 @@ fn dict_phrase_blocks() {
         }
     }
     assert!(
-        types[0] > 0 && types[3] > 0 && types[5] > 0,
+        types[0] > 0 && types[3] > 0 && types[4] > 0 && types[5] > 0,
         "blocks by type: {types:?}"
     );
 }

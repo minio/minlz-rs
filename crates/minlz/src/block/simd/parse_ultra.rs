@@ -17,14 +17,15 @@
 
 use std::cell::Cell;
 
-use super::MAX_LEN;
 use super::encode::{
     BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table, log2,
 };
+use super::{MAX_LEN, TOK};
 use crate::block::UltraSnap;
 use crate::block::encode_ultra::{
-    self, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
+    self, ENTRY, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
 };
+use crate::dict::PhraseChains;
 use crate::{Dict, Level};
 
 /// The largest SIMD block that is parsed twice, to find the streams that are stored.
@@ -168,15 +169,15 @@ fn fallback(
 
 impl<'a> Encoder<'a> {
     /// Parses src for LevelUltraSIMD, from self.pos after the content of a dictionary, whose tree
-    /// the parse copies.
-    // Type 4: with a phrase book, Go's parse also takes its entries.
+    /// the parse copies, and with self.chains, with the entries of its phrase book.
     pub(super) fn encode_block_ultra(&mut self, src: &'a [u8]) {
         let mut u = encode_ultra::get();
         let snap = match self.dict {
             Some(d) if self.pos > 0 => d.ultra_snap(Level::UltraSimd, src),
             _ => (None, false),
         };
-        parse_simd(&mut u, src, self.pos, self.rep, snap, !self.ultra_long);
+        let ph = self.chains;
+        parse_simd(&mut u, src, self.pos, self.rep, snap, ph, !self.ultra_long);
         self.emit_ultra(src, &u.seqs);
         encode_ultra::put(u, src.len());
     }
@@ -187,6 +188,11 @@ impl<'a> Encoder<'a> {
         for q in seqs {
             let (ml, off) = (q.ml as usize, q.off as usize);
             let lits = &src[anchor..anchor + q.ll as usize];
+            if q.off & ENTRY != 0 {
+                self.emit_entry_lits(lits, (q.off & !ENTRY) as usize, ml);
+                anchor += lits.len() + ml;
+                continue;
+            }
             let mut n = ml;
             if off < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
@@ -213,16 +219,18 @@ impl<'a> Encoder<'a> {
 }
 
 /// Sets u.seqs to the sequences of src for a SIMD block, which starts at s0 with repeat offset r0,
-/// after the content of a dictionary whose tree snap has, if set (see `Parser::parse`). With
-/// short, the parse also takes repeats of 1 byte and new offsets of 3, which pay on binary data: a
-/// byte at the repeat offset or 3 nearby bytes cost less than their literals. Each operation then
-/// costs OP_COST more, so only those that save more than that are taken. Go's `parseSIMD`.
+/// after the content of a dictionary whose tree snap has, if set, and which takes the entries of
+/// the phrase book of ph, if set (see `Parser::parse`). With short, the parse also takes repeats
+/// of 1 byte and new offsets of 3, which pay on binary data: a byte at the repeat offset or 3
+/// nearby bytes cost less than their literals. Each operation then costs OP_COST more, so only
+/// those that save more than that are taken. Go's `parseSIMD`.
 pub(super) fn parse_simd(
     u: &mut Parser,
     src: &[u8],
     s0: usize,
     r0: usize,
     snap: (Option<&UltraSnap>, bool),
+    ph: Option<PhraseChains<'_>>,
     short: bool,
 ) {
     (u.simd, u.min_rep, u.max_off) = (true, 2, src.len() - 1);
@@ -236,11 +244,11 @@ pub(super) fn parse_simd(
         // Streams of few values are stored, which the statistics don't know. A first parse finds
         // them, and its statistics start the second, as zstd's first block.
         let first = u.st;
-        u.parse(src, s0, r0, snap, None);
+        u.parse(src, s0, r0, snap, ph);
         u.st.stored = stored_streams(&u.st, &first);
         u.st.rescale();
     }
-    u.parse(src, s0, r0, snap, None);
+    u.parse(src, s0, r0, snap, ph);
 }
 
 /// Returns the stored bits of the operation streams whose values from first to cur put stores:
@@ -264,8 +272,12 @@ fn stored_streams(cur: &Stats, first: &Stats) -> u8 {
         }
         let mut coded = false;
         if n > BLOCK_BITS / 7 {
-            let syms = c.len();
-            t.set_code(k, &h);
+            let mut syms = c.len();
+            if k == TOK && h[136..syms].iter().all(|&v| v == 0) {
+                // Without entries, the tables of type 2 (see Coder::put).
+                syms = 136;
+            }
+            t.set_code(&h, syms);
             let (bits, ok) = t.cost(&h, syms);
             coded = ok && bits + 8 * t.n + BLOCK_BITS < 8 * n;
             if !coded {
