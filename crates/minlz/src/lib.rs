@@ -123,7 +123,8 @@ pub use block::{
 pub use dict::{Dict, MAX_DICT_CONTENT_SIZE};
 pub use error::Error;
 pub use index::{
-    CHUNK_TYPE_INDEX, Index, OffsetPair, index_stream, remove_index_headers, restore_index_headers,
+    CHUNK_TYPE_INDEX, CHUNK_TYPE_INDEX_DICT, Index, IndexEntry, OffsetPair, StreamInfo,
+    index_stream, remove_index_headers, restore_index_headers,
 };
 
 /// A specialized [`Result`] type for MinLZ operations.

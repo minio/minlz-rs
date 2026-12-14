@@ -945,10 +945,15 @@ fn reader_empty_stream() {
             .map(|c| c.writer);
         // Skipping past the end reads every EOF chunk.
         let skip = Reader::new(Cursor::new(&stream)).skip(u64::MAX);
-        // index_stream doesn't check EOF sizes. The seek jumps into the first
-        // stream, past its identifier.
-        let idx = crate::index::index_stream(Cursor::new(&stream))
-            .unwrap_or_else(|e| panic!("{name}/IndexStream: {e}"));
+        // index_stream checks EOF sizes too, so for a corrupt stream the seek takes the index of
+        // `a`. It jumps into the first stream, past its identifier.
+        let idx = match (crate::index::index_stream(Cursor::new(&stream)), &want) {
+            (Ok(idx), Some(_)) => idx,
+            (Err(e), None) if e.kind() == io::ErrorKind::InvalidData => {
+                crate::index::index_stream(Cursor::new(&a)).unwrap()
+            }
+            (res, _) => panic!("{name}/IndexStream: {:?}", res.map(drop)),
+        };
         let off = want.as_ref().map_or(data.len(), Vec::len) / 2;
         let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&stream)), &idx).unwrap();
         rs.seek(SeekFrom::Start(off as u64)).unwrap();
@@ -1631,9 +1636,9 @@ fn reader_simd_chunks() {
     ];
     for (name, stream, ok, want) in &tests {
         for (r, hash, read) in readers {
-            // index_stream doesn't check the identifier's block size, and returns index errors.
+            // index_stream returns index errors.
             let index = r == "IndexStream";
-            if *name == "bad-hash" && !hash || index && *name == "too-large" {
+            if *name == "bad-hash" && !hash {
                 continue;
             }
             let res = read(stream, &data);
@@ -2106,7 +2111,11 @@ fn read_seeker_jump_ends_at_next_identifier() {
     // The second stream's EOF size includes the first stream, which after a jump into the first
     // only the second identifier rules out.
     let bad = [&stream[..ea], &stream[ea_end..eb], &eof_chunk(want.len())].concat();
-    let idx = crate::index::index_stream(&bad[..]).unwrap();
+    // index_stream rejects a stream without its EOF chunk, so the jump uses the index of the
+    // first stream, which ends there.
+    let e = crate::index::index_stream(&bad[..]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "IndexStream: {e}");
+    let idx = crate::index::index_stream(&bad[..ea]).unwrap();
     let e = decode_to_end(Reader::new(&bad[..])).unwrap_err();
     assert!(is_corrupt(&e), "Reader: {e}");
     let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&bad)), &idx).unwrap();
