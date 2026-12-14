@@ -42,6 +42,7 @@ use super::format::{
     read_chunk_len, read_u32_le,
 };
 use super::mt_pool::Pooled;
+use super::seek::Seeking;
 
 /// Callback invoked when a user-defined chunk (`0x80..=0xfd`) is encountered.
 ///
@@ -284,7 +285,16 @@ pub struct Reader<R> {
     /// The application's dictionaries, see [`ReaderBuilder::dicts`].
     dicts: Vec<Dict>,
     resolver: Option<DictResolver>,
-    max_dict_size: usize,
+    pub(super) max_dict_size: usize,
+    /// The compressed offset of the next chunk: from where the reader started, or after a start
+    /// at an index entry from offset 0 of the source.
+    pub(super) cpos: u64,
+    /// Set after a start at an index entry that skipped the identifier of its stream, until the
+    /// next identifier or EOF chunk: an identifier may then follow before any output, where the
+    /// stream it starts in is found to have no EOF chunk (`SPEC.md` 4.6).
+    pub(super) jumped: bool,
+    /// The index of a reader that starts at its entries, and the streams it lists.
+    pub(super) seeking: Option<Box<Seeking>>,
 }
 
 impl<R: Read> Reader<R> {
@@ -319,6 +329,9 @@ impl<R: Read> Reader<R> {
             dicts: b.dicts,
             resolver: b.resolver,
             max_dict_size: b.max_dict_size,
+            cpos: 0,
+            jumped: false,
+            seeking: None,
         }
     }
 
@@ -329,6 +342,9 @@ impl<R: Read> Reader<R> {
         self.dict = None;
         self.want_dict = false;
         self.last_dict = None;
+        self.cpos = 0;
+        self.jumped = false;
+        self.seeking = None;
         self.decoded_pos = 0;
         self.buf.clear();
         self.cb_buf.clear();
@@ -403,6 +419,9 @@ impl<R: Read> Reader<R> {
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
                 Ok(ReadOutcome::Eof) => {
+                    if let Err(e) = self.listed_end() {
+                        return self.set_io_err(e);
+                    }
                     let e = io::Error::from(io::ErrorKind::UnexpectedEof);
                     let cloned = clone_io_err(&e);
                     self.err = Some(e);
@@ -439,6 +458,7 @@ impl<R: Read> Reader<R> {
             if let Err(e) = res {
                 return self.set_io_err::<()>(e);
             }
+            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
         }
         Ok(())
     }
@@ -592,7 +612,12 @@ impl<R: Read> Reader<R> {
             }
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
-                Ok(ReadOutcome::Eof) => return Ok(false),
+                Ok(ReadOutcome::Eof) => {
+                    return self
+                        .listed_end()
+                        .map(|()| false)
+                        .or_else(|e| self.set_io_err(e));
+                }
                 Ok(ReadOutcome::Ok) => {}
                 Err(e) => return self.set_io_err(e),
             }
@@ -622,6 +647,7 @@ impl<R: Read> Reader<R> {
             if let Err(e) = res {
                 return self.set_io_err::<()>(e).map(|_| false);
             }
+            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
             // Else loop: either decoded was populated (top-of-loop returns
             // Ok(true)) or this was a metadata chunk and we read another.
         }
@@ -809,6 +835,7 @@ impl<R: Read> Reader<R> {
         }
         self.expect_eof = false;
         self.header_read = false;
+        self.jumped = false;
         // An EOF chunk with no stream identifier since this one is an empty stream.
         let end = self.block_start + self.decoded.len() as u64;
         self.stream_start = end..=end;
@@ -823,17 +850,45 @@ impl<R: Read> Reader<R> {
     }
 
     fn handle_stream_identifier(&mut self, chunk_len: usize) -> Result<()> {
-        let id = read_stream_identifier(&mut self.r, chunk_len, self.max_block_user)?;
-        self.simd = id.simd;
-        self.dict = None;
-        self.want_dict = id.dict;
-        self.max_block = id.max_block;
+        let since_jump = self.block_start + self.decoded.len() as u64 > *self.stream_start.end();
+        self.begin_stream(chunk_len, since_jump)?;
         self.block_start += self.decoded.len() as u64;
         self.stream_start = self.block_start..=self.block_start;
         self.decoded.clear();
         self.decoded_pos = 0;
-        self.expect_eof = true;
         Ok(())
+    }
+
+    /// Reads the body of a stream identifier chunk of `chunk_len` bytes, which starts a stream
+    /// (Go `readStreamID`). `since_jump` reports output since a start at an index entry that
+    /// skipped an identifier.
+    pub(super) fn begin_stream(&mut self, chunk_len: usize, since_jump: bool) -> Result<()> {
+        // A MinLZ stream ends with its EOF chunk before the next stream, as before the end of the
+        // input (SPEC.md 4.6). A start that skipped the identifier of its stream may be at the
+        // next identifier, before any output of the stream.
+        if self.expect_eof && (!self.jumped || since_jump) {
+            return Err(Error::Corrupt.into());
+        }
+        let mut tmp = [0u8; MAX_STREAM_ID_LEN];
+        let body = read_stream_identifier_body(&mut self.r, chunk_len, &mut tmp)?;
+        if let Some(s) = self.seeking.as_mut().filter(|s| s.listed) {
+            s.check_stream_id(self.cpos, body)?;
+        }
+        let id = parse_minlz_stream_id(body, self.max_block_user)?;
+        (self.simd, self.max_block) = (id.simd, id.max_block);
+        (self.dict, self.want_dict) = (None, id.dict);
+        (self.expect_eof, self.jumped) = (true, false);
+        Ok(())
+    }
+
+    /// At the end of the input after a start at an entry of an index that lists streams: a
+    /// listed stream after the last identifier read had none at its position (`SPEC_DICT.md`
+    /// A.3, Go `listedEnd`).
+    pub(super) fn listed_end(&self) -> Result<()> {
+        match &self.seeking {
+            Some(s) if s.listed && s.passed_listed(self.cpos) => Err(Error::Corrupt.into()),
+            _ => Ok(()),
+        }
     }
 
     fn handle_skippable(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
@@ -897,7 +952,12 @@ impl<R: Read> Reader<R> {
     /// first of these chunks to the EOF chunk, the stream is read as between streams, where
     /// blocks are corrupt. So no block decodes without its dictionary.
     pub(super) fn dict_chunk(&mut self, t: u8) -> Result<()> {
-        if self.want_dict && (t == CHUNK_TYPE_SEARCH_INFO || t == CHUNK_TYPE_REMOTE_BLOCK_REF) {
+        // A listed stream has its dictionary chunk (A.3).
+        let listed = self.seeking.as_ref().is_some_and(|s| s.listed_at.is_some());
+        if self.want_dict
+            && (t == CHUNK_TYPE_SEARCH_INFO || t == CHUNK_TYPE_REMOTE_BLOCK_REF)
+            && !listed
+        {
             self.header_read = false;
             return Ok(());
         }
@@ -923,9 +983,14 @@ impl<R: Read> Reader<R> {
     }
 
     /// Reads a dictionary chunk of type `t` and `n` bytes, whose dictionary is that of the stream
-    /// (Go `readDict`).
+    /// (Go `readDict`). The chunk of a listed stream must be the listed one (`SPEC_DICT.md` A.3).
     pub(super) fn read_dict(&mut self, t: u8, n: usize) -> Result<()> {
         self.want_dict = false;
+        let at = self.seeking.as_mut().and_then(|s| s.listed_at.take());
+        let size = (t == CHUNK_TYPE_DICT).then_some(CHUNK_HEADER_SIZE + n);
+        if at.is_some_and(|s| s.dict_chunk_size() != size) {
+            return Err(Error::Corrupt.into());
+        }
         let d = if t == CHUNK_TYPE_DICT {
             self.embedded_dict(n)?
         } else {
@@ -934,8 +999,15 @@ impl<R: Read> Reader<R> {
             }
             let mut id = [0; DICT_ID_SIZE];
             read_exact_or_corrupt(&mut self.r, &mut id)?;
-            self.app_dict(u64::from_le_bytes(id))?
+            let id = u64::from_le_bytes(id);
+            if at.is_some_and(|s| s.dict_id() != Some(id)) {
+                return Err(Error::Corrupt.into());
+            }
+            self.app_dict(id)?
         };
+        if at.is_some_and(|s| s.dict_id() != Some(d.id())) {
+            return Err(Error::Corrupt.into());
+        }
         self.dict = Some(d);
         Ok(())
     }
@@ -952,10 +1024,21 @@ impl<R: Read> Reader<R> {
         }
         let mut b = vec![0; n];
         read_exact_or_corrupt(&mut self.r, &mut b)?;
+        self.dict_of(&b)
+    }
+
+    /// Returns the dictionary stored as `b`, the data of a 0x21 chunk (Go `dictOf`): one the
+    /// reader has with the same bytes, or else `b` parsed, which it keeps.
+    pub(super) fn dict_of(&mut self, b: &[u8]) -> Result<Dict> {
         let stored_as = |d: &&Dict| d.id().to_le_bytes() == b[..DICT_ID_SIZE] && d.bare() == b;
-        let d = match self.last_dict.iter().chain(&self.dicts).find(stored_as) {
+        let seek_dicts = self
+            .seeking
+            .iter()
+            .flat_map(|s| s.dicts.iter().map(|(_, d)| d));
+        let have = self.last_dict.iter().chain(seek_dicts).chain(&self.dicts);
+        let d = match have.into_iter().find(stored_as) {
             Some(d) => d.clone(),
-            None => Dict::parse(&b).map_err(Error::Block)?,
+            None => Dict::parse(b).map_err(Error::Block)?,
         };
         self.last_dict = Some(d.clone());
         Ok(d)
@@ -964,7 +1047,7 @@ impl<R: Read> Reader<R> {
     /// Returns the application's dictionary with ID `id`, from [`ReaderBuilder::dicts`] or else
     /// the resolver, or [`Error::DictMissing`]. A 0x22 chunk resolves to no other dictionary, as
     /// streams are independent (`SPEC_DICT.md` 3.2).
-    fn app_dict(&self, id: u64) -> Result<Dict> {
+    pub(super) fn app_dict(&self, id: u64) -> Result<Dict> {
         if let Some(d) = self.dicts.iter().find(|d| d.id() == id) {
             return Ok(d.clone());
         }
@@ -1137,7 +1220,7 @@ fn read_full_or_eof<R: Read>(
 
 /// `io::Error` is not `Clone`; this duplicates the kind/message so we can
 /// keep one copy as the sticky error and return another to the caller.
-fn clone_io_err(e: &io::Error) -> io::Error {
+pub(super) fn clone_io_err(e: &io::Error) -> io::Error {
     // A stream error stays one, so callers can still tell which, such as a missing dictionary.
     match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
         Some(se) => se.clone().into(),
@@ -1171,24 +1254,30 @@ pub(super) fn read_uncompressed<R: Read>(
     Ok(())
 }
 
-/// Reads the body of a stream identifier chunk of chunk_len bytes, and returns the identifier.
-/// It fails unless the body is the MinLZ magic with a valid stream info byte and extension bytes
-/// (`SPEC.md` 4.1) and a block size of at most max_block_user. A longer body, or flags this
-/// version doesn't know, come from a later version, so they are unsupported rather than corrupt.
-pub(super) fn read_stream_identifier<R: Read>(
+/// Reads the body of a stream identifier chunk of chunk_len bytes to `tmp`, and returns it. A
+/// longer body than this version reads comes from a later version, so it is unsupported rather
+/// than corrupt.
+fn read_stream_identifier_body<'a, R: Read>(
     r: &mut R,
     chunk_len: usize,
-    max_block_user: usize,
-) -> Result<StreamId> {
+    tmp: &'a mut [u8; MAX_STREAM_ID_LEN],
+) -> Result<&'a [u8]> {
     if chunk_len > MAX_STREAM_ID_LEN {
         return Err(Error::Unsupported.into());
     }
     if chunk_len < MAGIC_BODY_LEN {
         return Err(Error::Corrupt.into());
     }
-    let mut tmp = [0u8; MAX_STREAM_ID_LEN];
     let body = &mut tmp[..chunk_len];
     read_exact_or_corrupt(r, body)?;
+    Ok(body)
+}
+
+/// Returns the identifier of the stream identifier body `body`. It fails unless the body is the
+/// MinLZ magic with a valid stream info byte and extension bytes (`SPEC.md` 4.1) and a block size
+/// of at most max_block_user. Flags this version doesn't know come from a later version, so they
+/// are unsupported rather than corrupt.
+fn parse_minlz_stream_id(body: &[u8], max_block_user: usize) -> Result<StreamId> {
     if &body[..MAGIC_BODY.len()] != MAGIC_BODY {
         // Snappy/S2 fallback is out of scope.
         return Err(Error::Unsupported.into());

@@ -532,7 +532,6 @@ impl Index {
 
     /// The start of the data of the joined index after the one of compressed offset `c`, or
     /// `u64::MAX`.
-    #[allow(dead_code)] // The reader that starts at entries calls it.
     pub(crate) fn next_link(&self, c: u64) -> u64 {
         let n = self.links.partition_point(|l| l.c <= c);
         self.links.get(n).map_or(u64::MAX, |l| l.c)
