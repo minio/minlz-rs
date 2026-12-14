@@ -71,7 +71,7 @@
 //! The entry loops (Go `simdExecEnt*`, `simdExecReloc*`) run chunks of blocks of type 4 and,
 //! relocating, chunks of blocks whose content stays in place, as [`exec_ent`] does. Entries
 //! copy 64 bytes from the phrase book ([`Book`]), and copies from the content read up to
-//! [`PAD`](crate::dict::PAD) bytes past it, which [`Ctx::cont`](super::decode::Ctx) holds. The
+//! [`PAD`] bytes past it, which [`Ctx::cont`](super::decode::Ctx) holds. The
 //! loops stop before an operation that could write at position `end` or later, and their copies
 //! of escaped lengths end exactly; [`Chunk::run_ent`] gives them `end` or, where the chunk's
 //! output is known to end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read
