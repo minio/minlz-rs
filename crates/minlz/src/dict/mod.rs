@@ -41,7 +41,7 @@ pub(crate) use tables::DictTables;
 pub const MAX_DICT_CONTENT_SIZE: usize = 128 << 10;
 
 /// The longest entry of a phrase book.
-const MAX_ENTRY: usize = 64;
+pub(crate) const MAX_ENTRY: usize = 64;
 /// The largest decoded phrase book: the count, 65535 lengths and as many entries of 64 bytes.
 const MAX_PHRASE_BOOK: usize = 2 + 65535 + 65535 * MAX_ENTRY;
 /// The number of zero bytes after the decoded content and phrase book, so copies can read past

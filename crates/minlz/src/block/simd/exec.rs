@@ -61,20 +61,85 @@
 //! they still run such a match, within the rules above.
 //!
 //! In blocks with a dictionary (`SPEC_DICT.md` 2.1), positions count from the start of the
-//! content, which dst holds before the output, so the loops above run them unchanged. Only
-//! [`exec_ent`] runs entries and the content in place, outside dst; it also sets the flag for a
-//! match at position 0, as [`exec_exact`] does, and for an operation that ends past dst.
+//! content, which dst holds before the output, so the loops above run them unchanged. Chunks
+//! with entries and blocks with the content in place, outside dst, run in [`exec_ent`] and the
+//! entry loops of [`Tier::exec_ent_asm`]; they also set the flag for a match at position 0, as
+//! [`exec_exact`] does, and for an operation that ends past dst.
+//!
+//! # The entry loops
+//!
+//! The entry loops (Go `simdExecEnt*`, `simdExecReloc*`) run chunks of blocks of type 4 and,
+//! relocating, chunks of blocks whose content stays in place, as [`exec_ent`] does. Entries
+//! copy 64 bytes from the phrase book ([`Book`]), and copies from the content read up to
+//! [`PAD`](crate::dict::PAD) bytes past it, which [`Ctx::cont`](super::decode::Ctx) holds. The
+//! loops stop before an operation that could write at position `end` or later, and their copies
+//! of escaped lengths end exactly; [`Chunk::run_ent`] gives them `end` or, where the chunk's
+//! output is known to end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read
+//! the streams as the rules above say, and no more than [`exec_ent`] would: literal lengths
+//! from 33 up take an escape, tokens from 136 up are entries, and entry numbers index the
+//! directory under its mask, so any token byte stays inside it.
 
-use super::decode::Chunk;
+use super::decode::{Chunk, Ctx};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use super::exec_avx2::{
     exec_avx2, exec_delta_avx2, exec_flat_avx2, exec_flat_delta_avx2, ll_stats_avx2,
     off_stats_avx2, tok_stats_avx2,
 };
 use super::{MAX_LEN, MAX_LONG, OFF_TAB, SLACK};
-use crate::dict::Phrases;
+use crate::dict::{PAD, Phrases};
 #[cfg(any(test, fuzzing))]
 use crate::pivco::kernel::Tier as PivcoTier;
+
+/// A phrase book as the loops read it (Go `dictPhrases`): entry e is the `dir[e & mask] >> 24`
+/// bytes at `buf[dir[e & mask] & 0xffffff..]`. [`PAD`] bytes of buf are readable at every
+/// offset in dir, which the 64-byte copies of entries rely on.
+#[derive(Clone, Copy)]
+pub(crate) struct Book<'a> {
+    pub(super) buf: &'a [u8],
+    pub(super) dir: &'a [u32],
+    /// One less than the size of dir, which is a power of 2: entry numbers above it come from
+    /// tokens that the stats reject, and wrap.
+    pub(super) mask: usize,
+}
+
+impl<'a> Book<'a> {
+    /// The book the relocating loops get for blocks of type 2, which have no entries: every
+    /// number is the empty entry at offset 0.
+    pub(super) const EMPTY: Book<'static> = Book {
+        buf: &[0; PAD],
+        dir: &[0],
+        mask: 0,
+    };
+
+    pub(crate) fn new(p: &'a Phrases) -> Self {
+        Book {
+            buf: p.book(),
+            dir: p.dir(),
+            mask: 0xffff,
+        }
+    }
+
+    /// The book of p read from buf, `p.book()` or a copy of it, which tests place against guard
+    /// pages.
+    pub(crate) fn at(p: &'a Phrases, buf: &'a [u8]) -> Self {
+        assert_eq!(buf.len(), p.book().len());
+        Book {
+            buf,
+            ..Book::new(p)
+        }
+    }
+
+    /// Returns the offset and length of entry e.
+    #[inline(always)]
+    pub(super) fn entry(&self, e: usize) -> (usize, usize) {
+        let v = self.dir[e & self.mask] as usize;
+        (v & 0xffffff, v >> 24)
+    }
+}
+
+/// The end that lets the entry loops run every operation (Go `simdUnlimited`), far past any
+/// block. [`Chunk::run_ent`] passes it only for operations that end [`SLACK`] bytes before dst.
+pub(super) const UNLIMITED: usize = usize::MAX >> 2;
 
 /// How the x86 exec loops handle escaped lengths (Go's generator parameter `simdEsc`): they
 /// branch out of the loop for each escape (Go `simdEscBranch`).
@@ -257,6 +322,77 @@ pub(super) type ExecFlatRawFn = unsafe fn(
     pos: usize,
     st: &mut [usize; 4],
 );
+
+/// The signature of the AVX2 and NEON entry loops (Go `simdEntSig`): `exec_ent_avx2` and
+/// friends, `exec_reloc_avx2` and friends, and their NEON counterparts. They run up to n
+/// operations of a chunk from the stream positions at tok, ll, offc and esc and from bit pos of
+/// raw, and return how many they ran: they stop before an operation that could write at
+/// position end or later. dst is the output, which starts at position cl: with the content in
+/// place, cl is its size and cont holds it, with [`PAD`] readable bytes after it, which the
+/// relocating loops read; the others have cl 0 and don't use cont. Entries are those of book,
+/// dir and mask (see [`Book`]).
+///
+/// # Safety
+///
+/// The CPU has the features of the loop's tier; the pointers come from dst, lits, the streams of
+/// a [`Chunk`] and a [`Book`], and keep the [memory rules](self) of the entry loops for these
+/// operations: their writes stay below position end, or with an end past dst, the operations
+/// end [`SLACK`] bytes before it.
+pub(super) type EntFn = unsafe fn(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+    end: usize,
+    cont: *const u8,
+    cl: usize,
+) -> usize;
+
+/// [`EntFn`] of the AVX-512 entry loops, Go's `simdExecEntAVX512` and friends, which have no
+/// relocating variants: `nraw` is the readable size of raw from its start, and the output starts
+/// at position 0.
+///
+/// # Safety
+///
+/// As for [`EntFn`].
+pub(super) type EntRawFn = unsafe fn(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    nraw: usize,
+    esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+    end: usize,
+) -> usize;
+
+/// The entry stats of a vector tier over all of `b` (Go `simdEntStatsAVX2` and friends): the
+/// summed match length codes, twice the operations with literals, the repeats, the escaped
+/// matches, the entries (tokens from 136 on) and their summed codes, and whether every token is
+/// at most 199 and no entry has bit 0. Lengths as for [`TokStatsFn`].
+///
+/// # Safety
+///
+/// As for [`TokStatsFn`].
+#[allow(dead_code, reason = "the signature of the vector tiers")]
+pub(super) type EntStatsFn =
+    unsafe fn(b: &[u8]) -> (usize, usize, usize, usize, usize, usize, bool);
 
 /// The token stats of a vector tier over all of `b` (Go `simdTokStatsAVX2` and friends):
 /// the summed match length codes, the operations with literals, the repeats and the escaped
@@ -583,6 +719,212 @@ impl Tier {
             }
             Tier::NeonBatch | Tier::Neon | Tier::Go => (0, 0, true),
         }
+    }
+
+    /// Returns the statistics of a prefix of tok, the tokens of a chunk of a block of type 4,
+    /// and its length (Go `simdEntStatsAsm`). See `ent_stats`. The counts are only meaningful
+    /// if ok.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn ent_stats_asm(
+        self,
+        _tok: &[u8],
+    ) -> (usize, usize, usize, usize, usize, usize, usize, bool) {
+        let s: Option<(usize, (usize, usize, usize, usize, usize, usize, bool))> = match self {
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Tier::Avx512 | Tier::Avx512Esc if self.usable() && !_tok.is_empty() => {
+                // SAFETY: the guard checked the CPU features.
+                Some((_tok.len(), unsafe {
+                    super::exec_avx512::ent_stats_avx512(_tok)
+                }))
+            }
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Tier::Avx2 if self.usable() && _tok.len() >= 32 => {
+                let n = _tok.len() & !31;
+                // SAFETY: the guard checked the CPU features, AVX2 and BMI2.
+                Some((n, unsafe { super::exec_avx2::ent_stats_avx2(&_tok[..n]) }))
+            }
+            _ => None,
+        };
+        let Some((n, (codes, lit, rep, esc, ent, entc, ok))) = s else {
+            return (0, 0, 0, 0, 0, 0, 0, true);
+        };
+        if !ok {
+            // Entries with bit 0 count as repeats too, so n - rep - ent can be negative.
+            return (0, 0, 0, 0, 0, 0, n, false);
+        }
+        (
+            codes - entc,
+            lit >> 1,
+            n - rep - ent,
+            esc,
+            ent,
+            entc - 34 * ent,
+            n,
+            ok,
+        )
+    }
+
+    /// Runs operations k to n of c from stream positions cur with the entry loops of the tier,
+    /// and returns where they stopped: before an operation that could write at position end or
+    /// later (Go `simdEntAsm`). They run none on the Go tier. AVX-512 has entry loops for
+    /// contiguous blocks only, and runs the AVX2 loops with the content in place, as Go does.
+    /// See [`exec_ent`].
+    ///
+    /// # Safety
+    ///
+    /// The CPU has the tier's features, c's counts are at least what its tokens read (as the
+    /// stats count them), cur are the stream positions after its first k operations, and the
+    /// operations keep the memory rules of the entry loops (see the [module docs](self)): lits
+    /// is readable [`SLACK`] bytes past their literals, and their writes stay below position end,
+    /// or with an end past dst, they end [`SLACK`] bytes before it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn exec_ent_asm(
+        self,
+        dst: &mut [u8],
+        cx: &Ctx,
+        lits: &[u8],
+        c: &Chunk,
+        k: usize,
+        n: usize,
+        cur: [usize; 4],
+        end: usize,
+        st: &mut [usize; 4],
+    ) -> usize {
+        if k >= n {
+            return k;
+        }
+        let _ = (&dst, cx, lits, c, cur, end, &st);
+        match self {
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => {
+                use super::exec_avx2::*;
+                let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {
+                    (true, true, true) => exec_reloc_flat_delta_avx2,
+                    (true, true, false) => exec_reloc_flat_avx2,
+                    (true, false, true) => exec_reloc_delta_avx2,
+                    (true, false, false) => exec_reloc_avx2,
+                    (false, true, true) => exec_ent_flat_delta_avx2,
+                    (false, true, false) => exec_ent_flat_avx2,
+                    (false, false, true) => exec_ent_delta_avx2,
+                    (false, false, false) => exec_ent_avx2,
+                };
+                // SAFETY: as above. AVX-512 CPUs have AVX2 and BMI2.
+                k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
+            }
+            _ => k,
+        }
+    }
+}
+
+/// Checks what [`Tier::exec_ent_asm`] passes to an entry loop and can check, and returns the
+/// book the loop reads: that of cx, or [`Book::EMPTY`] for blocks of type 2.
+#[allow(clippy::too_many_arguments, dead_code)]
+fn ent_check<'a>(
+    dst: &[u8],
+    cx: &Ctx<'a>,
+    lits: &[u8],
+    c: &Chunk,
+    k: usize,
+    n: usize,
+    cur: [usize; 4],
+    st: &[usize; 4],
+) -> Book<'a> {
+    let o = cx.o();
+    assert!(k < n && n <= c.n_tok && c.readable() && st[1] <= lits.len());
+    assert!(cur[0] <= c.n_ll && cur[1] <= c.n_off && cur[2] <= c.n_esc && cur[3] <= c.bits);
+    // The loops start at position 1 or later, and with the content in place, after it.
+    assert!(st[0] > 0 && st[0] >= o && st[0] - o <= dst.len());
+    assert!(cx.cont.is_none_or(|b| o > 0 && b.len() >= o + PAD));
+    let b = cx.book.unwrap_or(Book::EMPTY);
+    debug_assert!(b.dir.len() == b.mask + 1 && b.buf.len() >= PAD);
+    b
+}
+
+/// Runs the AVX2 or NEON entry loop f on operations k to n of c, as [`Tier::exec_ent_asm`]
+/// does, and returns how many it ran.
+///
+/// # Safety
+///
+/// As for [`Tier::exec_ent_asm`], with the CPU features of f's tier.
+#[allow(clippy::too_many_arguments, dead_code)]
+unsafe fn exec_ent_vec(
+    f: EntFn,
+    dst: &mut [u8],
+    cx: &Ctx,
+    lits: &[u8],
+    c: &Chunk,
+    k: usize,
+    n: usize,
+    cur: [usize; 4],
+    end: usize,
+    st: &mut [usize; 4],
+) -> usize {
+    let b = ent_check(dst, cx, lits, c, k, n, cur, st);
+    let cont = cx.cont.unwrap_or_default();
+    // SAFETY: the pointers cover their slices, which keep the memory rules: the streams are
+    // checked above against c's counts, the book and the content against their padding, and
+    // the counts, end, dst and lits are the caller's (see # Safety).
+    unsafe {
+        f(
+            dst.as_mut_ptr(),
+            lits.as_ptr(),
+            c.tok[k..].as_ptr(),
+            c.ll[cur[0]..].as_ptr(),
+            c.offc[cur[1]..].as_ptr(),
+            c.raw.as_ptr(),
+            c.esc[cur[2]..].as_ptr(),
+            n - k,
+            cur[3],
+            st,
+            b.buf.as_ptr(),
+            b.dir.as_ptr(),
+            b.mask,
+            end,
+            cont.as_ptr(),
+            cx.o(),
+        )
+    }
+}
+
+/// [`exec_ent_vec`] for the AVX-512 entry loops, which have no relocating variants.
+///
+/// # Safety
+///
+/// As for [`exec_ent_vec`]; the content is not in place.
+#[allow(clippy::too_many_arguments, dead_code)]
+unsafe fn exec_ent_raw_vec(
+    f: EntRawFn,
+    dst: &mut [u8],
+    cx: &Ctx,
+    lits: &[u8],
+    c: &Chunk,
+    k: usize,
+    n: usize,
+    cur: [usize; 4],
+    end: usize,
+    st: &mut [usize; 4],
+) -> usize {
+    let b = ent_check(dst, cx, lits, c, k, n, cur, st);
+    assert!(cx.cont.is_none());
+    // SAFETY: as in exec_ent_vec.
+    unsafe {
+        f(
+            dst.as_mut_ptr(),
+            lits.as_ptr(),
+            c.tok[k..].as_ptr(),
+            c.ll[cur[0]..].as_ptr(),
+            c.offc[cur[1]..].as_ptr(),
+            c.raw.as_ptr(),
+            c.raw.len(),
+            c.esc[cur[2]..].as_ptr(),
+            n - k,
+            cur[3],
+            st,
+            b.buf.as_ptr(),
+            b.dir.as_ptr(),
+            b.mask,
+            end,
+        )
     }
 }
 
@@ -971,7 +1313,8 @@ pub(super) fn exec_exact(
 }
 
 /// The output of a block (Go `simdWin`): position p is `dst[p - o]`. With the content in place,
-/// o is its size, and the positions before o are in cont. Otherwise cont is empty and o 0.
+/// o is its size, and the positions before o are in cont, which holds [`PAD`] bytes after them.
+/// Otherwise cont is empty and o 0.
 struct Win<'a> {
     dst: &'a mut [u8],
     cont: &'a [u8],
@@ -999,7 +1342,7 @@ impl Win<'_> {
         }
         let mut v = [0u8; 32];
         let n = self.o - p;
-        v[..n].copy_from_slice(&self.cont[p..]);
+        v[..n].copy_from_slice(&self.cont[p..self.o]);
         v[n..].copy_from_slice(&self.dst[..32 - n]);
         v
     }
@@ -1023,32 +1366,44 @@ impl Win<'_> {
     }
 }
 
-/// Runs the operations of c in a block of type 4, with the entries of book (`SPEC_DICT.md` 2.4),
-/// or in a block whose content cont stays in place: dst then holds the output from position
-/// `cont.len()` on (Go `simdExecEnt`). Otherwise cont is empty, and dst holds all positions.
+/// Runs operations k to n of c from stream positions cur, and returns where it stopped and the
+/// stream positions there (Go `simdExecEnt`). It stops before an operation that starts at
+/// position stop or later. It runs the chunks of blocks of type 4, with the entries of
+/// `cx.book` (`SPEC_DICT.md` 2.4), and the chunks of blocks whose content `cx.cont` stays in
+/// place: dst then holds the output from position `cx.base` on. Otherwise dst holds all
+/// positions.
 ///
 /// The lengths of entries are only known as they run, so it flags an operation that would end
 /// past dst. Operations that start far enough from the end copy 32 bytes at a time, and entries
-/// 64, from `book.book()`, which has 64 readable bytes after each entry; the others copy exactly.
+/// 64, from the book, which has 64 readable bytes after each entry; the others copy exactly.
 /// It writes nothing past dst, and nothing before the position.
 ///
 /// Without content, operations without output can start at position 0, and the 64-byte stores
 /// of an empty entry overwrite position 0. Those at position 0 need no 0 there: their delta
 /// references (r = 0) are 0, and a match there is an error.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_ent(
     dst: &mut [u8],
-    cont: &[u8],
+    cx: &Ctx,
     lits: &[u8],
     c: &Chunk,
-    book: Option<&Phrases>,
+    mut k: usize,
+    n: usize,
+    cur: [usize; 4],
+    stop: usize,
     st: &mut [usize; 4],
-) {
-    let o = cont.len();
+) -> (usize, [usize; 4]) {
+    let o = cx.o();
     let end = o + dst.len();
-    let w = Win { dst, cont, o };
+    let w = Win {
+        dst,
+        cont: cx.cont.unwrap_or_default(),
+        o,
+    };
     let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
-    let (mut li, mut oi, mut gi, mut pos) = (0, 0, 0, 0);
-    for &t in &c.tok[..c.n_tok] {
+    let [mut li, mut oi, mut gi, mut pos] = cur;
+    while k < n && d < stop {
+        let t = c.tok[k];
         // Literals and a match of up to MAX_LONG bytes each, rounded up to 32.
         let fast = d + 2 * MAX_LONG + SLACK <= end;
         let mut ll = 0;
@@ -1093,11 +1448,13 @@ pub(super) fn exec_ent(
         if ml > MAX_LEN + 1 {
             // An entry: the raw bits of its number, and no offset or escape. The repeat offset
             // stays.
-            let book = book.expect("only the stats of type 4 blocks pass entry tokens");
+            let book = cx
+                .book
+                .expect("only the stats of type 4 blocks pass entry tokens");
             let nb = ml - 34;
-            let e = book.dir()[(1 << nb) - 1 + raw_bits(c.raw, pos, nb)] as usize;
+            let (from, m) = book.entry((1 << nb) - 1 + raw_bits(c.raw, pos, nb));
             pos += nb;
-            let (from, m, buf) = (e & 0xffffff, e >> 24, book.book());
+            let buf = book.buf;
             if fast {
                 store256(w.dst, d - o, load256(buf, from));
                 store256(w.dst, d - o + 32, load256(buf, from + 32));
@@ -1109,6 +1466,7 @@ pub(super) fn exec_ent(
                 w.dst[d - o..d - o + m].copy_from_slice(&buf[from..from + m]);
             }
             d += m;
+            k += 1;
             continue;
         }
         if t & 1 == 0 {
@@ -1149,6 +1507,8 @@ pub(super) fn exec_ent(
             break;
         }
         d += ml;
+        k += 1;
     }
     st[..3].copy_from_slice(&[d, l, last]);
+    (k, [li, oi, gi, pos])
 }

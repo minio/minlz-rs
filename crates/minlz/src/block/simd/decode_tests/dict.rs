@@ -26,10 +26,12 @@ use super::fuzz::mutate;
 use super::*;
 use crate::block::dict_tests::reference_decode;
 use crate::block::format::get_uvarint;
-use crate::block::simd::decode::{Chunk, FORCE_PLACE, decode_simd_dict, ent_stats, off_stats};
-use crate::block::simd::exec::{Tier, exec_ent, simd_tiers};
-use crate::block::simd::{PAD, simd_header_of};
-use crate::dict::{Dict, DictTables};
+use crate::block::simd::decode::{
+    Chunk, Ctx, FORCE_PLACE, decode_simd_dict, decode_simd_dict_at, ent_stats, off_stats,
+};
+use crate::block::simd::exec::{Book, Tier, exec_ent, simd_tiers};
+use crate::block::simd::{MAX_LONG, PAD, simd_header_of};
+use crate::dict::{Dict, DictTables, MAX_DICT_CONTENT_SIZE, PAD as DICT_PAD};
 use crate::guard::Buffer;
 use crate::pivco::kernel::Tier as PivcoTier;
 use crate::{Error, Level, xxh3};
@@ -219,6 +221,51 @@ fn guarded<'g>(g: &'g mut Buffer, b: &[u8]) -> &'g [u8] {
     s
 }
 
+/// Copies of the content of a dictionary with its padding, and of its phrase book, against guard
+/// pages, for [`decode_simd_dict_at`] (Go `testDictAt`): the content against the page after it
+/// if after, else against the one before, and the phrase book against the page after it. The
+/// padding after both holds junk, which the loops may read but must not use.
+struct DictAt {
+    cont: Buffer,
+    book: Buffer,
+    cl: usize,
+    nb: Option<usize>,
+    after: bool,
+}
+
+impl DictAt {
+    fn new(d: &Dict, after: bool, seed: u64) -> DictAt {
+        let cp = d.content().padded();
+        let cl = d.content_size();
+        let mut cont = Buffer::new(cp.len()).unwrap();
+        let c = cont.slice(cp.len(), after);
+        c[..cl].copy_from_slice(&cp[..cl]);
+        junk(&mut c[cl..], seed);
+        let bp = d.phrases().map_or(&[][..], |p| p.book());
+        let mut book = Buffer::new(bp.len()).unwrap();
+        let nb = d.phrases().map(|_| bp.len());
+        if let Some(n) = nb {
+            let b = book.slice(n, true);
+            b[..n - DICT_PAD].copy_from_slice(&bp[..n - DICT_PAD]);
+            junk(&mut b[n - DICT_PAD..], seed + 1);
+        }
+        DictAt {
+            cont,
+            book,
+            cl,
+            nb,
+            after,
+        }
+    }
+
+    /// Returns the content with its padding, and the phrase book with its padding.
+    fn get(&mut self) -> (&[u8], Option<&[u8]>) {
+        let c = self.cont.slice(self.cl + DICT_PAD, self.after);
+        let b = self.nb.map(|n| &*self.book.slice(n, true));
+        (c, b)
+    }
+}
+
 #[track_caller]
 fn check_output(got: &[u8], want: &[u8], what: &str) {
     if let Some(i) = got.iter().zip(want).position(|(g, w)| g != w) {
@@ -228,9 +275,9 @@ fn check_output(got: &[u8], want: &[u8], what: &str) {
 }
 
 /// Decodes block with d in place and after the content: with `Dict::append_decoded`, and with
-/// `decode_simd_dict` and the hash into a dst that ends at an inaccessible page, from a copy of
-/// the block that ends at one. Checks the output, the hash and that the content stays (Go
-/// `testDictDecode`).
+/// `decode_simd_dict_at` and the hash into a dst that ends at an inaccessible page, from a copy
+/// of the block that ends at one, and with the content and phrase book against guard pages.
+/// Checks the output, the hash and that the content stays (Go `testDictDecode`).
 #[track_caller]
 fn test_dict_decode(name: &str, d: &Dict, block: &[u8], want: &[u8]) {
     let (v, n) = get_uvarint(&block[1..]).unwrap();
@@ -238,6 +285,8 @@ fn test_dict_decode(name: &str, d: &Dict, block: &[u8], want: &[u8]) {
     let mut sg = Buffer::new(block.len()).unwrap();
     let src = guarded(&mut sg, &block[1 + n..]);
     let cont = d.content().bytes();
+    let mut da = DictAt::new(d, block.len() & 1 == 0, block.len() as u64);
+    let (gc, gb) = da.get();
     for in_place in [false, true] {
         let what = format!("{name}, in place {in_place}");
         FORCE_PLACE.set(Some(in_place));
@@ -252,7 +301,7 @@ fn test_dict_decode(name: &str, d: &Dict, block: &[u8], want: &[u8]) {
         let dst = dg.slice(at + want.len(), true);
         dst[..at].copy_from_slice(&cont[..at]);
         dst[at..].fill(0xfe);
-        let h = decode_simd_dict(dst, src, d, phrases, in_place, true)
+        let h = decode_simd_dict_at(dst, src, d, phrases, in_place, true, gc, gb)
             .unwrap_or_else(|e| panic!("{what}: decode_simd_dict: {e}"));
         assert!(dst[..at] == cont[..at], "{what}: content changed");
         check_output(&dst[at..], want, &what);
@@ -547,26 +596,305 @@ fn simd_ent_stats() {
             cases.push(tok);
         }
     }
-    for (i, tok) in cases.iter().enumerate() {
-        let (out, n_lit, n_off, n_esc, n_ent, bits, ok) = ent_stats(tok);
-        let (w, wok) = want(tok);
-        assert_eq!(ok, wok, "case {i} ({} tokens)", tok.len());
-        if ok {
-            assert_eq!(
-                [out, n_lit, n_off, n_esc, n_ent, bits],
-                w,
-                "case {i} ({} tokens)",
-                tok.len()
-            );
+    // Go's simdTiers: the stats of each tier.
+    for tier in Tier::tiers() {
+        for (i, tok) in cases.iter().enumerate() {
+            let (out, n_lit, n_off, n_esc, n_ent, bits, ok) = ent_stats(tier, tok);
+            let (w, wok) = want(tok);
+            let what = format!("{tier:?} case {i} ({} tokens)", tok.len());
+            assert_eq!(ok, wok, "{what}");
+            if ok {
+                assert_eq!([out, n_lit, n_off, n_esc, n_ent, bits], w, "{what}");
+            }
         }
     }
 }
 
+/// Fills b with junk from seed (Go `testJunk`).
+fn junk(b: &mut [u8], seed: u64) {
+    Rng(seed ^ 0x6a756e6b).read(b);
+}
+
+/// A context for [`Chunk::run_ent`] and [`exec_ent`] after a content of cl bytes, with the first
+/// repeat offset rep, the content in place in cont (with its padding) if given, and book.
+fn ent_ctx<'a>(cl: usize, rep: usize, cont: Option<&'a [u8]>, book: Option<Book<'a>>) -> Ctx<'a> {
+    Ctx {
+        dict: true,
+        base: cl,
+        rep,
+        cont,
+        tabs: None,
+        book,
+    }
+}
+
+/// A random chunk of a block with a dictionary, for [`simd_exec_ent_random`] (Go
+/// `simdTestEntChunk`): its streams, the output position after it, its output without entries
+/// and its entries.
+#[derive(Default)]
+struct EntChunk {
+    s: [Vec<u8>; 5],
+    d: usize,
+    out: usize,
+    n_ent: usize,
+}
+
+/// Returns a random chunk that starts at position d0 with repeat offset last, in a block whose
+/// content has cl bytes (Go `simdTestEntOps`). With ents, it copies entries of book. Its offsets
+/// favour the content, its end, clamping and overlaps, and its operations are valid, but with
+/// bad, which may add matches of more than 32 bytes at offsets below 32.
+#[allow(clippy::too_many_arguments)]
+fn test_ent_ops(
+    rng: &mut Rng,
+    d0: usize,
+    mut last: usize,
+    cl: usize,
+    book: &Book,
+    ents: bool,
+    flat: bool,
+    bad: bool,
+) -> EntChunk {
+    let mut r = EntChunk::default();
+    let mut d = d0;
+    let (mut acc, mut nacc) = (0u64, 0);
+    let mut add_raw = |s: &mut Vec<u8>, v: u64, n: usize| {
+        acc |= v << nacc;
+        nacc += n;
+        while nacc >= 8 {
+            s.push(acc as u8);
+            acc >>= 8;
+            nacc -= 8;
+        }
+    };
+    let esc_len = |rng: &mut Rng, esc: &mut Vec<u8>| {
+        let e = if rng.intn(3) == 0 {
+            rng.intn(8)
+        } else {
+            rng.intn(256)
+        };
+        esc.push(e as u8);
+        MAX_LEN + 1 + e
+    };
+    let [tok, ll, offc, esc, raw] = &mut r.s;
+    // Few operations put more of them near the end of the output.
+    let nops = [8, 40, 200][rng.intn(3)];
+    for _ in 0..1 + rng.intn(nops) {
+        let mut t = 0u8;
+        if rng.intn(3) > 0 {
+            t |= 2;
+            let mut l = 1 + rng.intn(MAX_LEN + 1);
+            if rng.intn(6) == 0 {
+                l = MAX_LEN + 1;
+            }
+            ll.push(l as u8);
+            if l > MAX_LEN {
+                l = esc_len(rng, esc);
+            }
+            d += l;
+            r.out += l;
+        }
+        if ents && rng.intn(3) == 0 {
+            let n = if rng.intn(2) == 0 {
+                rng.intn(9)
+            } else {
+                rng.intn(16)
+            };
+            let v = rng.intn(1 << n);
+            add_raw(raw, v as u64, n);
+            t |= ((34 + n) << 2) as u8;
+            d += book.entry((1 << n) - 1 + v).1;
+            r.n_ent += 1;
+            tok.push(t);
+            continue;
+        }
+        if rng.intn(4) > 0 {
+            let off = match rng.intn(7) {
+                0 => 1 + rng.intn(40),
+                // Around the smallest offset of long matches.
+                5 => MAX_LEN - 2 + rng.intn(4),
+                // Near the end of the content.
+                1 => (d + 1 + rng.intn(70)).saturating_sub(cl),
+                // Anywhere in the content, or clamped.
+                2 => (d + 1 + rng.intn(cl + 40)).saturating_sub(cl),
+                3 => {
+                    let b = rng.intn(24);
+                    1 + rng.intn(1 << b)
+                }
+                _ => 1 + rng.intn(d.max(1)),
+            }
+            .clamp(1, (1 << 24) - 1);
+            let (sym, v, n) = test_offset(off);
+            offc.push(sym);
+            add_raw(raw, v, n);
+            last = off;
+        } else {
+            t |= 1;
+        }
+        let mut ml = if rng.intn(6) == 0 {
+            MAX_LEN + 1
+        } else {
+            rng.intn(MAX_LEN + 2)
+        };
+        let rr = if flat {
+            last.max(ml.min(MAX_LEN)).min(d)
+        } else {
+            last.min(d)
+        };
+        if ml > MAX_LEN && rr < MAX_LEN && !(bad && rng.intn(8) == 0) {
+            ml = MAX_LEN;
+        }
+        if rr == 0 {
+            ml = 0;
+        }
+        t |= (ml << 2) as u8;
+        if ml > MAX_LEN {
+            ml = esc_len(rng, esc);
+        }
+        d += ml;
+        r.out += ml;
+        tok.push(t);
+    }
+    if nacc > 0 {
+        raw.push(acc as u8);
+    }
+    r.d = d;
+    r
+}
+
+/// Compares [`Chunk::run_ent`], which runs the entry loops of the tier for chunks with entries
+/// and for blocks whose content stays in place, with [`exec_ent`] on random chunks: entries of
+/// every length and number, and matches and delta references that reach the content, its end and
+/// before it, up to the end of the output or with room after it (Go `TestSIMDExecEntRandom`).
+/// The output, the content and the phrase book are against guard pages, and the bytes after the
+/// content and the phrase book that the loops may read hold junk.
+#[test]
+#[cfg_attr(miri, ignore = "thousands of chunks")]
+fn simd_exec_ent_random() {
+    let mut rng = Rng(10);
+    let entries = test_dict_entries(&mut rng, 300);
+    let (d, _) = test_simd_dict(b"", None, None, Some(&entries));
+    let ph = d.phrases().unwrap();
+    const MAX_OUT: usize = 200 * 2 * (MAX_LONG + 64);
+    let mut dst_g = Buffer::new(MAX_DICT_CONTENT_SIZE + MAX_OUT).unwrap();
+    let mut cont_g = Buffer::new(MAX_DICT_CONTENT_SIZE + DICT_PAD).unwrap();
+    let mut book_g = Buffer::new(ph.book().len()).unwrap();
+    let bk = book_g.slice(ph.book().len(), true);
+    let nb = ph.book().len() - DICT_PAD;
+    bk[..nb].copy_from_slice(&ph.book()[..nb]);
+    junk(&mut bk[nb..], 1);
+    let book = Book::at(ph, bk);
+    let mut lits = vec![0u8; 200 * MAX_LONG + PAD];
+    let pad = |b: &[u8]| [b, &[0; PAD]].concat();
+    let cases = if cfg!(debug_assertions) { 3000 } else { 6000 };
+    for tier in Tier::tiers() {
+        // The chunks the entry loops run operations of, with the content copied and in place:
+        // on AVX-512, only the first take the AVX-512 loops.
+        let mut ran = [0; 2];
+        for i in 0..cases {
+            let in_place = i & 1 == 1;
+            let sizes = [0, 1, 5, 31, 32, 33, 64, 100, 1000, 5000, 70000];
+            let mut cl = *sizes
+                .get(rng.intn(sizes.len() + 1))
+                .unwrap_or(&MAX_DICT_CONTENT_SIZE);
+            if in_place && cl == 0 {
+                cl = 1 + rng.intn(100);
+            }
+            let ents = !in_place || i & 2 != 0;
+            let last = 1 + rng.intn(cl.max(1));
+            let (flat, bad) = (i % 5 == 2, i % 7 == 3);
+            let r = test_ent_ops(&mut rng, cl, last, cl, &book, ents, flat, bad);
+            let [tok, ll, offc, esc, raw] = &r.s;
+            let (ptok, pll, poff, pesc, praw) = (
+                pad(tok),
+                pad(ll),
+                pad(offc),
+                pad(esc),
+                [&raw[..], &[0; 8]].concat(),
+            );
+            let c = Chunk {
+                tok: &ptok,
+                ll: &pll,
+                offc: &poff,
+                esc: &pesc,
+                raw: &praw,
+                n_tok: tok.len(),
+                n_ll: ll.len(),
+                n_off: offc.len(),
+                n_esc: esc.len(),
+                bits: off_stats(Tier::Go, offc).0 + ent_stats(Tier::Go, tok).5,
+                delta: i % 3 != 0,
+                flat,
+            };
+            rng.read(&mut lits);
+            // The output ends at the end of the chunk, later, or before it but after its output
+            // without entries, which the decoder checks before it runs the chunk.
+            let mut size = r.d - cl;
+            match i % 4 {
+                2 => size += rng.intn(300),
+                3 => size = r.out + rng.intn((size - r.out).max(1)),
+                _ => {}
+            }
+            let size = size.max(1);
+            let content = test_dict_content(&mut rng, cl);
+            let (cont, at) = if in_place {
+                let cb = cont_g.slice(cl + DICT_PAD, i & 4 == 0);
+                cb[..cl].copy_from_slice(&content);
+                junk(&mut cb[cl..], i as u64);
+                (Some(&*cb), 0)
+            } else {
+                (None, cl)
+            };
+            let bk = ents.then_some(book);
+            let cx = ent_ctx(cl, last, cont, bk);
+            let dst = dst_g.slice(at + size, true);
+            dst[..at].copy_from_slice(&content[..at]);
+            junk(&mut dst[at..], i as u64);
+            let mut want = dst.to_vec();
+            let st0 = [cl, 0, last, 0];
+            let (mut sw, mut sg) = (st0, st0);
+            exec_ent(
+                &mut want,
+                &cx,
+                &lits,
+                &c,
+                0,
+                c.n_tok,
+                [0; 4],
+                usize::MAX,
+                &mut sw,
+            );
+            // SAFETY: the tier comes from Tier::tiers, the counts are those of the streams, and
+            // lits holds PAD bytes after any literals the chunk uses.
+            if unsafe { c.run_ent(tier, dst, &cx, &lits, r.out, r.n_ent, &mut sg) } > 0 {
+                ran[i & 1] += 1;
+            }
+            let what = format!(
+                "{tier:?} case {i} (in place {in_place}, content {cl}, delta {}, flat {flat}, {} operations)",
+                c.delta, c.n_tok
+            );
+            assert_eq!(sw[3] != 0, sg[3] != 0, "{what}: error {sg:?}, want {sw:?}");
+            // The loops may write past the operations.
+            let e = sw[0] - cl + at;
+            if sw[3] == 0 {
+                assert_eq!(sg, sw, "{what}: state");
+                check_output(&dst[..e], &want[..e], &what);
+            }
+        }
+        assert!(
+            tier == Tier::Go || ran[0] > 0 && ran[1] > 0,
+            "{tier:?}: the entry loops ran operations of {} chunks with the content copied and {} in place",
+            ran[0],
+            ran[1]
+        );
+    }
+}
+
 /// Moves the end of the output over the last operations of chunks with entries, which end with
-/// long literals and long matches, so the exact ends of the copies meet each of them. With the
-/// content in place, the last matches also reach the content. Go's `TestSIMDExecEntTail`, which
-/// compares the vector loops with the Go loop; here both layouts run the Go loop, which must
-/// agree with each other and with the operations as specified.
+/// long literals and long matches, so the limits of the entry loops and the exact ends of their
+/// copies meet each of them. With the content in place, the last matches also reach the
+/// content (Go `TestSIMDExecEntTail`). Every tier's [`Chunk::run_ent`] must agree with
+/// [`exec_ent`], which must agree with itself in both layouts and with the operations as
+/// specified.
 #[test]
 #[cfg_attr(miri, ignore = "thousands of chunk runs")]
 fn simd_exec_ent_tail() {
@@ -575,7 +903,8 @@ fn simd_exec_ent_tail() {
     const CL: usize = 5000;
     let content = test_dict_content(&mut rng, CL);
     let (d, td) = test_simd_dict(&content, None, None, Some(&entries));
-    let book = d.phrases().unwrap();
+    let book = Book::new(d.phrases().unwrap());
+    let tiers = Tier::tiers();
     let mut lits = vec![0; 1 << 16];
     rng.read(&mut lits);
     let pad = |b: &[u8]| [b, &[0; PAD]].concat();
@@ -598,11 +927,12 @@ fn simd_exec_ent_tail() {
         let v = test_values(&ops);
         let (tok, ll, offc, esc) = (pad(&v[TOK]), pad(&v[LL]), pad(&v[OFFC]), pad(&v[ESC]));
         let raw = pad(&v[4]);
-        let (mut out, mut size) = (0, 0);
+        let (mut out, mut size, mut n_ent) = (0, 0, 0);
         for o in &ops {
             out += o.ll;
             if o.ent > 0 {
                 size += entries[o.ent - 1].len();
+                n_ent += 1;
             } else {
                 out += o.ml;
             }
@@ -620,7 +950,7 @@ fn simd_exec_ent_tail() {
                 n_ll: v[LL].len(),
                 n_off: v[OFFC].len(),
                 n_esc: v[ESC].len(),
-                bits: off_stats(Tier::Go, &v[OFFC]).0,
+                bits: off_stats(Tier::Go, &v[OFFC]).0 + ent_stats(Tier::Go, &v[TOK]).5,
                 delta,
                 flat,
             };
@@ -630,18 +960,44 @@ fn simd_exec_ent_tail() {
                 let mut first = None;
                 for in_place in [false, true] {
                     let at = if in_place { 0 } else { CL };
-                    let dst = g.slice(at + n, true);
-                    dst[..at].copy_from_slice(&content[..at]);
-                    dst[at..].fill(0);
+                    let cont = in_place.then(|| d.content().padded());
+                    let cx = ent_ctx(CL, 1, cont, Some(book));
+                    let mut dw = vec![0; at + n];
+                    dw[..at].copy_from_slice(&content[..at]);
                     let mut st = [CL, 0, 1, 0];
-                    let cont: &[u8] = if in_place { &content } else { &[] };
-                    exec_ent(dst, cont, &lits, &c, Some(book), &mut st);
+                    exec_ent(
+                        &mut dw,
+                        &cx,
+                        &lits,
+                        &c,
+                        0,
+                        c.n_tok,
+                        [0; 4],
+                        usize::MAX,
+                        &mut st,
+                    );
                     assert_eq!(st[3] == 0, n >= size, "{what}, in place {in_place}: error");
+                    for &tier in &tiers {
+                        // Writes past the output fault.
+                        let dst = g.slice(at + n, true);
+                        dst[..at].copy_from_slice(&content[..at]);
+                        dst[at..].fill(0);
+                        let mut sg = [CL, 0, 1, 0];
+                        // SAFETY: the tier comes from Tier::tiers, the counts are those of the
+                        // streams, and lits holds the literals of the chunk and more.
+                        unsafe { c.run_ent(tier, dst, &cx, &lits, out, n_ent, &mut sg) };
+                        let w = format!("{what}, in place {in_place}, {tier:?}");
+                        assert_eq!(sg[3] != 0, st[3] != 0, "{w}: error {sg:?}");
+                        if st[3] == 0 {
+                            assert_eq!(sg, st, "{w}: state");
+                            check_output(&dst[..at + size], &dw[..at + size], &w);
+                        }
+                    }
                     if st[3] != 0 {
                         continue;
                     }
                     assert_eq!(st[0], CL + size, "{what}, in place {in_place}: end");
-                    let got = dst[at..at + size].to_vec();
+                    let got = dw[at..at + size].to_vec();
                     if let Some(w) = &want {
                         check_output(&got, &w[..size], &format!("{what}, in place {in_place}"));
                     }
@@ -1525,7 +1881,8 @@ const MAX_N: usize = 1 << 20;
 /// Decodes body with d and a valid header of type 2, or 4 if typ is odd, and a decoded size of
 /// `body.len()` plus the 64 bytes the format requires plus extra, in place and after the
 /// content, on every tier (Go `FuzzDictDecodeSIMD`): with `Dict::decode`, and with
-/// `decode_simd_dict` into a dst against a guard page. All must agree, and keep the content.
+/// `decode_simd_dict_at` into a dst against a guard page, with the content and the phrase book
+/// against guard pages too. All must agree, and keep the content.
 fn fuzz_dict_decode_simd(d: &Dict, typ: u8, extra: u32, body: &[u8]) {
     let n = body.len() + 4 + MIN_SAVING + extra as usize;
     if body.is_empty() || n > MAX_N {
@@ -1540,6 +1897,10 @@ fn fuzz_dict_decode_simd(d: &Dict, typ: u8, extra: u32, body: &[u8]) {
     let mut sg = Buffer::new(src.len()).unwrap();
     let src = guarded(&mut sg, &src);
     let cont = d.content().bytes();
+    // Against the guard page after the content, reads past its padding fault, and against the
+    // one before, reads before it.
+    let mut da = DictAt::new(d, body.len() & 2 == 0, extra as u64);
+    let (gc, gb) = da.get();
     let mut want: Option<Option<Vec<u8>>> = None;
     for in_place in [false, true] {
         let at = if in_place { 0 } else { cont.len() };
@@ -1560,7 +1921,8 @@ fn fuzz_dict_decode_simd(d: &Dict, typ: u8, extra: u32, body: &[u8]) {
             FORCE_PLACE.set(None);
             let direct = simd_header_of(&src[1..], true).and_then(|(size, ty, b)| {
                 assert_eq!(size, n);
-                decode_simd_dict(dst, b, d, ty == SIMD_PHRASE_BLOCK_TYPE, in_place, true)
+                let ph = ty == SIMD_PHRASE_BLOCK_TYPE;
+                decode_simd_dict_at(dst, b, d, ph, in_place, true, gc, gb)
             });
             assert!(dst[..at] == cont[..at], "{what}: content changed");
             assert_eq!(got.is_ok(), direct.is_ok(), "{what}: {got:?} {direct:?}");

@@ -379,6 +379,402 @@ pub(super) unsafe fn exec_flat_delta_avx2<const ESC: u8>(
     unsafe { exec::<true, true, ESC>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
 }
 
+/// The sources of the relocating loops (Go's `relocate`): position p reads `dst + p` in the
+/// output, which starts at position cl, and `cont + p` in the content before it. Go adds the
+/// distance from dst to the content to the index of a position before the output, so every
+/// source is an index from dst. Here that address is in another allocation, so the loops expose
+/// the provenance of both and take the sources back from their addresses: one base register for
+/// both, as in Go, where two pointers cost spills of loop registers.
+#[derive(Clone, Copy)]
+struct Reloc {
+    base: usize,
+    delta: usize,
+    clm1: usize,
+}
+
+impl Reloc {
+    #[inline(always)]
+    fn new(dst: *const u8, cont: *const u8, cl: usize) -> Reloc {
+        let base = dst.expose_provenance();
+        Reloc {
+            base,
+            delta: cont.expose_provenance().wrapping_sub(base),
+            clm1: cl.wrapping_sub(1),
+        }
+    }
+
+    /// Returns the address of position p, and the bytes of the content left from p, minus 1:
+    /// above any length when p is in the output.
+    #[inline(always)]
+    fn at(self, p: usize) -> (*const u8, usize) {
+        let (mut x, mut i, t) = (self.clm1, p, p.wrapping_add(self.delta));
+        // Go's SUBQ and CMOVQCC: LLVM selects the distance or 0 and adds it, which costs two
+        // more instructions.
+        // SAFETY: the instructions only use registers.
+        unsafe {
+            asm!(
+                "sub {x}, {i}",
+                "cmovae {i}, {t}",
+                x = inout(reg) x,
+                i = inout(reg) i,
+                t = in(reg) t,
+                options(pure, nomem, nostack),
+            )
+        };
+        (
+            core::ptr::with_exposed_provenance(self.base.wrapping_add(i)),
+            x,
+        )
+    }
+}
+
+/// Stores in buf the 32 bytes at s, a source in the content with x+1 bytes of it left, and
+/// from buf+x+1 the first 32 bytes of the output out (Go's `gather`).
+///
+/// # Safety
+///
+/// s and out have 32 readable bytes, and x is below 32.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn gather(buf: &mut [u8; 64], s: *const u8, x: usize, out: *const u8) {
+    // SAFETY: the caller's; x + 1 + 32 <= 64.
+    unsafe {
+        store(buf.as_mut_ptr(), load(s));
+        store(buf.as_mut_ptr().add(x + 1), load(out));
+    }
+}
+
+/// Runs up to n operations of a chunk of a block with a dictionary from bit pos of raw, and
+/// returns how many it ran (Go `genSIMDExecEnt`), see [`exec_ent`](super::exec::exec_ent): it
+/// stops before an operation that could write at position end or later. Entries branch out of
+/// the loop and copy 64 bytes from book. With RELOC, the content of cl bytes stays at cont,
+/// with 64 readable bytes after it, and out, the output, starts at position cl: copies that
+/// reach the content read it there, and those that also need bytes of the output gather them
+/// in a buffer or byte by byte, out of the loop. DELTA and FLAT as for [`exec`]. Escaped lengths
+/// end exactly.
+///
+/// One difference from Go, for the memory rules: literal lengths from 33 up take an escape, as
+/// [`exec_ent`](super::exec::exec_ent) does, where Go's take exactly 33. Valid streams have
+/// none above 33.
+///
+/// # Safety
+///
+/// As for [`EntFn`](super::exec::EntFn).
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
+    out: *mut u8,
+    lits: *const u8,
+    mut tok: *const u8,
+    mut ll: *const u8,
+    mut offc: *const u8,
+    raw: *const u8,
+    mut esc: *const u8,
+    n: usize,
+    mut pos: usize,
+    st: &mut [usize; 4],
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+    end: usize,
+    cont: *const u8,
+    cl: usize,
+) -> usize {
+    let escp = &raw mut esc;
+    // Position p is at dst + p: with the content in place, from position cl on.
+    let dst = out.wrapping_sub(cl);
+    let rl = Reloc::new(dst, cont, cl);
+    // An operation writes 32 literals, and up to 64 bytes after up to 32 literals.
+    let lim = end.wrapping_sub(96) as isize;
+    let (tok0, tend) = (tok, tok.wrapping_add(n));
+    let (mut d, mut last) = (st[0], st[2]);
+    let mut litp = lits.wrapping_add(st[1]);
+    let mut buf = [0u8; 64];
+    while tok < tend {
+        if d as isize > lim {
+            break;
+        }
+        // SAFETY: the memory rules of the entry loops (see super::exec). tok is below its n
+        // values. The operation starts at most 96 bytes before end, and writes up to 32
+        // literals and 64 bytes after up to 32 literals; longer literals and matches check
+        // their end, and end exactly. Literals are read 32 bytes at a time, at most to the end
+        // of those used plus 31. Matches and references read from offsets clamped to the
+        // position, so from position 0 on, and relocated into the content when they start
+        // before the output: the content has 64 bytes after it, and copies that need more of
+        // it than is left gather the output after it (rule 2 of the module docs). The streams
+        // are read at the next value or bit position, entries from the book at offsets of dir
+        // under mask, which have 64 bytes after them, and the pattern rows are below 64.
+        unsafe {
+            let t = *tok as usize;
+            let mut lv = load(litp);
+            if DELTA {
+                // The references use the repeat offset from before this operation, clamped to
+                // the position.
+                let mut dr = last;
+                if FLAT {
+                    // Raised to 32 first. The position is at least 32, so the references
+                    // don't repeat.
+                    dr = dr.max(MAX_LEN);
+                }
+                let dr = dr.min(d);
+                let rs = d - dr;
+                let rv = if RELOC {
+                    let (a, x) = rl.at(rs);
+                    if x < MAX_LEN - 1 {
+                        // Up to 31 bytes of the content left: the references continue into
+                        // the output.
+                        cold();
+                        gather(&mut buf, a, x, out);
+                        if !FLAT && dr < MAX_LEN {
+                            pattern(dr, buf.as_ptr(), 0)
+                        } else {
+                            load(buf.as_ptr())
+                        }
+                    } else if !FLAT && dr < MAX_LEN {
+                        cold();
+                        pattern(dr, a, 0)
+                    } else {
+                        load(a)
+                    }
+                } else if !FLAT && dr < MAX_LEN {
+                    cold();
+                    pattern(dr, dst, rs)
+                } else {
+                    load(dst.add(rs))
+                };
+                lv = _mm256_add_epi8(rv, lv);
+            }
+            store(dst.add(d), lv);
+            let f = (t >> 1) & 1;
+            let mut llv = *ll as usize & f.wrapping_neg();
+            ll = pin_ptr(ll.add(f));
+            if llv > MAX_LEN {
+                cold();
+                // The literals and 64 bytes after them must stay before end. If they don't,
+                // the operation runs again from its start in exec_ent, which finds its stream
+                // positions from the operations run.
+                let e = escp.read_volatile();
+                let x = *e as usize;
+                if (d + x + 1) as isize > lim {
+                    break;
+                }
+                escp.write_volatile(e.add(1));
+                llv = x + MAX_LEN + 1;
+                // 32-byte steps after the first: (ll-32+31)>>5 = (escape+32)>>5.
+                let (s, o) = (pin_ptr(litp), pin_ptr(dst.add(d)).cast_mut());
+                let mut i = 32;
+                loop {
+                    store(o.add(i), load(s.add(i)));
+                    i += 32;
+                    if i >= llv {
+                        break;
+                    }
+                }
+            }
+            d += llv;
+            litp = pin_ptr(litp.add(llv));
+            // The output of the entry or match. One latch for both: LLVM otherwise moves the
+            // position between registers on each operation.
+            let mut ml;
+            if t >= 136 {
+                // Tokens 136 and up copy entries: the entry number is 2^n-1 plus n raw bits,
+                // with n = code - 34.
+                cold();
+                let nb = (t >> 2) - 34;
+                let v = raw.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
+                let v = _bzhi_u64(v, nb as u32) as usize;
+                pos += nb;
+                let e = *dir.add(((1 << nb) - 1 + v) & mask) as usize;
+                let p = book.add(e & 0xffffff);
+                store(dst.add(d), load(p));
+                store(dst.add(d + 32), load(p.add(32)));
+                d += e >> 24;
+            } else {
+                // The next offset symbol and its raw bits (Go `simdOffset`).
+                let ot = OFF_TAB[*offc as usize];
+                let nrep = (t & 1) ^ 1;
+                offc = pin_ptr(offc.add(nrep));
+                let v = raw.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
+                let nb = ot >> 24;
+                let o = (ot & 0xffffff) as usize + _bzhi_u64(v, nb) as usize;
+                let m = pin(nrep.wrapping_neg());
+                // Pinned, or LLVM moves the update to the end of the loop, which keeps its
+                // inputs live across the copy.
+                pos = pin(pos + (nb as usize & m));
+                // Go's TESTQ and CMOVQNE. LLVM inverts the CMOV, which keeps the repeat offset
+                // in two registers, and spills a loop register in the relocating loops.
+                asm!(
+                    "test {m}, {m}",
+                    "cmovne {last}, {o}",
+                    m = in(reg) m,
+                    o = in(reg) o,
+                    last = inout(reg) last,
+                    options(pure, nomem, nostack),
+                );
+
+                // Matches copy from the repeat offset clamped to the position.
+                let mut r = last;
+                ml = t >> 2;
+                if FLAT && r < ml {
+                    cold();
+                    r = if ml == MAX_LEN + 1 {
+                        r.max(MAX_LEN)
+                    } else {
+                        ml
+                    };
+                }
+                if r > d {
+                    cold();
+                    r = d;
+                }
+                let src = pin(d - r);
+                // The source, and with RELOC the bytes of the content left from it, minus 1.
+                let (mut sp, mut x, mut cross) = (dst.cast_const(), usize::MAX, false);
+                if RELOC {
+                    (sp, x) = rl.at(src);
+                    if x < ml {
+                        // A match that needs more bytes than the content has left from its
+                        // start continues into the output. The offset is below the length only
+                        // for such matches: in the content, x is below the offset.
+                        cold();
+                        cross = true;
+                        if ml <= MAX_LEN {
+                            gather(&mut buf, sp, x, out);
+                            let v = if r < ml {
+                                pattern(r, buf.as_ptr(), 0)
+                            } else {
+                                load(buf.as_ptr())
+                            };
+                            store(dst.add(d), v);
+                        }
+                    } else if !FLAT && r < ml {
+                        cold();
+                        store(dst.add(d), pattern(r, sp, 0));
+                    } else {
+                        store(dst.add(d), load(sp));
+                    }
+                } else if !FLAT && r < ml {
+                    // The clamped offset is below min(ml, 33). Row 32 is a plain copy.
+                    cold();
+                    store(dst.add(d), pattern(r, dst, src));
+                } else {
+                    store(dst.add(d), load(dst.add(src)));
+                }
+                if ml == MAX_LEN + 1 {
+                    cold();
+                    // Matches longer than 32 bytes need an offset of at least 32.
+                    if r < MAX_LEN {
+                        st[3] = 1;
+                    }
+                    let e = escp.read_volatile();
+                    escp.write_volatile(e.add(1));
+                    ml = *e as usize + MAX_LEN + 1;
+                    if (d + ml).wrapping_sub(96) as isize > lim {
+                        // A match past end: the block is corrupt.
+                        st[3] = 1;
+                        break;
+                    }
+                    let o = dst.add(d);
+                    if RELOC && (cross || x < ml) {
+                        // Byte by byte: the bytes left in the content, then the output from
+                        // its start.
+                        let (mut s, mut p, e) = (sp, o, o.add(ml));
+                        for _ in 0..=x {
+                            *p = *s;
+                            (s, p) = (s.add(1), p.add(1));
+                        }
+                        let mut s = out.cast_const();
+                        while p < e {
+                            *p = *s;
+                            (s, p) = (s.add(1), p.add(1));
+                        }
+                    } else {
+                        // 32-byte steps after the first 32 bytes, then the last 32 bytes, which
+                        // the offset of at least 32 makes valid.
+                        if !RELOC {
+                            sp = dst.add(src);
+                        }
+                        let (sp, o) = (pin_ptr(sp), pin_ptr(o).cast_mut());
+                        let mut i = 32;
+                        while i + 32 < ml {
+                            store(o.add(i), load(sp.add(i)));
+                            i += 32;
+                        }
+                        store(o.add(ml - 32), load(sp.add(ml - 32)));
+                    }
+                }
+                d += ml;
+            }
+            tok = tok.add(1);
+        }
+    }
+    st[0] = d;
+    st[1] = litp as usize - lits as usize;
+    st[2] = last;
+    tok as usize - tok0 as usize
+}
+
+/// Writes the [`EntFn`](super::exec::EntFn) loops of the AVX2 tier.
+macro_rules! ent_fns {
+    ($($(#[$doc:meta])* $name:ident = <$delta:literal, $flat:literal, $reloc:literal>;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`EntFn`](super::exec::EntFn).
+        #[target_feature(enable = "avx2,bmi2")]
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn $name(
+            dst: *mut u8,
+            lits: *const u8,
+            tok: *const u8,
+            ll: *const u8,
+            offc: *const u8,
+            raw: *const u8,
+            esc: *const u8,
+            n: usize,
+            pos: usize,
+            st: &mut [usize; 4],
+            book: *const u8,
+            dir: *const u32,
+            mask: usize,
+            end: usize,
+            cont: *const u8,
+            cl: usize,
+        ) -> usize {
+            // SAFETY: as for this function.
+            unsafe {
+                exec_ent::<$delta, $flat, $reloc>(
+                    dst, lits, tok, ll, offc, raw, esc, n, pos, st, book, dir, mask, end, cont, cl,
+                )
+            }
+        }
+    )*};
+}
+
+ent_fns! {
+    /// Runs up to n operations of a chunk with entries, from bit pos of raw, and returns how
+    /// many it ran (Go `simdExecEntAVX2`).
+    exec_ent_avx2 = <false, false, false>;
+    /// [`exec_ent_avx2`] for chunks with delta literals (Go `simdExecEntDeltaAVX2`).
+    exec_ent_delta_avx2 = <true, false, false>;
+    /// [`exec_ent_avx2`] for chunks with the no-overlap flag (Go `simdExecEntFlatAVX2`).
+    exec_ent_flat_avx2 = <false, true, false>;
+    /// [`exec_ent_flat_avx2`] for chunks with delta literals (Go `simdExecEntFlatDeltaAVX2`).
+    exec_ent_flat_delta_avx2 = <true, true, false>;
+    /// Runs up to n operations of a chunk of a block whose content stays in place, from bit pos
+    /// of raw, and returns how many it ran (Go `simdExecRelocAVX2`).
+    exec_reloc_avx2 = <false, false, true>;
+    /// [`exec_reloc_avx2`] for chunks with delta literals (Go `simdExecRelocDeltaAVX2`).
+    exec_reloc_delta_avx2 = <true, false, true>;
+    /// [`exec_reloc_avx2`] for chunks with the no-overlap flag (Go `simdExecRelocFlatAVX2`).
+    exec_reloc_flat_avx2 = <false, true, true>;
+    /// [`exec_reloc_flat_avx2`] for chunks with delta literals (Go
+    /// `simdExecRelocFlatDeltaAVX2`).
+    exec_reloc_flat_delta_avx2 = <true, true, true>;
+}
+
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
 fn splat(c: u8) -> __m256i {
@@ -478,6 +874,52 @@ pub(super) unsafe fn off_stats_avx2(b: &[u8]) -> (usize, usize, bool) {
     }
     let ok = _mm256_movemask_epi8(valid) == -1;
     (hsum(sum_v), hsum(cnt), ok)
+}
+
+/// Returns the statistics of b, a multiple of 32 tokens of a block of type 4 (Go
+/// `simdEntStatsAVX2`): the sum of the match length codes, how many tokens have the literal bit
+/// (counted 2 times) and the repeat bit, how many have code 33 and entry codes (tokens from 136
+/// on), and the sum of the entry codes. ok is false for tokens above 199, and for entry tokens
+/// with bit 0 set.
+///
+/// # Safety
+///
+/// The CPU has AVX2 and BMI2.
+#[target_feature(enable = "avx2,bmi2")]
+pub(super) unsafe fn ent_stats_avx2(b: &[u8]) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let zero = _mm256_setzero_si256();
+    let mut valid = _mm256_cmpeq_epi8(zero, zero);
+    let [mut codes, mut lit, mut rep, mut esc, mut ent, mut entc] = [zero; 6];
+    let (m3f, m2, m1) = (splat(0x3f), splat(2), splat(1));
+    let (c33, c136, c199) = (splat(33), splat(136), splat(199));
+    debug_assert!(b.len().is_multiple_of(32));
+    for c in b.as_chunks::<32>().0 {
+        // SAFETY: c holds 32 bytes.
+        let t = unsafe { load(c.as_ptr()) };
+        valid = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_min_epu8(c199, t), t), valid);
+        // Entries are the tokens from 136 on, and must have bit 0 clear.
+        let e = _mm256_cmpeq_epi8(_mm256_max_epu8(c136, t), t);
+        let x = _mm256_and_si256(m1, t);
+        let bad = _mm256_cmpeq_epi8(zero, _mm256_and_si256(e, x));
+        valid = _mm256_and_si256(bad, valid);
+        rep = sum(x, rep);
+        lit = sum(_mm256_and_si256(m2, t), lit);
+        ent = sum(_mm256_and_si256(m1, e), ent);
+        let x = _mm256_and_si256(_mm256_srli_epi16::<2>(t), m3f);
+        entc = sum(_mm256_and_si256(x, e), entc);
+        esc = sum(_mm256_and_si256(m1, _mm256_cmpeq_epi8(c33, x)), esc);
+        codes = sum(x, codes);
+    }
+    let ok = _mm256_movemask_epi8(valid) == -1;
+    (
+        hsum(codes),
+        hsum(lit),
+        hsum(rep),
+        hsum(esc),
+        hsum(ent),
+        hsum(entc),
+        ok,
+    )
 }
 
 #[cfg(test)]

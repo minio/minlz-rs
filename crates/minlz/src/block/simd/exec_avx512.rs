@@ -808,6 +808,44 @@ pub(super) unsafe fn off_stats_avx512(b: &[u8]) -> (usize, usize, bool) {
     (sum(acc), cnt, ok)
 }
 
+/// Returns the statistics of b, tokens of a block of type 4, which is not empty (Go
+/// `simdEntStatsAVX512`): the sum of the match length codes, twice the tokens with the literal
+/// bit, the repeats, how many have code 33 and entry codes (tokens from 136 on), and the sum of
+/// the entry codes. ok is false for tokens above 199, and for entry tokens with bit 0 set.
+///
+/// # Safety
+/// The CPU has [`AVX512`](crate::cpu::AVX512).
+#[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
+pub(super) unsafe fn ent_stats_avx512(
+    b: &[u8],
+) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let zero = _mm512_setzero_si512();
+    let (mut codes, mut lit, mut rep, mut entc) = (zero, zero, zero, zero);
+    let (mut esc, mut ent) = (0, 0);
+    let (m3f, m2, m1) = (
+        _mm512_set1_epi8(0x3f),
+        _mm512_set1_epi8(2),
+        _mm512_set1_epi8(1),
+    );
+    let (c33, c136, c199) = (
+        _mm512_set1_epi8(33),
+        _mm512_set1_epi8(136u8 as i8),
+        _mm512_set1_epi8(199u8 as i8),
+    );
+    let ok = each64(b, |t, _| {
+        let ke = _mm512_cmpge_epu8_mask(t, c136);
+        ent += ke.count_ones() as usize;
+        let x = _mm512_and_si512(_mm512_srli_epi16::<2>(t), m3f);
+        esc += _mm512_cmpeq_epi8_mask(x, c33).count_ones() as usize;
+        entc = _mm512_add_epi64(_mm512_sad_epu8(_mm512_maskz_mov_epi8(ke, x), zero), entc);
+        codes = _mm512_add_epi64(_mm512_sad_epu8(x, zero), codes);
+        lit = _mm512_add_epi64(_mm512_sad_epu8(_mm512_and_si512(t, m2), zero), lit);
+        rep = _mm512_add_epi64(_mm512_sad_epu8(_mm512_and_si512(t, m1), zero), rep);
+        _mm512_cmpgt_epu8_mask(t, c199) | _mm512_mask_test_epi8_mask(ke, t, m1)
+    });
+    (sum(codes), sum(lit), sum(rep), esc, ent, sum(entc), ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
