@@ -168,10 +168,17 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     (u.simd, u.min_rep) = (false, 3);
     u.max_off = src.len().saturating_sub(1).min(MAX_COPY3_OFFSET);
     (u.short, u.op_cost) = (false, 0);
-    u.parse(src);
-    let n = emit_classic(dst, src, &u.seqs);
+    u.parse(src, 0, 1);
+    let n = emit_classic(dst, src, &u.seqs, 0, 1);
     put(u, src.len());
     n
+}
+
+/// Returns the bits of the tree heads for a block of n bytes. The tree sorts the positions of a
+/// hash by their bytes, so collisions hardly matter: 2^20 heads for 8 MiB matches 2^22 within
+/// 0.001%, and is faster.
+fn hash_bits(n: usize) -> u32 {
+    bit_len(n.wrapping_sub(1)).clamp(12, 20)
 }
 
 /// Returns how many bytes match at src[a..] and src[b..], b < a, not counting past end.
@@ -261,10 +268,10 @@ impl Parser {
         self.hash3[unsafe { self.h3(src, cur) }] as usize
     }
 
-    /// ZSTD_insertBt1. It returns how many positions to advance. cur + 9 <= end <= src.len() must
-    /// hold.
+    /// ZSTD_insertBt1. It returns how many positions to advance. cur < end <= src.len() and
+    /// cur + 4 <= src.len() must hold: the content of a dictionary goes in up to its end.
     fn insert(&mut self, src: &[u8], cur: usize, end: usize) -> usize {
-        debug_assert!(cur + 9 <= end && end <= src.len());
+        debug_assert!(cur < end && end <= src.len() && cur + 4 <= src.len());
         let mask = self.bt_mask;
         // SAFETY: cur + 4 <= src.len().
         let h = unsafe { self.h4(src, cur) };
@@ -524,13 +531,12 @@ impl Parser {
         4
     }
 
-    /// Sets seqs to the sequences of src. Literals follow the last one.
-    pub(super) fn parse(&mut self, src: &[u8]) {
+    /// Sets seqs to the sequences of `src[s0..]`, after the content `src[..s0]`, starting with
+    /// repeat offset r0. Literals follow the last one.
+    pub(super) fn parse(&mut self, src: &[u8], s0: usize, r0: usize) {
         let n = src.len();
         self.seqs.clear();
-        // The tree sorts the positions of a hash by their bytes, so collisions hardly matter:
-        // 2^20 heads for 8 MiB matches 2^22 within 0.001%, and is faster.
-        self.hash_bits = bit_len(n.wrapping_sub(1)).clamp(12, 20);
+        self.hash_bits = hash_bits(n);
         self.hash.clear();
         self.hash.resize(1 << self.hash_bits, 0);
         // Every position writes its children when it is inserted, before the tree can lead to
@@ -541,6 +547,11 @@ impl Parser {
             self.bt = vec![0; size];
         }
         self.next = 0;
+        // The content of a dictionary goes into the tree first, compared up to its end only, so
+        // that the tree of the content doesn't depend on the block.
+        while self.next < s0 {
+            self.next += self.insert(src, self.next, s0);
+        }
         if self.short {
             // Sized like the tree heads, as clearing dominates small blocks.
             self.hash3_bits = bit_len(n.wrapping_sub(1)).clamp(10, HASH3_BITS);
@@ -552,7 +563,7 @@ impl Parser {
             self.st.set_prices();
         }
         let ilimit = n.saturating_sub(8);
-        let (mut ip, mut anchor, mut rep) = (1, 0, 1);
+        let (mut ip, mut anchor, mut rep) = (s0.max(1), s0, r0);
         while ip < ilimit {
             let litlen = ip - anchor;
             let r0 = self.rep_for(rep, litlen);
@@ -944,10 +955,10 @@ fn classic_copy(off: usize, ml: usize, litlen: usize) -> usize {
 }
 
 /// Writes seqs and the literals after them to dst, and returns the size, or 0 if src doesn't
-/// compress. Go's `ultraEmitClassic`.
-fn emit_classic(dst: &mut [u8], src: &[u8], seqs: &[Seq]) -> usize {
-    let (mut d, mut anchor, mut rep) = (0, 0, 1);
-    let limit = src.len() as isize - 5;
+/// compress. seqs start at s0 with repeat offset r0. Go's `ultraEmitClassic`.
+fn emit_classic(dst: &mut [u8], src: &[u8], seqs: &[Seq], s0: usize, r0: usize) -> usize {
+    let (mut d, mut anchor, mut rep) = (0, s0, r0);
+    let limit = (src.len() - s0) as isize - 5;
     for q in seqs {
         let lits = &src[anchor..anchor + q.ll as usize];
         let (off, ml, nl) = (q.off as usize, q.ml as usize, lits.len());

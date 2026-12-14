@@ -44,22 +44,35 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
 /// L1 encoder for inputs > 64 KiB (port of `encodeBlockGo`).
 fn encode_block_big(dst: &mut [u8], src: &[u8]) -> usize {
     let mut table = table_pool::get(&U32_15);
-    let n = encode_block_big_with(dst, src, &mut table);
+    let n = encode_block_big_with(dst, src, &mut table, 0, 1);
     table_pool::put(&U32_15, table);
     n
 }
 
-fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 15]) -> usize {
+/// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
+/// r0. table holds positions of the content, or is zeroed for s0 = 0.
+// Not inlined into the callers that own pooled tables or a dictionary's, whose drops the panic
+// paths need (see encode_l2).
+#[inline(never)]
+fn encode_block_big_with(
+    dst: &mut [u8],
+    src: &[u8],
+    table: &mut [u32; 1 << 15],
+    s0: usize,
+    r0: usize,
+) -> usize {
     const TABLE_BITS: u32 = 15;
     const SKIP_LOG: u32 = 6;
 
     let s_limit = src.len() - INPUT_MARGIN;
-    let dst_limit = src.len() - (src.len() >> 5) - 6;
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    // SAFETY: s + 8 = 9 ≤ src.len() (caller ensures src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16).
+    let n = src.len() - s0;
+    let dst_limit = n - (n >> 5) - 6;
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    // SAFETY: s + 8 ≤ src.len(): the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16
+    // bytes.
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat: usize = 1;
+    let mut repeat: usize = r0;
     let mut d: usize = 0;
 
     'outer: loop {
@@ -262,18 +275,31 @@ const SMALL_TABLE_SIZE: usize = 1 << 10;
 /// table to the input).  Each size is a separate instantiation, so the hash
 /// shift is a constant and table indexing needs no bounds checks.
 fn encode_block_64k<const TABLE_SIZE: usize>(dst: &mut [u8], src: &[u8]) -> usize {
+    encode_block_64k_with(dst, src, &mut [0; TABLE_SIZE], 0, 1)
+}
+
+/// [`encode_block_big_with`] for src of at most 64 KiB.
+#[inline(never)]
+fn encode_block_64k_with<const TABLE_SIZE: usize>(
+    dst: &mut [u8],
+    src: &[u8],
+    table: &mut [u16; TABLE_SIZE],
+    s0: usize,
+    r0: usize,
+) -> usize {
     const { assert!(TABLE_SIZE.is_power_of_two()) };
     const SKIP_LOG: u32 = 5;
 
     let table_bits = TABLE_SIZE.trailing_zeros();
-    let mut table = [0u16; TABLE_SIZE];
     let s_limit = src.len() - INPUT_MARGIN;
-    let dst_limit = src.len() - (src.len() >> 5) - 6;
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16 ⇒ s + 8 ≤ src.len().
+    let n = src.len() - s0;
+    let dst_limit = n - (n >> 5) - 6;
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes ⇒ s + 8 ≤
+    // src.len().
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat: usize = 1;
+    let mut repeat: usize = r0;
     let mut d: usize = 0;
 
     'outer: loop {

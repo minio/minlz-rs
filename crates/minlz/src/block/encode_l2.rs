@@ -56,34 +56,37 @@ pub(super) const REHASH_MAX_64K: usize = 512;
 
 /// L2 encoder for inputs > 64 KiB.  Port of `encodeBlockBetterGo`.
 fn encode_block_big(dst: &mut [u8], src: &[u8]) -> usize {
-    let s_limit = src.len() - INPUT_MARGIN;
-    let dst_limit = src.len() - (src.len() >> 5) - 6;
-
     let mut l_table = table_pool::get(&U32_17);
     let mut s_table = table_pool::get(&U32_14);
-    let n = encode_better_inner_big(dst, src, s_limit, dst_limit, &mut l_table, &mut s_table);
+    let n = encode_better_inner_big(dst, src, &mut l_table, &mut s_table, 0, 1);
     table_pool::put(&U32_14, s_table);
     table_pool::put(&U32_17, l_table);
     n
 }
 
+/// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
+/// r0. The tables hold positions of the content, or are zeroed for s0 = 0.
 // Inlined next to the pooled tables, whose drops the panic paths need, the loops ran up to 2.5%
 // slower.
 #[inline(never)]
 fn encode_better_inner_big(
     dst: &mut [u8],
     src: &[u8],
-    s_limit: usize,
-    dst_limit: usize,
     l_table: &mut [u32; L_TABLE_SIZE_BIG],
     s_table: &mut [u32; S_TABLE_SIZE_BIG],
+    s0: usize,
+    r0: usize,
 ) -> usize {
     const S_TABLE_BITS: u32 = S_TABLE_BITS_BIG;
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16 ⇒ s + 8 ≤ src.len().
+    let s_limit = src.len() - INPUT_MARGIN;
+    let n = src.len() - s0;
+    let dst_limit = n - (n >> 5) - 6;
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes ⇒ s + 8 ≤
+    // src.len().
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat: usize = 1;
+    let mut repeat: usize = r0;
     let mut d: usize = 0;
 
     'outer: loop {
@@ -319,12 +322,9 @@ fn encode_better_inner_big(
 
 /// L2 encoder for inputs ≤ 64 KiB.  Port of `encodeBlockBetterGo64K`.
 fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
-    let s_limit = src.len() - INPUT_MARGIN;
-    let dst_limit = src.len() - (src.len() >> 5) - 6;
-
     let mut l_table = table_pool::get_clean(&U16_15);
     let mut s_table = [0u16; S_TABLE_SIZE_64K];
-    let n = encode_better_inner_64k(dst, src, s_limit, dst_limit, &mut l_table, &mut s_table);
+    let n = encode_better_inner_64k(dst, src, &mut l_table, &mut s_table, 0, 1);
     // The table goes back clean, as a slot left behind could point past the end of the next
     // block. encode_better_inner_64k only writes the slots of positions in src: on small blocks
     // zeroing those is faster than clearing 64 KiB.
@@ -340,22 +340,25 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
     n
 }
 
-// See encode_better_inner_big.
+/// [`encode_better_inner_big`] for src of at most 64 KiB.
 #[inline(never)]
 fn encode_better_inner_64k(
     dst: &mut [u8],
     src: &[u8],
-    s_limit: usize,
-    dst_limit: usize,
     l_table: &mut [u16; L_TABLE_SIZE_64K],
     s_table: &mut [u16; S_TABLE_SIZE_64K],
+    s0: usize,
+    r0: usize,
 ) -> usize {
     const S_TABLE_BITS: u32 = S_TABLE_BITS_64K;
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16.
+    let s_limit = src.len() - INPUT_MARGIN;
+    let n = src.len() - s0;
+    let dst_limit = n - (n >> 5) - 6;
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes.
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat: usize = 1;
+    let mut repeat: usize = r0;
     let mut d: usize = 0;
 
     'outer: loop {

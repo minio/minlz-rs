@@ -106,24 +106,31 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     }
     // The SIMD Smallest parser shares the tables (Go's encBestLPool and encBestSPool).
     let (mut l_table, mut s_table) = get_tables();
-    let n = inner(dst, src, &mut l_table, &mut s_table);
+    let n = inner(dst, src, &mut l_table, &mut s_table, 0, 1);
     put_tables(l_table, s_table, src);
     n
 }
 
+/// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
+/// r0. The tables hold positions of the content, or are clean for s0 = 0.
+// Not inlined into the callers that own pooled tables or a dictionary's, whose drops the panic
+// paths need (see encode_l2).
+#[inline(never)]
 fn inner(
     dst: &mut [u8],
     src: &[u8],
     l_table: &mut [u64; L_TABLE_SIZE],
     s_table: &mut [u64; S_TABLE_SIZE],
+    s0: usize,
+    r0: usize,
 ) -> usize {
     let s_limit = src.len() - INPUT_MARGIN_L3;
-    let dst_limit = src.len() - 5;
+    let dst_limit = src.len() - s0 - 5;
 
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    let mut repeat: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16.
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    let mut repeat: usize = r0;
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes.
     let mut cv = unsafe { load64(src, s) };
     let mut d: usize = 0;
 

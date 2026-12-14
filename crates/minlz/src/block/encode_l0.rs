@@ -41,22 +41,34 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
 /// SuperFast encoder for inputs > 64 KiB (port of `encodeFastBlockGo`).
 fn encode_block_big(dst: &mut [u8], src: &[u8]) -> usize {
     let mut table = table_pool::get(&U32_13);
-    let n = encode_block_big_with(dst, src, &mut table);
+    let n = encode_block_big_with(dst, src, &mut table, 0, 1);
     table_pool::put(&U32_13, table);
     n
 }
 
-fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13]) -> usize {
+/// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
+/// r0. table holds positions of the content, or is zeroed for s0 = 0.
+// Not inlined into the callers that own pooled tables or a dictionary's, whose drops the panic
+// paths need (see encode_l2).
+#[inline(never)]
+fn encode_block_big_with(
+    dst: &mut [u8],
+    src: &[u8],
+    table: &mut [u32; 1 << 13],
+    s0: usize,
+    r0: usize,
+) -> usize {
     const TABLE_BITS: u32 = 13;
     const SKIP_LOG: u32 = 5;
 
     let s_limit = src.len() - INPUT_MARGIN;
-    let dst_limit = src.len() - (src.len() >> 3) - 6;
-    let mut next_emit = 0;
-    let mut s = 1;
-    // SAFETY: src.len() > 64 KiB.
+    let n = src.len() - s0;
+    let dst_limit = n - (n >> 3) - 6;
+    let mut next_emit = s0;
+    let mut s = s0.max(1);
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE bytes.
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat = 1;
+    let mut repeat = r0;
     let mut d = 0;
 
     'outer: loop {
@@ -79,7 +91,7 @@ fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13])
             let cv2 = unsafe { load64(src, s + 2) };
             let hash2 = hash8(cv2, TABLE_BITS) as usize;
 
-            // SAFETY: as cv1; repeat is a past offset, so at most s.
+            // SAFETY: as cv1; repeat is a past offset or that of the content, so at most s.
             if cv1 as u32 == unsafe { load32(src, s - repeat + 1) } {
                 let mut base = s + 1;
                 let mut i = base - repeat;
@@ -218,22 +230,37 @@ fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13])
 
 /// SuperFast encoder for inputs ≤ 64 KiB (port of `encodeFastBlockGo64K`).
 fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
+    // Go's dstLimit is negative below 34 bytes. Every path then fails a dstLimit check: the
+    // first copy has literals before it and an offset below MIN_COPY2_OFFSET.
+    if src.len() < 34 {
+        return 0;
+    }
+    encode_block_64k_with(dst, src, &mut [0; 1 << 12], 0, 1)
+}
+
+/// [`encode_block_big_with`] for src of at most 64 KiB.
+#[inline(never)]
+fn encode_block_64k_with(
+    dst: &mut [u8],
+    src: &[u8],
+    table: &mut [u16; 1 << 12],
+    s0: usize,
+    r0: usize,
+) -> usize {
     const TABLE_BITS: u32 = 12;
     const SKIP_LOG: u32 = 4;
 
-    // Go's dstLimit is negative below 34 bytes. Every path then fails a dstLimit check: the
-    // first copy has literals before it and an offset below MIN_COPY2_OFFSET.
-    let Some(dst_limit) = (src.len() - (src.len() >> 4)).checked_sub(32) else {
-        return 0;
-    };
-    let mut table = [0u16; 1 << TABLE_BITS];
     let s_limit = src.len() - INPUT_MARGIN;
-    let mut next_emit = 0;
-    let mut s = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16 ⇒ s + 8 ≤ src.len().
+    let n = src.len() - s0;
+    // Negative below 34 bytes. After content, a copy without literals can still take the block.
+    let dst_limit = n as isize - (n >> 4) as isize - 32;
+    let mut next_emit = s0;
+    let mut s = s0.max(1);
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes ⇒ s + 8 ≤
+    // src.len().
     let mut cv = unsafe { load64(src, s) };
-    let mut repeat = 1;
-    let mut d = 0;
+    let mut repeat = r0;
+    let mut d: usize = 0;
 
     'outer: loop {
         let mut candidate;
@@ -254,7 +281,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
             let cv2 = unsafe { load64(src, s + 2) };
             let hash2 = hash8(cv2, TABLE_BITS) as usize;
 
-            // SAFETY: as cv1; repeat is a past offset, so at most s.
+            // SAFETY: as cv1; repeat is a past offset or that of the content, so at most s.
             if (cv >> 8) as u32 == unsafe { load32(src, s - repeat + 1) } {
                 let mut base = s + 1;
                 let mut i = base - repeat;
@@ -262,7 +289,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
                     i -= 1;
                     base -= 1;
                 }
-                if d + (base - next_emit) > dst_limit {
+                if (d + (base - next_emit)) as isize > dst_limit {
                     return 0;
                 }
                 d += emit_literal(&mut dst[d..], &src[next_emit..base]);
@@ -327,7 +354,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
 
         if next_emit != base {
             if base - next_emit > MAX_COPY2_LITS || repeat < MIN_COPY2_OFFSET {
-                if d + (base - next_emit) > dst_limit {
+                if (d + (base - next_emit)) as isize > dst_limit {
                     return 0;
                 }
                 d += emit_literal(&mut dst[d..], &src[next_emit..base]);
@@ -344,7 +371,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
             if s >= s_limit {
                 break 'outer;
             }
-            if d > dst_limit {
+            if d as isize > dst_limit {
                 return 0;
             }
             // SAFETY: 9 ≤ s < s_limit after a match.
@@ -380,7 +407,7 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
     }
 
     if next_emit < src.len() {
-        if d + src.len() - next_emit > dst_limit {
+        if (d + src.len() - next_emit) as isize > dst_limit {
             return 0;
         }
         d += emit_literal(&mut dst[d..], &src[next_emit..]);
