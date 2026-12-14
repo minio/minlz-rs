@@ -108,7 +108,7 @@ pub(super) fn random(seed: u64, n: usize) -> Vec<u8> {
 
 /// The dictionaries, inputs and blocks of `tests/fixtures/dict.zip`, written by Go.
 pub(super) struct Fixtures {
-    files: HashMap<String, Vec<u8>>,
+    pub(super) files: HashMap<String, Vec<u8>>,
     blocks: Vec<(String, String, Vec<u8>)>,
 }
 
@@ -1151,4 +1151,91 @@ fn dict_reuse() {
     );
     let e = ReaderBuilder::new().max_dict_size(0).build(&two[..]);
     assert_eq!(e.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+}
+
+/// Writes the seeds of the fuzz target `dict_stream` (`fuzz/RUNBOOK.md` §1): the fixture streams,
+/// and streams written as Go's `FuzzDictStreamRef` writes its seeds, with the edits it adds, and
+/// round trips with each fixture dictionary. The application dictionaries of the target are
+/// `L6` and `c4k`, bits 0 and 1 of the flags.
+#[test]
+#[ignore = "writes fuzz/corpus, see fuzz/RUNBOOK.md §1"]
+fn write_fuzz_seeds() {
+    let fx = Fixtures::load();
+    let (app0, app1, other) = (fx.dict("L6"), fx.dict("c4k"), fx.dict("sawyer"));
+    let seed = |flags: u8, edits: &[u8], s: &[u8]| {
+        [&[flags, (edits.len() / 2) as u8][..], edits, s].concat()
+    };
+    let mut seeds = Vec::new();
+    for (name, b) in &fx.files {
+        if name.starts_with("streams/") {
+            seeds.push(seed(3, &[], b));
+            seeds.push(seed(0, &[], b));
+        }
+    }
+    let mut all = Vec::new();
+    let opts: [(Option<&Dict>, bool, Option<Level>, bool); 6] = [
+        (Some(&app0), false, Some(Level::Balanced), false),
+        (Some(&app0), true, Some(Level::BalancedSimd), false),
+        (Some(&app1), true, Some(Level::Balanced), true),
+        (Some(&app1), false, Some(Level::FastestSimd), true),
+        (Some(&other), false, Some(Level::Smallest), false),
+        (None, false, Some(Level::SuperFastSimd), false),
+    ];
+    for (i, (d, by_id, level, index)) in opts.into_iter().enumerate() {
+        // The random bytes give stored blocks.
+        let data = [records(10 + i as u64, 20 << 10), random(i as u64, 9000)].concat();
+        let s = if index {
+            let b = WriterBuilder::new()
+                .block_size(32 << 10)
+                .level(level.unwrap());
+            let b = match d {
+                Some(d) if by_id => b.dict_id(d.clone()),
+                Some(d) => b.dict(d.clone()),
+                None => b,
+            };
+            let mut w = b.append_index().build(Vec::new()).unwrap();
+            w.write_all(&data).unwrap();
+            w.finish().unwrap()
+        } else {
+            let mut c = Cfg::new(&app0, 32 << 10);
+            (c.dict, c.by_id, c.level, c.method) = (d.cloned(), by_id, level, i % 3);
+            c.write(&data)
+        };
+        seeds.push(seed(i as u8 & 7, &[], &s));
+        all.extend(s);
+    }
+    // The first stream embeds the dictionary that the second names: without it from the
+    // application, that one stops.
+    seeds.extend([
+        seed(3, &[], &all),
+        seed(2 | 4, &[], &all),
+        seed(1 | 8, &[], &all),
+    ]);
+    // A dictionary chunk copied in front of a block, and a block copied to a stream with another
+    // dictionary.
+    seeds.extend([seed(3 | 4, &[1, 5], &all), seed(3 | 4, &[14, 3], &all)]);
+    // The first stream without its EOF chunk: readers stop at the identifier after it.
+    let mut n = 0;
+    let mut b = &all[..];
+    while b[0] != CHUNK_TYPE_EOF {
+        b = &b[CHUNK_HEADER_SIZE + read_chunk_len(&b[1..])..];
+        n += 1;
+    }
+    seeds.push(seed(3, &[n, 255], &all));
+    // With the index of all, which lists the streams (SPEC_DICT.md 3.4).
+    let idx = crate::index::index_stream(&all[..]).unwrap();
+    seeds.push(seed(3 | 4, &[], &[&all[..], &idx].concat()));
+    // Round trips with every dictionary, at levels and block sizes that vary with it.
+    let data = records(7, 6000);
+    for i in 0..fx.files.keys().filter(|n| n.starts_with("dicts/")).count() as u8 {
+        let flags = 0x10 | (i & 3) << 5;
+        seeds.push(
+            [
+                &[flags, i, i.wrapping_mul(5), i, i.wrapping_mul(3)][..],
+                &data,
+            ]
+            .concat(),
+        );
+    }
+    crate::fuzz_seeds::save("dict_stream", seeds);
 }
