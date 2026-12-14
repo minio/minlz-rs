@@ -13,3 +13,5 @@
 // limitations under the License.
 
 //! The dictionary builder.
+
+mod cover;
