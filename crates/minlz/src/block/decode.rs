@@ -57,9 +57,32 @@ pub(super) struct Book<'a> {
 ///   single allocation.
 /// - The bytes in `dst_ptr[..dlen]` may be uninitialised on entry; on
 ///   `Ok(())` they are fully written.
+#[inline(never)]
 pub(super) unsafe fn minlz_decode(dst_ptr: *mut u8, dlen: usize, src: &[u8]) -> Result<(), Error> {
+    page_align();
     // SAFETY: the caller's contract, without content and phrase book.
     unsafe { decode::<false, false>(dst_ptr, 0, dlen, src, 1, &[], None) }
+}
+
+/// Starts the code after it at a 64-byte boundary in the function's own 4 KiB page: an alignment
+/// directive that pads at most 1 byte, so not at all, still aligns the function to a page, and a
+/// jump skips the padding to the next 64 bytes. The code of [`minlz_decode`], under 4 KiB, then
+/// lies the same wherever the linker puts it. Across a page, or at other offsets from 64 bytes,
+/// the decode loop of blocks of type 0 ran up to 10% slower on AMD Zen 5, at places that
+/// unrelated changes to the crate gave it. The linker skips up to 4 KiB before the function.
+#[inline(always)]
+fn page_align() {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: alignment directives, and a jump over their padding to the code after them.
+    unsafe {
+        core::arch::asm!(
+            ".p2align 12, 0x90, 1",
+            "jmp 2f",
+            ".p2align 6, 0xcc",
+            "2:",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 /// Decodes `src`, the body of a MinLZ block of type 3, or of type 5 with `book`, after the
