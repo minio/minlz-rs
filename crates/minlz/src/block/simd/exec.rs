@@ -796,6 +796,18 @@ impl Tier {
         let _ = (&dst, cx, lits, c, cur, end, &st);
         match self {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Tier::Avx512 | Tier::Avx512Esc if cx.cont.is_none() => {
+                use super::exec_avx512::*;
+                let f: EntRawFn = match (c.flat, c.delta) {
+                    (true, true) => exec_ent_flat_delta_avx512,
+                    (true, false) => exec_ent_flat_avx512,
+                    (false, true) => exec_ent_delta_avx512,
+                    (false, false) => exec_ent_avx512,
+                };
+                // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
+                k + unsafe { exec_ent_raw_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
+            }
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => {
                 use super::exec_avx2::*;
                 let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {

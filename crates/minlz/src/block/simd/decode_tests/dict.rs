@@ -30,7 +30,7 @@ use crate::block::simd::decode::{
     Chunk, Ctx, FORCE_PLACE, decode_simd_dict, decode_simd_dict_at, ent_stats, off_stats,
 };
 use crate::block::simd::exec::{Book, Tier, exec_ent, simd_tiers};
-use crate::block::simd::{MAX_LONG, PAD, simd_header_of};
+use crate::block::simd::{MAX_LONG, OFF_TAB, PAD, simd_header_of};
 use crate::dict::{Dict, DictTables, MAX_DICT_CONTENT_SIZE, PAD as DICT_PAD};
 use crate::guard::Buffer;
 use crate::pivco::kernel::Tier as PivcoTier;
@@ -886,6 +886,151 @@ fn simd_exec_ent_random() {
             ran[0],
             ran[1]
         );
+    }
+}
+
+/// The entry loops of every tier keep to the memory rules for any stream bytes (see the module
+/// docs of `exec`): they read the streams and the literals no further than [`exec_ent`] would,
+/// entries and the content in place no further than their padding, and write nothing at the
+/// end of the output or past it. Each buffer ends at a guard page there, the content and dst
+/// start at one every other run, and the bytes are random: mostly valid tokens and lengths, so
+/// runs reach past the first operations, with tokens above 199 and lengths above 33.
+#[test]
+#[cfg_attr(miri, ignore = "the vector loops don't run under Miri")]
+fn simd_exec_ent_any_bytes() {
+    let mut rng = Rng(13);
+    let entries = test_dict_entries(&mut rng, 70);
+    let (d, _) = test_simd_dict(b"", None, None, Some(&entries));
+    let ph = d.phrases().unwrap();
+    let mut g: [Buffer; 9] = core::array::from_fn(|_| Buffer::new(1 << 18).unwrap());
+    let [gt, gl, go, ge, gr, gd, gs, gc, gb] = &mut g;
+    let bk = gb.slice(ph.book().len(), true);
+    bk.copy_from_slice(ph.book());
+    let book = Book::at(ph, bk);
+    let tiers: Vec<Tier> = Tier::tiers()
+        .into_iter()
+        .filter(|&t| t != Tier::Go)
+        .collect();
+    // The operations each tier ran.
+    let mut ran = vec![0; tiers.len()];
+    for i in 0..20000 {
+        let (delta, flat, in_place, ents) = (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0);
+        let n = 1 + rng.intn(100);
+        let mut v = [
+            vec![0u8; n + 7],
+            vec![0; 1000],
+            vec![0; 1000],
+            vec![0; 1000],
+        ];
+        for s in &mut v {
+            rng.read(s);
+        }
+        if i & 16 != 0 {
+            v[0].iter_mut()
+                .for_each(|t| *t %= if ents { 200 } else { 136 });
+            v[1].iter_mut().for_each(|l| *l %= 34);
+        }
+        if !ents {
+            // Blocks of type 2 have no entries: the stats reject their tokens from 136 up.
+            v[0].iter_mut().for_each(|t| *t %= 136);
+        }
+        // What exec_ent reads: literal lengths, offset symbols, escapes and raw bits, and the
+        // literals.
+        let (mut li, mut oi, mut gi, mut bits, mut nl) = (0, 0, 0, 0, 0);
+        for &t in &v[0][..n] {
+            let t = usize::from(t);
+            if t & 2 != 0 {
+                let mut l = usize::from(v[1][li]);
+                li += 1;
+                if l > MAX_LEN {
+                    l += usize::from(v[3][gi]);
+                    gi += 1;
+                }
+                nl += l;
+            }
+            let ml = t >> 2;
+            if ml > MAX_LEN + 1 {
+                bits += ml - 34;
+                continue;
+            }
+            if t & 1 == 0 {
+                bits += (OFF_TAB[usize::from(v[2][oi])] >> 24) as usize;
+                oi += 1;
+            }
+            if ml > MAX_LEN {
+                gi += 1;
+            }
+        }
+        let mut raw = vec![0; bits / 8 + 8];
+        rng.read(&mut raw);
+        let mut lv = vec![0; nl + PAD];
+        rng.read(&mut lv);
+        let at = |g: &mut Buffer, b: &[u8], end: bool| -> *const u8 {
+            let s = g.slice(b.len(), end);
+            s.copy_from_slice(b);
+            s.as_ptr()
+        };
+        let cl = if in_place { 1 + rng.intn(3000) } else { 0 };
+        let start = cl.max(if flat { MAX_LEN } else { 1 }) + rng.intn(100);
+        let size = start - cl + 96 + rng.intn(3000);
+        let ptrs = [
+            at(gt, &v[0], true),
+            at(gl, &v[1][..li + 8], true),
+            at(go, &v[2][..oi + 8], true),
+            at(ge, &v[3][..gi], true),
+            at(gr, &raw, true),
+            at(gs, &lv, true),
+        ];
+        let mut cont = vec![0; cl + DICT_PAD];
+        rng.read(&mut cont);
+        let cp = at(gc, &cont, i & 32 != 0);
+        for (ti, &tier) in tiers.iter().enumerate() {
+            // SAFETY: the buffers above hold what their slices say.
+            let (tok, ll, offc, esc, rw, lits, cont) = unsafe {
+                use core::slice::from_raw_parts as sl;
+                (
+                    sl(ptrs[0], n + 7),
+                    sl(ptrs[1], li + 8),
+                    sl(ptrs[2], oi + 8),
+                    sl(ptrs[3], gi),
+                    sl(ptrs[4], raw.len()),
+                    sl(ptrs[5], lv.len()),
+                    sl(cp, cont.len()),
+                )
+            };
+            let c = Chunk {
+                tok,
+                ll,
+                offc,
+                esc,
+                raw: rw,
+                n_tok: n,
+                n_ll: li,
+                n_off: oi,
+                n_esc: gi,
+                bits,
+                delta,
+                flat,
+            };
+            let cx = ent_ctx(cl, 1, in_place.then_some(cont), ents.then_some(book));
+            let o = cx.o();
+            let dst = gd.slice(size, i & 64 != 0);
+            rng.read(dst);
+            let mut st = [start, 0, 1 + rng.intn(1 << 20), 0];
+            // SAFETY: the tier comes from Tier::tiers, and the streams, literals, content and
+            // book hold what exec_ent reads for these operations, as the memory rules say.
+            let k =
+                unsafe { tier.exec_ent_asm(dst, &cx, lits, &c, 0, n, [0; 4], o + size, &mut st) };
+            assert!(
+                k <= n && st[0] <= o + size && st[1] <= nl,
+                "{tier:?} case {i}: ran {k}, state {st:?}, end {}",
+                o + size
+            );
+            ran[ti] += k;
+        }
+    }
+    for (t, r) in tiers.iter().zip(ran) {
+        assert!(r > 100000, "{t:?}: ran {r} operations");
     }
 }
 
