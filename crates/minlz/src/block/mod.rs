@@ -611,8 +611,13 @@ pub(crate) fn encode_chunk_body_dict(
     dict: &Dict,
     level: Level,
 ) -> Result<(usize, ChunkBlock), Error> {
+    let cl = dict.content_size();
+    debug_assert!(
+        src[..cl] == *dict.content().bytes(),
+        "no content before the block"
+    );
     // Until the dictionary encoders land: blocks of types 0 and 1, which decode with any dictionary.
-    let n = encode_chunk_body(dst, start, &src[dict.content_size()..], level)?;
+    let n = encode_chunk_body(dst, start, &src[cl..], level)?;
     let chunk = if level.is_simd() {
         ChunkBlock::Simd
     } else {

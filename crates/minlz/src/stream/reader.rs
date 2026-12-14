@@ -944,7 +944,7 @@ impl<R: Read> Reader<R> {
     /// One that the reader has with the same bytes stands in for it, so decode buffers that hold
     /// its content keep it.
     fn embedded_dict(&mut self, n: usize) -> Result<Dict> {
-        if n < DICT_ID_SIZE + 2 || n > dict::MAX_SIZE {
+        if !(DICT_ID_SIZE + 2..=dict::MAX_SIZE).contains(&n) {
             return Err(Error::Corrupt.into());
         }
         if n > self.max_dict_size {

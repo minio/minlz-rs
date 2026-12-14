@@ -34,8 +34,21 @@
 //! decoders without SIMD support reject the stream at once, instead of failing at the first SIMD
 //! chunk. [`Reader`] rejects SIMD chunks in streams without the flag. Blocks that don't compress
 //! are stored uncompressed, as at the other levels.
+//!
+//! # Dictionaries
+//!
+//! With a [`Dict`](crate::Dict), [`WriterBuilder::dict`] embeds the dictionary in the stream
+//! (chunk 0x21) and [`WriterBuilder::dict_id`] names it by its ID (chunk 0x22), right after the
+//! stream identifier, whose extension byte flags it (`SPEC_DICT.md` 3). Blocks hold the block
+//! size less the content of the dictionary. Readers find embedded dictionaries in the stream, and
+//! those named by ID in [`ReaderBuilder::dicts`] or from [`ReaderBuilder::dict_resolver`]; each
+//! stream of a file has its own dictionary or none. Without the named one, a reader stops at its
+//! chunk with [`Error::DictMissing`]. Such streams need a decoder for MinLZ format specification
+//! v1.2 or later, and their indexes list them (chunk 0x41).
 
 mod crc;
+#[cfg(test)]
+mod dict_tests;
 mod error;
 mod format;
 mod mt_pool;

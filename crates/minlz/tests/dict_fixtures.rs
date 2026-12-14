@@ -16,11 +16,13 @@
 //! `_helpers/dictgo` with Go's noasm encoders, which the Rust encoders follow (see its manifest).
 //!
 //! With `MINLZ_DICTGO` set to a build of `_helpers/dictgo`, the live tests also check Rust's
-//! blocks against Go's.
+//! blocks against Go's, and with `MINLZ_GO_CMD` set to a Go `cmd/mz` its streams with
+//! dictionaries against Rust's.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use minlz::stream::{Error as StreamError, MtWriterBuilder, ReaderBuilder, WriterBuilder};
 use minlz::{Dict, Level};
 
 #[allow(dead_code)]
@@ -312,4 +314,262 @@ fn go_decodes_rust_blocks() {
             assert!(go.decode(&d, &enc) == src, "{name} L{level}");
         }
     }
+}
+
+/// The block types of the data chunks of `stream`.
+fn stream_block_types(stream: &[u8]) -> Vec<u8> {
+    let mut types = Vec::new();
+    let mut b = stream;
+    while b.len() >= 4 {
+        let n = b[1] as usize | (b[2] as usize) << 8 | (b[3] as usize) << 16;
+        let at = match b[0] {
+            0x02 | 0x03 => Some(4 + 4),
+            0x10 => Some(4 + 8),
+            _ => None,
+        };
+        if let Some(at) = at {
+            // The header varint of the block; block_type reads it after an indicator byte.
+            types.push(block_type(&b[at - 1..]));
+        }
+        b = &b[4 + n..];
+    }
+    types
+}
+
+fn read_all(stream: &[u8], dicts: &[Dict]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut r = ReaderBuilder::new()
+        .dicts(dicts.iter().cloned())
+        .build(stream)?;
+    let mut out = Vec::new();
+    r.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Checks that `stream` decodes to `want` with `dicts`: with Read, decode_concurrent and a skip.
+fn check_stream(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
+    use std::io::Read;
+    let got = read_all(stream, dicts).unwrap_or_else(|e| panic!("{name}: Read: {e}"));
+    assert!(got == want, "{name}: Read");
+    let r = || {
+        ReaderBuilder::new()
+            .dicts(dicts.iter().cloned())
+            .build(stream)
+            .unwrap()
+    };
+    let mut got = Vec::new();
+    r().decode_concurrent(&mut got, 4)
+        .unwrap_or_else(|e| panic!("{name}: decode_concurrent: {e}"));
+    assert!(got == want, "{name}: decode_concurrent");
+    let off = want.len() / 3;
+    let mut rs = r();
+    rs.skip(off as u64)
+        .unwrap_or_else(|e| panic!("{name}: skip: {e}"));
+    let mut rest = Vec::new();
+    rs.read_to_end(&mut rest)
+        .unwrap_or_else(|e| panic!("{name}: read after skip: {e}"));
+    assert!(rest == want[off..], "{name}: skip");
+}
+
+/// Reports whether `e` is a missing dictionary with ID `id`.
+fn is_missing(e: &std::io::Error, id: u64) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+        && matches!(
+            e.get_ref().and_then(|i| i.downcast_ref::<StreamError>()),
+            Some(&StreamError::DictMissing(m)) if m == id
+        )
+}
+
+/// Go's streams decode with the dictionaries the manifest names, and stop at the 0x22 chunk with
+/// the ID of the missing one without them. Streams that embed their dictionaries need none.
+#[test]
+fn streams_decode() {
+    let fx = Fixtures::load();
+    let (mut done, mut pending, mut types) = (0, 0, [0; 6]);
+    for f in fx.lines("stream") {
+        let &[file, inputs, dicts] = &f[..] else {
+            panic!("stream line {f:?}")
+        };
+        let stream = fx.file(file);
+        let bt = stream_block_types(stream);
+        if bt.iter().any(|t| DECODE_PENDING.contains(t)) {
+            pending += 1;
+            continue;
+        }
+        bt.iter().for_each(|&t| types[t as usize] += 1);
+        let want: Vec<u8> = inputs
+            .split('+')
+            .flat_map(|i| fx.input(i).to_vec())
+            .collect();
+        let ds: Vec<Dict> = match dicts {
+            "-" => Vec::new(),
+            names => names.split(',').map(|n| fx.dict(n)).collect(),
+        };
+        check_stream(file, stream, &want, &ds);
+        if let Some(d) = ds.first() {
+            let e = read_all(stream, &[]).unwrap_err();
+            assert!(is_missing(&e, d.id()), "{file}: {e}");
+            let e = ReaderBuilder::new()
+                .build(stream)
+                .unwrap()
+                .decode_concurrent(std::io::sink(), 2)
+                .unwrap_err();
+            assert!(is_missing(&e, d.id()), "{file}: decode_concurrent: {e}");
+            let e = ReaderBuilder::new()
+                .build(stream)
+                .unwrap()
+                .skip(1 << 40)
+                .unwrap_err();
+            assert!(is_missing(&e, d.id()), "{file}: skip: {e}");
+        }
+        done += 1;
+    }
+    eprintln!("decoded {done} streams with blocks of types {types:?}, {pending} pending");
+    assert!(done + pending >= 5);
+}
+
+/// Runs Go's `cmd/mz` with `args` and `input` on stdin, and returns stdout.
+fn go_mz(go: &str, args: &[&str], input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(go)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn go mz");
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let feed = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().expect("wait");
+    let fed = feed.join().unwrap();
+    assert!(
+        out.status.success(),
+        "go mz {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fed.unwrap();
+    out.stdout
+}
+
+/// Streams with dictionaries between Rust and Go `cmd/mz` (`MINLZ_GO_CMD`, with `-dict` and
+/// `-dict.id`): Go's streams, embedded and by ID, classic and SIMD, decode in Rust, and Rust's,
+/// from both writers, decode in Go.
+#[test]
+fn go_mz_dict_streams() {
+    let Ok(go) = std::env::var("MINLZ_GO_CMD") else {
+        eprintln!("skip: set MINLZ_GO_CMD to a Go cmd/mz with -dict");
+        return;
+    };
+    let fx = Fixtures::load();
+    let dir = std::env::temp_dir().join(format!("minlz-dictstream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = fx.input("stream");
+    let mut types = [0; 6];
+    for name in ["c64k", "L2", "S5", "comment"] {
+        let d = fx.dict(name);
+        let path = dir.join(format!("{name}.mzd"));
+        std::fs::write(&path, d.as_bytes()).unwrap();
+        let path = path.to_str().unwrap();
+        for by_id in [false, true] {
+            let app: &[Dict] = if by_id { std::slice::from_ref(&d) } else { &[] };
+            // Without compression the streams are the same, their 0x41 indexes included: the
+            // identifier, the dictionary chunk, the blocks of the block size less the content.
+            let mut args = vec!["c", "-c", "-0", "-bs=256K", "-cpu=1", "-dict", path];
+            if by_id {
+                args.push("-dict.id");
+            }
+            let go_stored = go_mz(&go, &[&args[..], &["-"]].concat(), data);
+            let b = WriterBuilder::new().block_size(256 << 10).uncompressed();
+            let b = if by_id {
+                b.dict_id(d.clone())
+            } else {
+                b.dict(d.clone())
+            };
+            let mut w = b.append_index().build(Vec::new()).unwrap();
+            std::io::Write::write_all(&mut w, data).unwrap();
+            let stored = w.finish().unwrap();
+            let at = stored
+                .iter()
+                .zip(&go_stored)
+                .take_while(|(a, b)| a == b)
+                .count();
+            assert!(
+                stored == go_stored,
+                "{name} by ID {by_id}: stored stream differs from Go's at {at} of {}/{}: {:x?} {:x?}",
+                stored.len(),
+                go_stored.len(),
+                &stored[at.saturating_sub(4)..(at + 16).min(stored.len())],
+                &go_stored[at.saturating_sub(4)..(at + 16).min(go_stored.len())]
+            );
+            // Go writes, Rust reads.
+            for level in [
+                &["-classic", "-2"][..],
+                &["-1"],
+                &["-3"],
+                &["-classic", "-3"],
+            ] {
+                let mut args = vec!["c", "-c", "-bs=256K", "-dict", path];
+                if by_id {
+                    args.push("-dict.id");
+                }
+                args.extend_from_slice(level);
+                for cpu in ["-cpu=1", "-cpu=4"] {
+                    let s = go_mz(&go, &[&args[..], &[cpu, "-"]].concat(), data);
+                    stream_block_types(&s)
+                        .iter()
+                        .for_each(|&t| types[t as usize] += 1);
+                    let tag = format!("{name} by ID {by_id} {level:?} {cpu}");
+                    check_stream(&tag, &s, data, app);
+                    if by_id {
+                        assert!(is_missing(&read_all(&s, &[]).unwrap_err(), d.id()), "{tag}");
+                    }
+                }
+            }
+            // Rust writes, Go reads.
+            let mut dargs = vec!["d", "-c"];
+            if by_id {
+                dargs.extend_from_slice(&["-dict", path]);
+            }
+            dargs.push("-");
+            for level in [Level::Balanced, Level::BalancedSimd] {
+                let st = {
+                    use std::io::Write;
+                    let b = WriterBuilder::new().block_size(256 << 10).level(level);
+                    let b = if by_id {
+                        b.dict_id(d.clone())
+                    } else {
+                        b.dict(d.clone())
+                    };
+                    let mut w = b.append_index().build(Vec::new()).unwrap();
+                    w.write_all(data).unwrap();
+                    w.finish().unwrap()
+                };
+                let mt = {
+                    use std::io::Write;
+                    let b = MtWriterBuilder::new()
+                        .block_size(256 << 10)
+                        .level(level)
+                        .concurrency(3);
+                    let b = if by_id {
+                        b.dict_id(d.clone())
+                    } else {
+                        b.dict(d.clone())
+                    };
+                    let mut w = b.build(Vec::new()).unwrap();
+                    w.write_all(data).unwrap();
+                    w.finish().unwrap()
+                };
+                for (w, s) in [("Writer", st), ("MtWriter", mt)] {
+                    let got = go_mz(&go, &dargs, &s);
+                    assert!(got == data, "{name} by ID {by_id} {level:?} {w}: Go");
+                }
+            }
+        }
+    }
+    assert!(
+        types[2..].iter().all(|&n| n > 0),
+        "Go's blocks of types 0-5: {types:?}"
+    );
 }

@@ -766,6 +766,11 @@ impl<W: Write + Send + 'static> MtWriter<W> {
 
     /// Submits `data` as blocks, each copied to an input buffer.
     fn write_blocks(&mut self, mut data: &[u8]) -> io::Result<()> {
+        // As in Go, only a block starts a stream with a dictionary: an empty one is the EOF
+        // chunk alone.
+        if data.is_empty() && self.dict.is_some() {
+            return Ok(());
+        }
         self.ensure_header()?;
         while !data.is_empty() {
             self.check_err()?;

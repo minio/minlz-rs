@@ -583,8 +583,9 @@ pub(super) fn check_config(
     Ok(())
 }
 
-/// Resets `idx` for a stream of a writer, with the maximum block size `max_block`. With a
-/// dictionary the index lists the stream, at offset 0, so it is written as a 0x41 chunk
+/// Resets `idx` for a stream of a writer with the maximum block size `max_block`, whose blocks
+/// hold `max_block` less the content of `dict`, which sets the spacing of the entries, as in Go.
+/// With a dictionary the index lists the stream, at offset 0, so it is written as a 0x41 chunk
 /// (`SPEC_DICT.md` 3.4, Go `Writer.Reset`): every entry is in the stream, after its dictionary
 /// chunk.
 pub(super) fn reset_index(
@@ -593,7 +594,7 @@ pub(super) fn reset_index(
     simd: bool,
     dict: Option<&StreamDict>,
 ) {
-    idx.reset(max_block);
+    idx.reset(max_block - dict.map_or(0, |sd| sd.dict.content_size()));
     if let Some(sd) = dict {
         let id = make_dict_stream_header(max_block, simd);
         let mut s = StreamInfo::new(0, &id[CHUNK_HEADER_SIZE + MAGIC_BODY.len()..])
@@ -612,7 +613,7 @@ pub(super) fn reset_index(
 /// or at least a chunk header (Go `calcSkippableFrame`). A `pad` below 2 pads nothing.
 pub(super) fn pad_size(written: u64, pad: u32) -> u64 {
     let pad = pad as u64;
-    if pad < 2 || written % pad == 0 {
+    if pad < 2 || written.is_multiple_of(pad) {
         return 0;
     }
     let mut n = pad - written % pad;
