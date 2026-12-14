@@ -20,6 +20,7 @@
 //! a *repeat position* in the content, and a *comment*.
 //!
 //! A [`Dict`] is immutable, so one can be shared by any number of encoders and decoders.
+//! [`DictBuilder`] builds dictionaries from samples of the data that they will compress.
 //!
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
@@ -39,6 +40,7 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+pub use build::{DictBuild, DictBuilder, ReadAt};
 #[cfg(fuzzing)]
 pub use fuzz::FuzzSections;
 pub(crate) use phrases::{PhraseChains, PhraseTab};
