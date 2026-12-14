@@ -216,7 +216,7 @@ pub(super) fn decode_at(
 /// 20% less for SIMD blocks of 1 MiB (Zen 5). It copies the content once, when it is made, and
 /// keeps the content and room for the largest block it has decoded until it is dropped: make one
 /// per thread or task, not per block. A thread that uses many dictionaries in turn is better
-/// served by [`Dict::decode`]: a decoder for each of 64 dictionaries made decoding 10-35% slower,
+/// served by [`Dict::decode`]: a decoder for each of 64 dictionaries made decoding 10-50% slower,
 /// as their buffers crowd the caches.
 ///
 /// Blocks without a dictionary (types 0 and 1) decode too, after the content as well.
