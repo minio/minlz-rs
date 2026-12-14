@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go's builder tests (`dict_test.go`) that need no phrase books, tables or pass 2.
-//! `tests/dict_build.rs` checks the dictionaries against Go's.
+//! Go's builder tests (`dict_test.go`) that need no dictionary tables. `tests/dict_build.rs`
+//! checks the dictionaries against Go's.
 
 use std::cell::Cell;
 use std::io;
@@ -70,8 +70,9 @@ fn round_trip(d: &Dict, src: &[u8], level: Level) -> usize {
 }
 
 /// Checks builds, which were built for levels, with test the test samples (Go `testDictBuilds`):
-/// the dictionaries parse, also with the reference, have the parts that the builds report, and no
-/// phrase books or tables yet. The test samples encode to `size` with them, and round-trip.
+/// the dictionaries parse, also with the reference, have the parts that the builds report, and
+/// phrase books only at the levels that take them, and no tables yet. The test samples encode to
+/// `size` with them, and round-trip.
 fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
     assert_eq!(builds.len(), levels.len());
     for (r, &level) in builds.iter().zip(levels) {
@@ -86,9 +87,18 @@ fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
         let parts = ID_SIZE + 1 + r.stored_tables + r.stored_phrases + r.stored_content;
         assert_eq!(r.dict.as_bytes().len(), parts, "{level:?}");
         assert_eq!(info.repeat_position, None);
-        // Sink: phrase books at the levels that take entries, and tables at the SIMD levels.
-        assert_eq!((info.phrase_entries, info.tables), (None, [0; 5]));
-        assert_eq!((r.stored_phrases, r.stored_tables), (0, 0));
+        // Sink, 2b: phrase books and tables at the SIMD levels.
+        assert_eq!((info.tables, r.stored_tables), ([0; 5], 0));
+        assert_eq!(
+            r.stored_phrases > 0,
+            info.phrase_entries.is_some(),
+            "{level:?}"
+        );
+        let entries = matches!(
+            level,
+            Level::Fastest | Level::Balanced | Level::Smallest | Level::Ultra
+        );
+        assert!(entries || info.phrase_entries.is_none(), "{level:?}");
         assert!(
             r.size <= r.phrases && r.phrases <= r.content && r.content < r.without,
             "{level:?}: without {}, content {}, phrases {}, size {}",
@@ -344,10 +354,15 @@ fn build_stream() {
             .concurrency(4)
             .build_stream(&r, size as u64, block + content)
             .unwrap();
-        // Sink: pass 2 reads every block but those of the test samples from effort 2, and the
-        // tables of each SIMD level the training blocks.
         let b0 = &builds[0];
-        assert_eq!(r.read.get(), size as u64);
+        // Pass 2 reads every block but those of the test samples from effort 2. Sink, 2b: and the
+        // tables of each SIMD level the training blocks.
+        let pass2 = if effort > 1 {
+            size as u64 - b0.test_bytes
+        } else {
+            0
+        };
+        assert_eq!(r.read.get(), size as u64 + pass2);
         assert_eq!(b0.train_samples + b0.test_samples, 32);
         assert_eq!(b0.train_bytes + b0.test_bytes, size as u64);
         check_builds(&builds, &levels, &test_of(super::MEMORY));
@@ -365,7 +380,12 @@ fn build_stream() {
             .build_stream(&r, size as u64, block + content)
             .unwrap();
         let b0 = &builds[0];
-        assert_eq!(r.read.get(), half);
+        let pass2 = if effort > 1 {
+            size as u64 - b0.test_bytes
+        } else {
+            0
+        };
+        assert_eq!(r.read.get(), half + pass2);
         assert_eq!(b0.train_samples + b0.test_samples, 16);
         assert_eq!(b0.train_bytes + b0.test_bytes, half);
         check_builds(&builds, &levels, &test_of(half));
@@ -558,7 +578,8 @@ fn parallel_error() {
             },
         );
         assert_eq!(r.unwrap_err().to_string(), "stop");
-        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) < 1000);
+        // Other workers may have taken every call before the error.
+        assert!(workers > 1 || calls.load(std::sync::atomic::Ordering::Relaxed) == 11);
         let states = parallel(
             workers,
             1000,

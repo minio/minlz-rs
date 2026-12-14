@@ -151,10 +151,6 @@ pub(super) fn fast_cover(
 /// Returns for each `(keep, size, params)` up to size bytes of content that [`fast_cover`] selects
 /// from the samples with params, from the d-mers that keep doesn't have: content to add to keep.
 /// The params must have the same f, accel and per_sample. Each size of d-mers is counted once.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the builder's pass 2 refills contents with it")
-)]
 pub(super) fn refill(
     data: &[u8],
     lens: &[usize],
