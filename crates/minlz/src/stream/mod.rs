@@ -64,7 +64,6 @@ pub use format::{
 pub(crate) use format::{MAX_STREAM_ID_LEN, parse_stream_id};
 pub use mt_reader::ConcurrentDecode;
 pub use mt_writer::{MtWriter, MtWriterBuilder};
-pub(crate) use reader::simd_chunk_header;
 pub use reader::{Reader, ReaderBuilder, UserChunkCb};
 pub use seek::ReadSeeker;
 pub use writer::{Writer, WriterBuilder, Written};

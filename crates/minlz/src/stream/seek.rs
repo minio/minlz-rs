@@ -20,7 +20,9 @@
 
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
-use crate::index::{CHUNK_TYPE_INDEX, Index, LEGACY_INDEX_CHUNK, restore_index_headers};
+use crate::index::{
+    CHUNK_TYPE_INDEX, CHUNK_TYPE_INDEX_DICT, Index, LEGACY_INDEX_CHUNK, restore_index_headers,
+};
 
 use super::Reader;
 
@@ -29,6 +31,8 @@ use super::Reader;
 /// between the full chunk and the bare form from
 /// [`crate::index::remove_index_headers`].
 const INDEX_HEADER: &[u8; 6] = b"s2idx\x00";
+/// The header of a fully-framed `0x41` index chunk (`SPEC_DICT.md` 3.4).
+const INDEX_DICT_HEADER: &[u8; 6] = b"mZIDx\x00";
 
 /// Random-access wrapper around a [`Reader`].
 ///
@@ -93,10 +97,11 @@ impl<R: Read + Seek> ReadSeeker<R> {
 
     /// Wrap `reader` with seek support, using a separately stored index.
     ///
-    /// `index_bytes` accepts two shapes, detected by the chunk-type byte and the `s2idx\x00`
-    /// header at offset 4:
+    /// `index_bytes` accepts two shapes, detected by the chunk-type byte and the header at
+    /// offset 4:
     ///
-    /// * The full `0x40` chunk (or legacy `0x99` chunk) as emitted by
+    /// * The full `0x40` chunk (or legacy `0x99` chunk, or `0x41` chunk that lists streams) as
+    ///   emitted by
     ///   [`crate::stream::Writer::close_index`] /
     ///   [`crate::stream::Writer::finish`] with `append_index()` /
     ///   [`crate::index::Index::append_to`].
@@ -331,15 +336,17 @@ fn clone_io_err(e: &io::Error) -> io::Error {
 }
 
 /// Returns `true` if `b` carries the chunk-header byte (0x40 or 0x99)
-/// and the canonical `s2idx\x00` header at offset 4 — i.e. it's the
-/// fully-framed index chunk rather than the bare form.
+/// and the canonical `s2idx\x00` header at offset 4, or 0x41 and its
+/// `mZIDx\x00` header — i.e. it's the fully-framed index chunk rather
+/// than the bare form.
 fn looks_like_full_index_chunk(b: &[u8]) -> bool {
     if b.len() < 4 + INDEX_HEADER.len() {
         return false;
     }
-    let chunk_type = b[0];
-    if chunk_type != CHUNK_TYPE_INDEX && chunk_type != LEGACY_INDEX_CHUNK {
-        return false;
-    }
-    &b[4..4 + INDEX_HEADER.len()] == INDEX_HEADER.as_slice()
+    let header = match b[0] {
+        CHUNK_TYPE_INDEX | LEGACY_INDEX_CHUNK => INDEX_HEADER,
+        CHUNK_TYPE_INDEX_DICT => INDEX_DICT_HEADER,
+        _ => return false,
+    };
+    &b[4..4 + header.len()] == header.as_slice()
 }

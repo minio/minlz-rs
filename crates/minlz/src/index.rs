@@ -19,18 +19,23 @@
 //! delta-encodes them as signed zigzag varints, so signed arithmetic is
 //! confined to the codec internals here.
 //!
-//! Wire format: `SPEC.md` §4.12.
+//! Wire format: `SPEC.md` §4.12, and for indexes that list streams (chunk 0x41) `SPEC_DICT.md` 3.4.
 
 use core::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use crate::block::simd;
+use crate::dict::{
+    Dict, IdDisplay, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE, SIMD_DICT_BLOCK_TYPE,
+    SIMD_PHRASE_BLOCK_TYPE,
+};
 use crate::stream::{
     Error as StreamError, MAX_BLOCK_SIZE, MAX_STREAM_ID_LEN, MAX_USER_CHUNK_SIZE, parse_stream_id,
 };
 
 /// Errors from index parsing and construction. The public API returns them as [`io::Error`]s:
 /// `Truncated` → `UnexpectedEof`, `BadFormat` → `Unsupported`, `Invalid` → `InvalidData`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Error {
     /// The index data ended mid-parse (truncated chunk, varint, or trailer).
     Truncated,
@@ -72,13 +77,20 @@ pub(crate) type Result<T> = core::result::Result<T, Error>;
 
 /// MinLZ index chunk ID.
 pub const CHUNK_TYPE_INDEX: u8 = 0x40;
+/// Chunk ID of indexes that list streams, as indexes of streams with dictionaries do
+/// (`SPEC_DICT.md` 3.4).
+pub const CHUNK_TYPE_INDEX_DICT: u8 = 0x41;
 /// Legacy S2 / Snappy index chunk ID.  Accepted on [`Index::load`]
 /// but never emitted.
 pub const LEGACY_INDEX_CHUNK: u8 = 0x99;
 
 const INDEX_HEADER: &[u8; 6] = b"s2idx\x00";
 const INDEX_TRAILER: &[u8; 6] = b"\x00xdi2s";
+const INDEX_DICT_HEADER: &[u8; 6] = b"mZIDx\x00";
+const INDEX_DICT_TRAILER: &[u8; 6] = b"\x00xDIZm";
 const MAX_INDEX_ENTRIES: usize = 1 << 16;
+/// The most streams an index lists.
+const MAX_INDEX_STREAMS: usize = 1 << 17;
 const MIN_INDEX_DIST: u64 = 1 << 20;
 const SKIPPABLE_FRAME_HEADER: usize = 4;
 const MAX_VARINT_LEN_64: usize = 10;
@@ -91,13 +103,23 @@ const CHUNK_TYPE_MINLZ_COMPRESSED_DATA: u8 = 0x02;
 const CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC: u8 = 0x03;
 const CHUNK_TYPE_MINLZ_SIMD: u8 = 0x10;
 const CHUNK_TYPE_EOF: u8 = 0x20;
+const CHUNK_TYPE_DICT: u8 = 0x21;
+const CHUNK_TYPE_DICT_ID: u8 = 0x22;
+const CHUNK_TYPE_SEARCH_INFO: u8 = 0x44;
+const CHUNK_TYPE_REMOTE_BLOCK_REF: u8 = 0x47;
 const CHUNK_TYPE_STREAM_IDENTIFIER: u8 = 0xff;
 const MAX_NON_SKIPPABLE_CHUNK: u8 = 0x3f;
+const CHUNK_HEADER_SIZE: usize = 4;
 const CHECKSUM_SIZE: usize = 4;
+const SIMD_HASH_SIZE: usize = 8;
+const DICT_ID_SIZE: usize = 8;
+const STREAM_FLAG_EXT: u8 = 1 << 7;
 const MAGIC_BODY_MINLZ: &[u8] = b"MinLz";
 const MAGIC_BODY_S2: &[u8] = b"S2sTwO";
 const MAGIC_BODY_SNAPPY: &[u8] = b"sNaPpY";
 const MAGIC_BODY_LEN: usize = 6;
+/// The longest identifier a [`StreamInfo`] holds: the stream info byte and its extension bytes.
+const MAX_ID_LEN: usize = MAX_STREAM_ID_LEN - MAGIC_BODY_MINLZ.len();
 
 /// Pair of `(compressed, uncompressed)` stream offsets, in bytes from the
 /// start of the stream.  Sorted ascending by both fields inside an [`Index`].
@@ -107,6 +129,139 @@ pub struct OffsetPair {
     pub compressed: u64,
     /// Uncompressed offset corresponding to the same point in the stream.
     pub uncompressed: u64,
+}
+
+/// A stream that an index lists (`SPEC_DICT.md` 3.4): where its stream identifier is, what the
+/// identifier says, and the dictionary chunk after it. A decoder that starts at an entry of the
+/// stream reads them first, and checks that they are what the index lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamInfo {
+    offset: u64,
+    max_block_size: usize,
+    simd: bool,
+    has_dict: bool,
+    dict_id: u64,
+    /// The size of the 0x21 chunk, its header included, or 0 for a 0x22 chunk.
+    dict_size: u32,
+    /// The stream info byte and the extension bytes, `id_len` of them; none for the S2 and
+    /// Snappy streams that [`index_stream`] tracks, which no index lists.
+    id: [u8; MAX_ID_LEN],
+    id_len: u8,
+}
+
+impl StreamInfo {
+    /// The stream at compressed offset `offset` whose identifier holds the stream info and
+    /// extension bytes `id`, without a dictionary chunk yet (Go `newStreamInfo`).
+    pub(crate) fn new(offset: u64, id: &[u8]) -> Result<StreamInfo> {
+        debug_assert!(!id.is_empty());
+        if id.len() > MAX_ID_LEN {
+            return Err(Error::BadFormat("stream identifier of a later version"));
+        }
+        let mut body = [0; MAX_STREAM_ID_LEN];
+        body[..MAGIC_BODY_MINLZ.len()].copy_from_slice(MAGIC_BODY_MINLZ);
+        body[MAGIC_BODY_MINLZ.len()..][..id.len()].copy_from_slice(id);
+        let sid =
+            parse_stream_id(&body[..MAGIC_BODY_MINLZ.len() + id.len()]).map_err(|e| match e {
+                StreamError::Unsupported => {
+                    Error::BadFormat("stream identifier of a later version")
+                }
+                _ => Error::Invalid("bad stream identifier"),
+            })?;
+        let mut s = StreamInfo::unnamed(offset);
+        s.id[..id.len()].copy_from_slice(id);
+        s.id_len = id.len() as u8;
+        (s.max_block_size, s.simd, s.has_dict) = (sid.max_block, sid.simd, sid.dict);
+        Ok(s)
+    }
+
+    /// A stream at `offset` without a MinLZ identifier, an S2 or Snappy stream.
+    fn unnamed(offset: u64) -> StreamInfo {
+        StreamInfo {
+            offset,
+            max_block_size: MAX_BLOCK_SIZE,
+            simd: false,
+            has_dict: false,
+            dict_id: 0,
+            dict_size: 0,
+            id: [0; MAX_ID_LEN],
+            id_len: 0,
+        }
+    }
+
+    /// Sets the dictionary chunk of a stream with the dictionary flag: the dictionary `id`, and
+    /// the size of a 0x21 chunk with its header, or 0 for a 0x22 chunk.
+    pub(crate) fn set_dict(&mut self, id: u64, chunk_size: usize) {
+        debug_assert!(self.has_dict && chunk_size <= CHUNK_HEADER_SIZE + MAX_USER_CHUNK_SIZE);
+        (self.dict_id, self.dict_size) = (id, chunk_size as u32);
+    }
+
+    /// The compressed offset of the stream identifier.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The maximum block size of the stream identifier.
+    pub fn max_block_size(&self) -> usize {
+        self.max_block_size
+    }
+
+    /// Whether the stream may hold SIMD blocks.
+    pub fn simd(&self) -> bool {
+        self.simd
+    }
+
+    /// The ID of the stream's dictionary, whose chunk follows the stream identifier, or `None`
+    /// if the stream has no dictionary.
+    pub fn dict_id(&self) -> Option<u64> {
+        self.has_dict.then_some(self.dict_id)
+    }
+
+    /// The size of the chunk (0x21) that embeds the stream's dictionary, its 4-byte header
+    /// included, or `None` if the stream names its dictionary by its ID (chunk 0x22) or has none.
+    pub fn dict_chunk_size(&self) -> Option<usize> {
+        (self.dict_size > 0).then_some(self.dict_size as usize)
+    }
+
+    /// The stream info byte and the extension bytes of the stream identifier, as stored
+    /// (`SPEC.md` 4.1).
+    pub fn identifier(&self) -> &[u8] {
+        &self.id[..self.id_len as usize]
+    }
+
+    /// The size of the identifier chunk and the dictionary chunk, chunk headers included: an
+    /// entry at the identifier decodes from this far after it.
+    pub(crate) fn start_len(&self) -> u64 {
+        let mut n = CHUNK_HEADER_SIZE + MAGIC_BODY_MINLZ.len() + self.id_len as usize;
+        if self.dict_size > 0 {
+            n += self.dict_size as usize;
+        } else if self.has_dict {
+            n += CHUNK_HEADER_SIZE + DICT_ID_SIZE;
+        }
+        n as u64
+    }
+}
+
+/// An entry of an index, where decoding can start, from [`Index::find_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IndexEntry<'a> {
+    /// Compressed offset of the entry.
+    pub compressed: u64,
+    /// Uncompressed offset of the entry.
+    pub uncompressed: u64,
+    /// The stream of the entry in [`Index::streams`], which decoding from the entry starts with:
+    /// its identifier and dictionary chunk come first (`SPEC_DICT.md` 3.4). `None` for indexes
+    /// that list no streams, and for the implicit entry at 0, 0, as for those of the indexes
+    /// that [`Index::load_stream`] joins, at the start of their data.
+    pub stream: Option<&'a StreamInfo>,
+}
+
+/// Where the data of an index that [`Index::load_stream`] joined starts, and whether that index
+/// lists no streams: entries there decode as those of such indexes do.
+#[derive(Debug, Clone, Copy)]
+struct IndexLink {
+    c: u64,
+    lenient: bool,
 }
 
 /// MinLZ stream index.
@@ -126,6 +281,13 @@ pub struct Index {
     /// Index entries.  Sorted ascending by both offsets.
     offsets: Vec<OffsetPair>,
     est_block_uncomp: u64,
+    /// The streams the index lists, ascending by offset: the stream of each stored entry, and
+    /// maybe others.
+    streams: Vec<StreamInfo>,
+    /// Set if the index lists streams, which chunk 0x41 stores, also if it lists none.
+    list_streams: bool,
+    /// The indexes that `load_stream` joined, by offset, if one of them lists streams.
+    links: Vec<IndexLink>,
 }
 
 impl Index {
@@ -150,6 +312,13 @@ impl Index {
         &self.offsets
     }
 
+    /// The streams that the index lists, ascending by offset: the stream of each stored entry,
+    /// and maybe others. Indexes of streams with dictionaries list them (chunk 0x41,
+    /// `SPEC_DICT.md` 3.4); other indexes (chunk 0x40) list none.
+    pub fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
     /// Reset to an empty index ready to receive entries for a stream whose
     /// maximum block size is `max_block`.  Matches Go `Index.reset`.
     pub fn reset(&mut self, max_block: usize) {
@@ -162,6 +331,18 @@ impl Index {
         self.total_uncompressed = None;
         self.total_compressed = None;
         self.offsets.clear();
+        self.streams.clear();
+        self.list_streams = false;
+        self.links.clear();
+    }
+
+    /// Lists the stream `s`, after those listed, so the index is stored in chunk 0x41. The writer
+    /// lists the stream it writes when it has a dictionary (`SPEC_DICT.md` 3.4).
+    #[allow(dead_code)] // The writer of streams with a dictionary calls it.
+    pub(crate) fn list_stream(&mut self, s: StreamInfo) {
+        debug_assert!(self.streams.last().is_none_or(|l| l.offset < s.offset));
+        self.streams.push(s);
+        self.list_streams = true;
     }
 
     /// Estimated uncompressed block size used by the delta encoder. Internal
@@ -265,28 +446,97 @@ impl Index {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn find(&self, uncompressed_offset: u64) -> OffsetPair {
-        if self.offsets.is_empty() {
-            return OffsetPair::default();
-        }
+        self.entry_number(uncompressed_offset)
+            .map_or_else(OffsetPair::default, |n| self.offsets[n])
+    }
+
+    /// The number of the entry that [`find`](Self::find) finds, or `None` for the implicit
+    /// entry at 0, 0 (Go `Index.find`).
+    fn entry_number(&self, uncompressed_offset: u64) -> Option<usize> {
         if self.offsets.len() > 200 {
-            let n = self
-                .offsets
-                .partition_point(|p| p.uncompressed <= uncompressed_offset);
             // An index may omit the (0, 0) entry; it is still implied.
-            return if n == 0 {
-                OffsetPair::default()
-            } else {
-                self.offsets[n - 1]
-            };
+            return self
+                .offsets
+                .partition_point(|p| p.uncompressed <= uncompressed_offset)
+                .checked_sub(1);
         }
-        let mut best = OffsetPair::default();
-        for &p in &self.offsets {
-            if p.uncompressed > uncompressed_offset {
-                break;
+        self.offsets
+            .iter()
+            .take_while(|p| p.uncompressed <= uncompressed_offset)
+            .count()
+            .checked_sub(1)
+    }
+
+    /// The entry that [`find`](Self::find) finds for `uncompressed_offset`, with its stream if
+    /// the index lists streams. A decoder that starts at an entry with a stream first reads the
+    /// stream identifier and the dictionary chunk at the offset of the stream, and checks that
+    /// they are what the index lists (`SPEC_DICT.md` 3.4).
+    ///
+    /// Equivalent to Go's `Index.FindEntry`, with offsets past the end clamped as by `find`.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::InvalidData`] if the index lists streams, but none for the entry. Loaded
+    /// indexes always list it; entries [`add`](Self::add)ed before the first listed stream don't
+    /// have one.
+    pub fn find_entry(&self, uncompressed_offset: u64) -> io::Result<IndexEntry<'_>> {
+        let Some(n) = self.entry_number(uncompressed_offset) else {
+            return Ok(IndexEntry {
+                compressed: 0,
+                uncompressed: 0,
+                stream: None,
+            });
+        };
+        let OffsetPair {
+            compressed: c,
+            uncompressed: u,
+        } = self.offsets[n];
+        let mut stream = None;
+        if !self.streams.is_empty() && !self.lenient(c) {
+            // At the start of a joined index, the entry is its implicit one, which needs no
+            // listed stream.
+            match self.stream_at(c) {
+                Some(k) if self.streams[k].offset == c || !self.link_start(c) => {
+                    stream = Some(&self.streams[k]);
+                }
+                _ if !self.link_start(c) => {
+                    return Err(Error::Invalid("entry without a listed stream").into());
+                }
+                _ => {}
             }
-            best = p;
         }
-        best
+        Ok(IndexEntry {
+            compressed: c,
+            uncompressed: u,
+            stream,
+        })
+    }
+
+    /// The number of the listed stream with the largest offset at or below the compressed
+    /// offset `c`, which is the stream of an entry at `c`.
+    pub(crate) fn stream_at(&self, c: u64) -> Option<usize> {
+        self.streams
+            .partition_point(|s| s.offset <= c)
+            .checked_sub(1)
+    }
+
+    /// Whether the compressed offset `c` is in the data of a joined index that lists no streams.
+    pub(crate) fn lenient(&self, c: u64) -> bool {
+        let n = self.links.partition_point(|l| l.c <= c);
+        n > 0 && self.links[n - 1].lenient
+    }
+
+    /// Whether the data of a joined index starts at the compressed offset `c`. An entry there is
+    /// the implicit entry 0, 0 of that index, which needs no listed stream (`SPEC_DICT.md` 3.4).
+    pub(crate) fn link_start(&self, c: u64) -> bool {
+        self.links.binary_search_by_key(&c, |l| l.c).is_ok()
+    }
+
+    /// The start of the data of the joined index after the one of compressed offset `c`, or
+    /// `u64::MAX`.
+    #[allow(dead_code)] // The reader that starts at entries calls it.
+    pub(crate) fn next_link(&self, c: u64) -> u64 {
+        let n = self.links.partition_point(|l| l.c <= c);
+        self.links.get(n).map_or(u64::MAX, |l| l.c)
     }
 
     /// Reduce entry count to ≤ 65 535 by dropping entries while widening
@@ -333,8 +583,8 @@ impl Index {
         self.offsets.truncate(j);
     }
 
-    /// Encode this index into `buf` as a self-contained 0x40 chunk.
-    /// The chunk includes header, trailer, and chunk-length prefix — the
+    /// Encode this index into `buf` as a self-contained 0x40 chunk, or a 0x41 chunk if it lists
+    /// streams. The chunk includes header, trailer, and chunk-length prefix — the
     /// output can be concatenated to a closed MinLZ stream.
     ///
     /// `total_uncomp` / `total_comp` are recorded in the index (and on the
@@ -360,9 +610,14 @@ impl Index {
         self.reduce();
         self.total_uncompressed = total_uncomp;
         self.total_compressed = total_comp;
+        let (chunk_type, header, trailer) = if self.list_streams {
+            (CHUNK_TYPE_INDEX_DICT, INDEX_DICT_HEADER, INDEX_DICT_TRAILER)
+        } else {
+            (CHUNK_TYPE_INDEX, INDEX_HEADER, INDEX_TRAILER)
+        };
         let init = buf.len();
-        buf.extend_from_slice(&[CHUNK_TYPE_INDEX, 0, 0, 0]);
-        buf.extend_from_slice(INDEX_HEADER);
+        buf.extend_from_slice(&[chunk_type, 0, 0, 0]);
+        buf.extend_from_slice(header);
         put_varint(buf, opt_to_wire(total_uncomp));
         put_varint(buf, opt_to_wire(total_comp));
         put_varint(buf, self.est_block_uncomp as i64);
@@ -408,9 +663,22 @@ impl Index {
             put_varint(buf, c);
         }
 
-        let size = (buf.len() - init + 4 + INDEX_TRAILER.len()) as u32;
+        // The streams (SPEC_DICT.md 3.4).
+        if self.list_streams {
+            put_varint(buf, self.streams.len() as i64);
+            for s in &self.streams {
+                put_varint(buf, s.offset as i64);
+                buf.extend_from_slice(s.identifier());
+                if s.has_dict {
+                    buf.extend_from_slice(&s.dict_id.to_le_bytes());
+                    put_varint(buf, s.dict_size.into());
+                }
+            }
+        }
+
+        let size = (buf.len() - init + 4 + trailer.len()) as u32;
         buf.extend_from_slice(&size.to_le_bytes());
-        buf.extend_from_slice(INDEX_TRAILER);
+        buf.extend_from_slice(trailer);
 
         let chunk_len = (buf.len() - init - SKIPPABLE_FRAME_HEADER) as u32;
         buf[init + 1] = chunk_len as u8;
@@ -419,53 +687,54 @@ impl Index {
         Ok(())
     }
 
-    /// Decode an index from `bytes`.  Accepts both the canonical 0x40
-    /// chunk and the legacy 0x99 chunk; matches Go `Index.Load`.
+    /// Decode an index from `bytes`: a 0x40 chunk, a 0x41 chunk that lists streams, or the
+    /// legacy 0x99 chunk; matches Go `Index.Load`. A 0x41 chunk is checked as `SPEC_DICT.md`
+    /// A.3 says for indexes.
     ///
-    /// Returns the unconsumed tail (bytes after the chunk's trailer).
+    /// Returns the unconsumed tail (bytes after the chunk).
     pub fn load<'a>(&mut self, bytes: &'a [u8]) -> io::Result<&'a [u8]> {
+        Ok(self.load_chunk(bytes)?)
+    }
+
+    fn load_chunk<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8]> {
         if bytes.len() <= 4 + INDEX_HEADER.len() + INDEX_TRAILER.len() {
-            return Err(Error::Truncated.into());
+            return Err(Error::Truncated);
         }
-        if bytes[0] != CHUNK_TYPE_INDEX && bytes[0] != LEGACY_INDEX_CHUNK {
-            return Err(Error::BadFormat("bad chunk type").into());
-        }
+        self.links.clear();
+        let (header, trailer) = match bytes[0] {
+            CHUNK_TYPE_INDEX | LEGACY_INDEX_CHUNK => (INDEX_HEADER, INDEX_TRAILER),
+            CHUNK_TYPE_INDEX_DICT => (INDEX_DICT_HEADER, INDEX_DICT_TRAILER),
+            _ => return Err(Error::BadFormat("bad chunk type")),
+        };
         let chunk_len =
             (bytes[1] as usize) | ((bytes[2] as usize) << 8) | ((bytes[3] as usize) << 16);
-        let mut b = &bytes[4..];
-        if b.len() < chunk_len {
-            return Err(Error::Truncated.into());
+        if bytes.len() - 4 < chunk_len {
+            return Err(Error::Truncated);
         }
-        if &b[..INDEX_HEADER.len()] != INDEX_HEADER.as_slice() {
-            return Err(Error::BadFormat("bad header").into());
-        }
-        b = &b[INDEX_HEADER.len()..];
+        let (chunk, next) = bytes[4..].split_at(chunk_len);
+        let mut b = chunk
+            .strip_prefix(header.as_slice())
+            .ok_or(Error::BadFormat("bad header"))?;
 
-        let (v, n) = read_varint(b)?;
+        let v = chunk_varint(&mut b)?;
         if v < 0 {
             // The uncompressed total is always known in a valid index.
-            return Err(Error::Invalid("negative total uncompressed").into());
+            return Err(Error::Invalid("negative total uncompressed"));
         }
         self.total_uncompressed = Some(v as u64);
-        b = &b[n..];
-
-        let (v, n) = read_varint(b)?;
-        self.total_compressed = wire_to_opt(v);
-        b = &b[n..];
-
-        let (v, n) = read_varint(b)?;
+        self.total_compressed = wire_to_opt(chunk_varint(&mut b)?);
+        let v = chunk_varint(&mut b)?;
         if v < 0 {
-            return Err(Error::Invalid("negative est_block").into());
+            return Err(Error::Invalid("negative est_block"));
         }
         self.est_block_uncomp = v as u64;
-        b = &b[n..];
 
-        let (v, n) = read_varint(b)?;
-        if v < 0 || v > MAX_INDEX_ENTRIES as i64 {
-            return Err(Error::Invalid("entry count out of range").into());
+        // Each entry takes at least a byte.
+        let v = chunk_varint(&mut b)?;
+        if v < 0 || v > MAX_INDEX_ENTRIES as i64 || v > b.len() as i64 {
+            return Err(Error::Invalid("entry count out of range"));
         }
         let entries = v as usize;
-        b = &b[n..];
 
         if entries > self.offsets.capacity() {
             self.offsets = Vec::with_capacity(entries);
@@ -474,22 +743,17 @@ impl Index {
         }
         self.offsets.resize(entries, OffsetPair::default());
 
-        if b.is_empty() {
-            return Err(Error::Truncated.into());
-        }
-        let has_uncomp = b[0];
-        b = &b[1..];
+        let (&has_uncomp, rest) = b.split_first().ok_or(Error::Truncated)?;
+        b = rest;
         if has_uncomp > 1 {
-            return Err(Error::BadFormat("invalid has_uncompressed byte").into());
+            return Err(Error::BadFormat("invalid has_uncompressed byte"));
         }
 
         let est = self.est_block_uncomp as i64;
         for idx in 0..entries {
             let mut u_off = 0i64;
             if has_uncomp != 0 {
-                let (v, n) = read_varint(b)?;
-                u_off = v;
-                b = &b[n..];
+                u_off = chunk_varint(&mut b)?;
             }
             if idx > 0 {
                 let prev = self.offsets[idx - 1].uncompressed as i64;
@@ -498,19 +762,18 @@ impl Index {
                     .and_then(|s| u_off.checked_add(s))
                     .ok_or(Error::Invalid("uncompressed offset overflow"))?;
                 if u_off <= prev {
-                    return Err(Error::Invalid("non-monotonic uncompressed offset").into());
+                    return Err(Error::Invalid("non-monotonic uncompressed offset"));
                 }
             }
             if u_off < 0 {
-                return Err(Error::Invalid("negative uncompressed offset").into());
+                return Err(Error::Invalid("negative uncompressed offset"));
             }
             self.offsets[idx].uncompressed = u_off as u64;
         }
 
         let mut c_predict = est / 2;
         for idx in 0..entries {
-            let (mut c_off, n) = read_varint(b)?;
-            b = &b[n..];
+            let mut c_off = chunk_varint(&mut b)?;
             if idx > 0 {
                 let predict_next = c_predict
                     .checked_add(c_off / 2)
@@ -521,52 +784,193 @@ impl Index {
                     .and_then(|s| c_off.checked_add(s))
                     .ok_or(Error::Invalid("compressed offset overflow"))?;
                 if c_off <= prev {
-                    return Err(Error::Invalid("non-monotonic compressed offset").into());
+                    return Err(Error::Invalid("non-monotonic compressed offset"));
                 }
                 c_predict = predict_next;
             }
             if c_off < 0 {
-                return Err(Error::Invalid("negative compressed offset").into());
+                return Err(Error::Invalid("negative compressed offset"));
             }
             self.offsets[idx].compressed = c_off as u64;
         }
 
-        if b.len() < 4 + INDEX_TRAILER.len() {
-            return Err(Error::Truncated.into());
+        self.streams.clear();
+        self.list_streams = header == INDEX_DICT_HEADER;
+        if self.list_streams {
+            b = self.load_streams(b)?;
         }
-        b = &b[4..]; // stored size, redundant with chunk header
-        if &b[..INDEX_TRAILER.len()] != INDEX_TRAILER.as_slice() {
-            return Err(Error::BadFormat("bad trailer").into());
+        if b.len() < 4 + trailer.len() {
+            return Err(Error::Truncated);
         }
-        Ok(&b[INDEX_TRAILER.len()..])
+        // The block size, the size of the whole chunk, and the trailer end the chunk (SPEC.md 4.12).
+        let size = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        if b.len() != 4 + trailer.len() || size != SKIPPABLE_FRAME_HEADER + chunk_len {
+            return Err(Error::Invalid("bad block size"));
+        }
+        if &b[4..] != trailer.as_slice() {
+            return Err(Error::Invalid("bad trailer"));
+        }
+        Ok(next)
     }
 
-    /// Load an index by seeking to the end of `rs`, finding the trailer,
-    /// then reading the index chunk.  Matches Go `Index.LoadStream`.
-    pub fn load_stream<R: Read + Seek>(&mut self, rs: &mut R) -> io::Result<()> {
-        // A seek before the start fails with InvalidInput, which is reserved for bad settings.
-        let len = rs.seek(SeekFrom::End(0))?;
-        if len < 10 {
-            return Err(Error::Truncated.into());
+    /// Loads the streams that a 0x41 index lists from `b`, and checks them and the entries as
+    /// `SPEC_DICT.md` A.3 says. Returns the rest of `b`.
+    fn load_streams<'a>(&mut self, mut b: &'a [u8]) -> Result<&'a [u8]> {
+        let n = chunk_varint(&mut b)?;
+        // Each stream takes at least 2 bytes: its offset and its info byte.
+        if n < 0 || n > MAX_INDEX_STREAMS as i64 || n > (b.len() / 2) as i64 {
+            return Err(Error::Invalid("bad number of streams"));
         }
-        rs.seek(SeekFrom::End(-10))?;
-        let mut tail = [0u8; 10];
-        rs.read_exact(&mut tail)?;
-        if &tail[4..4 + INDEX_TRAILER.len()] != INDEX_TRAILER.as_slice() {
+        self.streams.reserve(n as usize);
+        for _ in 0..n {
+            let off = chunk_varint(&mut b)?;
+            if off < 0
+                || self.streams.last().is_some_and(|s| off as u64 <= s.offset)
+                || self.total_compressed.is_some_and(|t| off as u64 >= t)
+            {
+                return Err(Error::Invalid("bad stream position"));
+            }
+            // The identifier is the info byte and the extension bytes it announces (SPEC.md 4.1.2).
+            let id_len = 1 + b.iter().take_while(|&&x| x & STREAM_FLAG_EXT != 0).count();
+            if id_len > b.len() {
+                return Err(Error::Invalid("stream identifier cut short"));
+            }
+            let (id, rest) = b.split_at(id_len);
+            let mut s = StreamInfo::new(off as u64, id)?;
+            b = rest;
+            if s.has_dict {
+                let Some((dict_id, mut rest)) = b.split_first_chunk::<DICT_ID_SIZE>() else {
+                    return Err(Error::Invalid("dictionary ID cut short"));
+                };
+                // A 0x21 chunk holds at least the 10 bytes of the smallest dictionary.
+                let size = chunk_varint(&mut rest)?;
+                let sizes = (CHUNK_HEADER_SIZE + DICT_ID_SIZE + 2) as i64
+                    ..=(CHUNK_HEADER_SIZE + MAX_USER_CHUNK_SIZE) as i64;
+                if size != 0 && !sizes.contains(&size) {
+                    return Err(Error::Invalid("bad dictionary chunk size"));
+                }
+                s.set_dict(u64::from_le_bytes(*dict_id), size as usize);
+                b = rest;
+            }
+            self.streams.push(s);
+        }
+        if self
+            .streams
+            .windows(2)
+            .any(|w| w[1].offset - w[0].offset < w[0].start_len())
+        {
+            return Err(Error::Invalid("stream start past the next stream"));
+        }
+        // Each entry is in a listed stream, after its dictionary chunk or at its identifier.
+        for e in &self.offsets {
+            let Some(k) = self.stream_at(e.compressed) else {
+                return Err(Error::Invalid("entry before the first listed stream"));
+            };
+            let s = &self.streams[k];
+            if e.compressed != s.offset && e.compressed - s.offset < s.start_len() {
+                return Err(Error::Invalid("entry in the start of its stream"));
+            }
+        }
+        Ok(b)
+    }
+
+    /// Load the index at the end of `rs`, by its trailer, as Go `Index.LoadStream` does.
+    ///
+    /// An index covers the data from its compressed offset 0 up to it (`SPEC.md` 4.12.1). Where
+    /// that starts after the start of `rs`, as for the last of concatenated streams with indexes,
+    /// `load_stream` follows the indexes before it back to the start of `rs`, and joins them into
+    /// one, whose offsets count from the start of `rs`. If the data before such a start has no
+    /// index of its own, or one without a compressed size, it returns an error: [`index_stream`]
+    /// indexes all of `rs`. The index is unchanged on errors.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::Unsupported`] if `rs` doesn't end with an index, or the data before an
+    /// index has none to join; [`io::ErrorKind::InvalidData`] for corrupt indexes;
+    /// [`io::ErrorKind::UnexpectedEof`] for an index longer than `rs`; I/O errors as they are.
+    pub fn load_stream<R: Read + Seek>(&mut self, rs: &mut R) -> io::Result<()> {
+        let size = rs.seek(SeekFrom::End(0))?;
+        let mut last = Index::default();
+        let end = last.load_end(rs, size)?;
+        let base = match last.total_compressed {
+            Some(t) if t < end => end - t,
+            _ => {
+                *self = last;
+                return Ok(());
+            }
+        };
+        // Without a stream there, the offsets count from the start of rs, as those of an index
+        // stored elsewhere.
+        if !stream_start_at(rs, base)? {
+            *self = last;
+            return Ok(());
+        }
+        let (mut entries, mut streams) = (last.offsets.len(), last.streams.len());
+        let mut links = vec![(last, base)];
+        let mut base = base;
+        while base > 0 {
+            let mut p = Index::default();
+            let at = match p.load_end(rs, base) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    return Err(
+                        Error::BadFormat("the streams before an index have no index").into(),
+                    );
+                }
+                r => r?,
+            };
+            let Some(t) = p.total_compressed else {
+                return Err(Error::BadFormat(
+                    "the index of the streams before an index has no compressed size",
+                )
+                .into());
+            };
+            // Memory: 16 bytes for each entry and 56 for each listed stream, and the file has 2 or
+            // more bytes for each. Streams without entries can be listed, so they count apart.
+            entries += p.offsets.len();
+            streams += p.streams.len();
+            if links.len() >= MAX_INDEX_STREAMS
+                || entries > 16 * MAX_INDEX_ENTRIES
+                || streams > 16 * MAX_INDEX_ENTRIES
+            {
+                return Err(Error::Invalid("too many indexes to join").into());
+            }
+            base = at
+                .checked_sub(t)
+                .ok_or(Error::Invalid("index data before the start"))?;
+            if !stream_start_at(rs, base)? {
+                return Err(Error::Invalid("no stream at the start of index data").into());
+            }
+            links.push((p, base));
+        }
+        links.reverse();
+        *self = join(&links, end, entries)?;
+        Ok(())
+    }
+
+    /// Loads the index that ends at offset `end` of `rs`, and returns the offset of its chunk.
+    fn load_end<R: Read + Seek>(&mut self, rs: &mut R, end: u64) -> io::Result<u64> {
+        if end < 10 {
             return Err(Error::BadFormat("trailer not found").into());
         }
-        let sz = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
-        if sz as usize > MAX_USER_CHUNK_SIZE + SKIPPABLE_FRAME_HEADER {
+        rs.seek(SeekFrom::Start(end - 10))?;
+        let mut tail = [0u8; 10];
+        rs.read_exact(&mut tail)?;
+        if &tail[4..] != INDEX_TRAILER.as_slice() && &tail[4..] != INDEX_DICT_TRAILER.as_slice() {
+            return Err(Error::BadFormat("trailer not found").into());
+        }
+        let sz = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        if sz > (MAX_USER_CHUNK_SIZE + SKIPPABLE_FRAME_HEADER) as u64 {
             return Err(Error::Invalid("size exceeds maximum").into());
         }
-        if u64::from(sz) > len {
-            return Err(Error::Invalid("size exceeds stream").into());
+        if sz > end {
+            return Err(Error::Truncated.into());
         }
-        rs.seek(SeekFrom::End(-(sz as i64)))?;
+        rs.seek(SeekFrom::Start(end - sz))?;
         let mut buf = vec![0u8; sz as usize];
         rs.read_exact(&mut buf)?;
-        self.load(&buf)?; // crate::Error -> io::Error via From
-        Ok(())
+        if !self.load_chunk(&buf)?.is_empty() {
+            return Err(Error::Invalid("index chunk shorter than its size").into());
+        }
+        Ok(end - sz)
     }
 
     /// Render this index as JSON.  Matches Go `Index.JSON`'s field order
@@ -599,6 +1003,32 @@ impl Index {
             }
             s.push_str("  ],\n");
         }
+        if !self.streams.is_empty() {
+            s.push_str("  \"streams\": [\n");
+            for (i, st) in self.streams.iter().enumerate() {
+                let mut fields = vec![
+                    format!("\"offset\": {}", st.offset),
+                    format!("\"max_block_size\": {}", st.max_block_size),
+                ];
+                if st.simd {
+                    fields.push("\"simd\": true".into());
+                }
+                if let Some(id) = st.dict_id() {
+                    fields.push(format!("\"dict_id\": \"{}\"", IdDisplay(id)));
+                }
+                if let Some(n) = st.dict_chunk_size() {
+                    fields.push(format!("\"dict_size\": {n}"));
+                }
+                s.push_str("    {\n      ");
+                s.push_str(&fields.join(",\n      "));
+                s.push_str(if i + 1 == self.streams.len() {
+                    "\n    }\n"
+                } else {
+                    "\n    },\n"
+                });
+            }
+            s.push_str("  ],\n");
+        }
         s.push_str(&format!(
             "  \"est_block_uncompressed\": {}\n",
             self.est_block_uncomp
@@ -606,12 +1036,140 @@ impl Index {
         s.push('}');
         s
     }
+
+    /// Makes the index list the streams of its entries after reduction, which `held` has, in
+    /// offset order. Entries in streams that have no identifier to list, S2 and Snappy streams,
+    /// are dropped (Go `Index.listHeld`).
+    fn list_held(&mut self, mut held: Vec<StreamInfo>) {
+        self.reduce();
+        entry_streams(&mut held, &self.offsets);
+        let mut k = 0;
+        self.offsets.retain(|e| {
+            while k + 1 < held.len() && held[k + 1].offset <= e.compressed {
+                k += 1;
+            }
+            held[k].id_len > 0
+        });
+        held.retain(|s| s.id_len > 0);
+        self.streams = held;
+        self.list_streams = true;
+    }
+
+    /// Adds an entry to an index that `load_stream` joins. The entry of the next block at the
+    /// same uncompressed offset decodes less, so it replaces the one before.
+    fn push_joined(&mut self, compressed: u64, uncompressed: u64) {
+        if self
+            .offsets
+            .last()
+            .is_some_and(|l| l.uncompressed == uncompressed)
+        {
+            self.offsets.pop();
+        }
+        self.offsets.push(OffsetPair {
+            compressed,
+            uncompressed,
+        });
+    }
+}
+
+/// Joins the indexes `links`, each with the compressed offset where its data starts, in file
+/// order, into one whose data ends at `end`. They have `entries` entries.
+fn join(links: &[(Index, u64)], end: u64, entries: usize) -> Result<Index> {
+    let listing = links.iter().any(|(ix, _)| ix.list_streams);
+    let mut j = Index {
+        total_compressed: Some(end),
+        est_block_uncomp: links.last().map_or(0, |(ix, _)| ix.est_block_uncomp),
+        list_streams: listing,
+        offsets: Vec::with_capacity(entries + links.len()),
+        ..Index::default()
+    };
+    let mut u = 0u64;
+    for (k, (ix, c)) in links.iter().enumerate() {
+        // The implicit entry 0, 0 of each index, at the start of its data.
+        if k > 0 {
+            j.push_joined(*c, u);
+        }
+        // Loaded indexes have both totals; load_stream joins only those with a compressed size.
+        let (Some(tc), Some(tu)) = (ix.total_compressed, ix.total_uncompressed) else {
+            unreachable!("joined index without its sizes");
+        };
+        for o in &ix.offsets {
+            if o.compressed >= tc || o.uncompressed > tu {
+                return Err(Error::Invalid("entry past the data of its index"));
+            }
+            j.push_joined(c + o.compressed, u + o.uncompressed);
+        }
+        j.streams.extend(ix.streams.iter().map(|s| StreamInfo {
+            offset: s.offset + c,
+            ..*s
+        }));
+        if listing {
+            j.links.push(IndexLink {
+                c: *c,
+                lenient: !ix.list_streams,
+            });
+        }
+        u = u
+            .checked_add(tu)
+            .filter(|&v| v <= i64::MAX as u64)
+            .ok_or(Error::Invalid("joined size overflows"))?;
+    }
+    j.total_uncompressed = Some(u);
+    Ok(j)
+}
+
+/// Whether a MinLZ, S2 or Snappy stream identifier, or the EOF chunk of an empty stream, starts
+/// at offset `off` of `rs` (Go `streamStartAt`).
+fn stream_start_at<R: Read + Seek>(rs: &mut R, off: u64) -> io::Result<bool> {
+    rs.seek(SeekFrom::Start(off))?;
+    let mut b = [0u8; CHUNK_HEADER_SIZE + MAX_VARINT_LEN_64];
+    match rs.read_exact(&mut b) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        r => r?,
+    }
+    // A stream may be only its EOF chunk, whose size is then 0 if it has one (SPEC.md 4.6).
+    let n = (b[1] as usize) | ((b[2] as usize) << 8) | ((b[3] as usize) << 16);
+    if b[0] == CHUNK_TYPE_EOF && n <= MAX_VARINT_LEN_64 {
+        let size = &b[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + n];
+        return Ok(n == 0 || matches!(read_uvarint(size), Ok((0, k)) if k == n));
+    }
+    let body = &b[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + MAGIC_BODY_LEN];
+    Ok(b[0] == CHUNK_TYPE_STREAM_IDENTIFIER
+        && (body.starts_with(MAGIC_BODY_MINLZ)
+            || body == MAGIC_BODY_S2
+            || body == MAGIC_BODY_SNAPPY))
+}
+
+/// Keeps the streams of `held` that hold an entry of `offs`. Both are in offset order, and `held`
+/// has the stream of each entry (Go `entryStreams`).
+fn entry_streams(held: &mut Vec<StreamInfo>, offs: &[OffsetPair]) {
+    let (mut out, mut k) = (0, 0);
+    if held.is_empty() {
+        return;
+    }
+    for e in offs {
+        while k + 1 < held.len() && held[k + 1].offset <= e.compressed {
+            k += 1;
+        }
+        // Each kept stream comes from a later k, so out <= k.
+        if out == 0 || held[out - 1].offset != held[k].offset {
+            held[out] = held[k];
+            out += 1;
+        }
+    }
+    held.truncate(out);
 }
 
 /// Walk a MinLZ stream end-to-end and build an index from the chunk
 /// headers without decoding any block payload.  The returned bytes are
-/// the encoded 0x40 chunk (ready to be appended to the stream or stored
+/// the encoded index chunk (ready to be appended to the stream or stored
 /// separately).
+///
+/// The stream structure is checked, as far as it shows without decoding blocks: the stream
+/// identifiers, the block sizes they allow, the dictionary chunks (`SPEC_DICT.md` 3.2, whose
+/// dictionaries must be valid when embedded), and the EOF chunks. If a stream has a dictionary,
+/// the index lists the stream of each entry, in a 0x41 chunk (`SPEC_DICT.md` 3.4). It then has no
+/// entries in S2 and Snappy streams, which it can't list.
 ///
 /// Matches Go `IndexStream`.
 ///
@@ -646,11 +1204,32 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
 
     let mut hdr = [0u8; 4];
     let mut buf = vec![0u8; MAX_USER_CHUNK_SIZE];
-    let (mut read_header, mut simd) = (false, false);
+    // want_eof is set from a MinLZ stream identifier to its EOF chunk, and ended from an EOF chunk
+    // to the next identifier.
+    let (mut read_header, mut simd, mut want_dict, mut ended, mut want_eof) =
+        (false, false, false, false, false);
+    let mut max_block = MAX_BLOCK_SIZE;
+    // The output up to the last stream identifier or EOF chunk, after which an EOF chunk counts
+    // its size.
+    let mut stream_start = 0u64;
+    // The stream being read, without an identifier for S2 and Snappy, and the dictionary of its
+    // 0x21 chunk: its content size, and whether it has a phrase book.
+    let mut cur = StreamInfo::unnamed(0);
+    let mut dict: Option<(usize, bool)> = None;
+    // The streams that held an entry when it was added, and whether a stream had a dictionary.
+    let mut held = Vec::new();
+    let mut dicts = false;
 
     loop {
         match read_exact_or_eof(&mut r, &mut hdr)? {
             ReadOutcome::Eof => {
+                // A dictionary chunk must follow an identifier with the flag (SPEC_DICT.md A.3).
+                if want_dict {
+                    return Err(Error::Invalid("no dictionary chunk after the identifier").into());
+                }
+                if dicts {
+                    idx.list_held(held);
+                }
                 let mut out = Vec::new();
                 idx.append_to(&mut out, Some(uncomp_pos), Some(comp_pos))?;
                 return Ok(out);
@@ -667,41 +1246,91 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
             }
             read_header = true;
         }
+        // A dictionary chunk directly follows a stream identifier with the dictionary flag
+        // (SPEC_DICT.md 3.2). A sidecar has a 0x47 chunk there instead, which only 0x44 chunks may
+        // come before (SPEC_DICT.md 3.5, A.3).
+        let sidecar = want_dict
+            && (chunk_type == CHUNK_TYPE_SEARCH_INFO || chunk_type == CHUNK_TYPE_REMOTE_BLOCK_REF);
+        let dict_chunk = chunk_type == CHUNK_TYPE_DICT || chunk_type == CHUNK_TYPE_DICT_ID;
+        if !sidecar && (dict_chunk != want_dict || want_dict && ended) {
+            return Err(Error::Invalid("dictionary chunk out of place").into());
+        }
         let chunk_len = (hdr[1] as usize) | ((hdr[2] as usize) << 8) | ((hdr[3] as usize) << 16);
         comp_pos += chunk_len as u64;
 
         let body = &mut buf[..chunk_len];
         r.read_exact(body).map_err(|_| Error::Truncated)?;
 
+        if sidecar {
+            // A sidecar holds no blocks: up to the next identifier, they are corrupt as after an
+            // EOF chunk.
+            ended = true;
+            if chunk_type == CHUNK_TYPE_REMOTE_BLOCK_REF {
+                if !dict_ref_ok(body, max_block) {
+                    return Err(Error::Invalid("bad dictionary reference of a sidecar").into());
+                }
+                want_dict = false;
+            }
+            continue;
+        }
+
         match chunk_type {
             CHUNK_TYPE_LEGACY_COMPRESSED_DATA
             | CHUNK_TYPE_MINLZ_COMPRESSED_DATA
             | CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC
             | CHUNK_TYPE_MINLZ_SIMD => {
-                if chunk_len < CHECKSUM_SIZE {
-                    return Err(Error::Invalid("data chunk shorter than CRC").into());
+                // No block follows an EOF chunk before the next stream identifier (SPEC.md 4.6).
+                if chunk_len < CHECKSUM_SIZE || ended {
+                    return Err(Error::Invalid("data chunk shorter than CRC or after EOF").into());
                 }
                 let block = &body[CHECKSUM_SIZE..];
-                let d_len = match chunk_type {
+                let (d_len, typ) = match chunk_type {
                     CHUNK_TYPE_MINLZ_SIMD => {
                         if !simd {
                             return Err(Error::Invalid("SIMD chunk without the stream flag").into());
                         }
-                        crate::stream::simd_chunk_header(body, MAX_BLOCK_SIZE)
-                            .map_err(|_| Error::Invalid("bad SIMD block header"))?
-                            .0
+                        simd_chunk_block(body, max_block)?
                     }
                     // A Snappy/S2 block may be larger than its decoded size, so
                     // only MinLZ chunks get the chunk-body checks.
-                    CHUNK_TYPE_LEGACY_COMPRESSED_DATA => read_uvarint(block)
-                        .ok()
-                        .and_then(|(v, _)| usize::try_from(v).ok())
-                        .ok_or(Error::Invalid("bad block size header"))?,
-                    _ => crate::block::decoded_len_chunk_body(block)
-                        .map_err(|_| Error::Invalid("bad block size header"))?,
+                    CHUNK_TYPE_LEGACY_COMPRESSED_DATA => (
+                        read_uvarint(block)
+                            .ok()
+                            .and_then(|(v, _)| usize::try_from(v).ok())
+                            .ok_or(Error::Invalid("bad block size header"))?,
+                        0,
+                    ),
+                    _ => {
+                        let (d_len, hdr_len, typ) = minlz_chunk_header(block)?;
+                        // Unlike legacy and uncompressed chunks, MinLZ chunks can't be empty,
+                        // nor hold blocks larger than their output (SPEC.md 4.4, 4.5).
+                        if d_len == 0 || d_len < block.len() - hdr_len {
+                            return Err(Error::Invalid("bad MinLZ chunk size").into());
+                        }
+                        if d_len > max_block {
+                            return Err(Error::Invalid("block exceeds the max block size").into());
+                        }
+                        (d_len, typ)
+                    }
                 };
                 if d_len > MAX_BLOCK_SIZE {
                     return Err(Error::Invalid("block exceeds max size").into());
+                }
+                // Blocks of types 2-5 need the dictionary of the stream, and fit it in the block
+                // size when it is known.
+                if typ >= SIMD_DICT_BLOCK_TYPE {
+                    if !cur.has_dict
+                        || dict
+                            .is_some_and(|(_, phrases)| typ >= SIMD_PHRASE_BLOCK_TYPE && !phrases)
+                    {
+                        return Err(Error::Invalid("block needs a dictionary").into());
+                    }
+                    if dict.is_some_and(|(content, _)| content + d_len > max_block) {
+                        return Err(Error::Invalid(
+                            "dictionary and block exceed the max block size",
+                        )
+                        .into());
+                    }
                 }
                 // An empty chunk would add an entry at the same offset, and
                 // while est_block_uncomp is 0 nothing thins those out.
@@ -711,16 +1340,20 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
                 if idx.est_block_uncomp == 0 {
                     idx.est_block_uncomp = d_len as u64;
                 }
-                idx.add(start_chunk, uncomp_pos)?;
+                add_held(&mut idx, &mut held, &cur, start_chunk, uncomp_pos)?;
                 uncomp_pos += d_len as u64;
             }
             CHUNK_TYPE_UNCOMPRESSED_DATA => {
-                if chunk_len < CHECKSUM_SIZE {
-                    return Err(Error::Invalid("uncompressed chunk shorter than CRC").into());
+                if chunk_len < CHECKSUM_SIZE || ended {
+                    return Err(
+                        Error::Invalid("uncompressed chunk shorter than CRC or after EOF").into(),
+                    );
                 }
                 let n2 = chunk_len - CHECKSUM_SIZE;
-                if n2 > MAX_BLOCK_SIZE {
-                    return Err(Error::Invalid("uncompressed block exceeds max size").into());
+                if n2 > max_block {
+                    return Err(
+                        Error::Invalid("uncompressed block exceeds the max block size").into(),
+                    );
                 }
                 if n2 == 0 {
                     continue;
@@ -728,40 +1361,66 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
                 if idx.est_block_uncomp == 0 {
                     idx.est_block_uncomp = n2 as u64;
                 }
-                idx.add(start_chunk, uncomp_pos)?;
+                add_held(&mut idx, &mut held, &cur, start_chunk, uncomp_pos)?;
                 uncomp_pos += n2 as u64;
             }
             CHUNK_TYPE_STREAM_IDENTIFIER => {
+                // A MinLZ stream ends with its EOF chunk before the next stream, as readers
+                // require (SPEC.md 4.6).
+                if want_eof {
+                    return Err(Error::Invalid("stream without its EOF chunk").into());
+                }
                 // A longer identifier may come from a later version, so it is unsupported
                 // rather than invalid.
-                if chunk_len > MAX_STREAM_ID_LEN {
-                    return Err(Error::BadFormat("stream identifier of a later version").into());
+                if !(MAGIC_BODY_LEN..=MAX_STREAM_ID_LEN).contains(&chunk_len) {
+                    return Err(identifier_len_error(chunk_len).into());
                 }
-                if chunk_len < MAGIC_BODY_LEN {
-                    return Err(Error::Invalid("bad stream identifier length").into());
-                }
-                if body.starts_with(MAGIC_BODY_MINLZ) {
-                    let id = parse_stream_id(body).map_err(|e| match e {
-                        StreamError::Unsupported => {
-                            Error::BadFormat("stream identifier of a later version")
-                        }
-                        _ => Error::Invalid("bad stream identifier"),
-                    })?;
-                    if id.dict {
-                        return Err(Error::BadFormat("stream with a dictionary").into());
+                (max_block, simd, dict, ended) = (MAX_BLOCK_SIZE, false, None, false);
+                (cur, stream_start) = (StreamInfo::unnamed(start_chunk), uncomp_pos);
+                if !body.starts_with(MAGIC_BODY_MINLZ) {
+                    if chunk_len != MAGIC_BODY_LEN {
+                        return Err(identifier_len_error(chunk_len).into());
                     }
-                    simd = id.simd;
-                } else if chunk_len == MAGIC_BODY_LEN
-                    && (body == MAGIC_BODY_S2 || body == MAGIC_BODY_SNAPPY)
-                {
-                    simd = false;
-                } else if chunk_len == MAGIC_BODY_LEN {
-                    return Err(Error::BadFormat("unknown stream magic").into());
-                } else {
-                    return Err(Error::Invalid("bad stream identifier length").into());
+                    if body != MAGIC_BODY_S2 && body != MAGIC_BODY_SNAPPY {
+                        return Err(Error::BadFormat("unknown stream magic").into());
+                    }
+                    continue;
                 }
+                cur = StreamInfo::new(start_chunk, &body[MAGIC_BODY_MINLZ.len()..])?;
+                (max_block, simd, want_dict, want_eof) =
+                    (cur.max_block_size, cur.simd, cur.has_dict, true);
             }
-            CHUNK_TYPE_EOF => {}
+            CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => {
+                (want_dict, dicts) = (false, true);
+                let Some(id) = body.first_chunk::<DICT_ID_SIZE>() else {
+                    return Err(Error::Invalid("dictionary chunk shorter than an ID").into());
+                };
+                if chunk_type == CHUNK_TYPE_DICT_ID {
+                    if chunk_len != DICT_ID_SIZE {
+                        return Err(Error::Invalid("bad dictionary ID chunk").into());
+                    }
+                    // The dictionary comes from the application, so its blocks are only
+                    // checked when decoded.
+                    cur.set_dict(u64::from_le_bytes(*id), 0);
+                    continue;
+                }
+                cur.set_dict(u64::from_le_bytes(*id), CHUNK_HEADER_SIZE + chunk_len);
+                let d = Dict::parse(body).map_err(|e| match e {
+                    crate::Error::Unsupported => Error::BadFormat("dictionary of a later version"),
+                    _ => Error::Invalid("invalid dictionary"),
+                })?;
+                dict = Some((d.content_size(), d.phrases().is_some()));
+            }
+            CHUNK_TYPE_EOF => {
+                // The size it may hold is that of the output since the identifier, or 0 after an
+                // EOF chunk (SPEC.md 4.6).
+                if chunk_len > 0
+                    && read_uvarint(body).ok() != Some((uncomp_pos - stream_start, chunk_len))
+                {
+                    return Err(Error::Invalid("EOF chunk with another size").into());
+                }
+                (dict, ended, want_eof, stream_start) = (None, true, false, uncomp_pos);
+            }
             t if t <= MAX_NON_SKIPPABLE_CHUNK => {
                 return Err(Error::BadFormat("reserved unskippable chunk").into());
             }
@@ -770,7 +1429,72 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Strip the 0x40 chunk envelope from an encoded index, leaving only the
+/// Adds the entry at `c`, `u` to `idx` for [`index_stream`], and the stream `cur` to `held` if the
+/// entry is in a stream after those of the entries before.
+fn add_held(
+    idx: &mut Index,
+    held: &mut Vec<StreamInfo>,
+    cur: &StreamInfo,
+    c: u64,
+    u: u64,
+) -> io::Result<()> {
+    idx.add(c, u)?;
+    if idx.offsets.last().is_some_and(|e| e.compressed == c)
+        && held.last().is_none_or(|h| h.offset != cur.offset)
+    {
+        held.push(*cur);
+        if held.len() > 2 * MAX_INDEX_STREAMS {
+            entry_streams(held, &idx.offsets);
+        }
+    }
+    Ok(())
+}
+
+/// The error for a stream identifier chunk of `n` bytes, which readers don't read. A longer one
+/// may come from a later version, so it is unsupported rather than invalid.
+fn identifier_len_error(n: usize) -> Error {
+    if n > MAGIC_BODY_LEN {
+        Error::BadFormat("stream identifier of a later version")
+    } else {
+        Error::Invalid("bad stream identifier length")
+    }
+}
+
+/// The decoded size, the header length and the type of the block of a MinLZ chunk (0x02, 0x03),
+/// whose chunk type allows only types 0, 3 and 5 (Go `minLZChunkHeader`).
+fn minlz_chunk_header(block: &[u8]) -> Result<(usize, usize, u8)> {
+    let bad = Error::Invalid("bad block size header");
+    let (v, n) = read_uvarint(block).map_err(|_| bad)?;
+    let typ = v >> 24;
+    if typ != 0 && typ != MINLZ_DICT_BLOCK_TYPE.into() && typ != MINLZ_PHRASE_BLOCK_TYPE.into() {
+        return Err(bad);
+    }
+    Ok(((v & ((1 << 24) - 1)) as usize, n, typ as u8))
+}
+
+/// The decoded size and the type of the block of a SIMD chunk, whose chunk type allows only types
+/// 1, 2 and 4, in a stream with the maximum block size `max_block` (Go `simdChunkBlock` and
+/// `simdHeaderOf`).
+fn simd_chunk_block(payload: &[u8], max_block: usize) -> Result<(usize, u8)> {
+    let bad = Error::Invalid("bad SIMD block header");
+    let src = payload.get(SIMD_HASH_SIZE..).ok_or(bad)?;
+    let (size, typ, _) = simd::simd_header_of(src, true).map_err(|_| bad)?;
+    if size > max_block {
+        return Err(Error::Invalid("block exceeds the max block size"));
+    }
+    Ok((size, typ))
+}
+
+/// Whether the 0x47 chunk data `b` starts with a reference to a dictionary chunk in a stream with
+/// the maximum block size `max_block`: two varints, the second of them `max_block` (Go `dictRefOK`).
+fn dict_ref_ok(b: &[u8], max_block: usize) -> bool {
+    let Ok((_, k)) = read_uvarint(b) else {
+        return false;
+    };
+    matches!(read_uvarint(&b[k..]), Ok((size, _)) if size == max_block as u64)
+}
+
+/// Strip the chunk envelope from an encoded index (0x40 or 0x41), leaving only the
 /// payload.  Returns `None` on malformed input.
 ///
 /// Matches Go `RemoveIndexHeaders`.
@@ -779,9 +1503,11 @@ pub fn remove_index_headers(b: &[u8]) -> Option<&[u8]> {
     if b.len() <= save {
         return None;
     }
-    if b[0] != CHUNK_TYPE_INDEX {
-        return None;
-    }
+    let (header, trailer) = match b[0] {
+        CHUNK_TYPE_INDEX => (INDEX_HEADER, INDEX_TRAILER),
+        CHUNK_TYPE_INDEX_DICT => (INDEX_DICT_HEADER, INDEX_DICT_TRAILER),
+        _ => return None,
+    };
     let chunk_len = (b[1] as usize) | ((b[2] as usize) << 8) | ((b[3] as usize) << 16);
     let b = &b[4..];
     if b.len() < chunk_len {
@@ -789,14 +1515,8 @@ pub fn remove_index_headers(b: &[u8]) -> Option<&[u8]> {
     }
     let b = &b[..chunk_len];
     // chunk_len may be shorter than the header.
-    if !b.starts_with(INDEX_HEADER) {
-        return None;
-    }
-    let b = &b[INDEX_HEADER.len()..];
-    if !b.ends_with(INDEX_TRAILER.as_slice()) {
-        return None;
-    }
-    let b = &b[..b.len() - INDEX_TRAILER.len()];
+    let b = b.strip_prefix(header.as_slice())?;
+    let b = b.strip_suffix(trailer.as_slice())?;
     if b.len() < 4 {
         return None;
     }
@@ -804,23 +1524,50 @@ pub fn remove_index_headers(b: &[u8]) -> Option<&[u8]> {
 }
 
 /// Re-wrap a payload produced by [`remove_index_headers`] back into a
-/// valid 0x40 chunk.  Matches Go `RestoreIndexHeaders`.
+/// valid index chunk.  Matches Go `RestoreIndexHeaders`: an index that lists streams (0x41) is
+/// told from others (0x40) by the fields after those of every index.
 pub fn restore_index_headers(input: &[u8]) -> Vec<u8> {
     if input.is_empty() {
         return Vec::new();
     }
-    let mut b = Vec::with_capacity(4 + INDEX_HEADER.len() + input.len() + INDEX_TRAILER.len() + 4);
-    b.extend_from_slice(&[CHUNK_TYPE_INDEX, 0, 0, 0]);
-    b.extend_from_slice(INDEX_HEADER);
+    let (chunk_type, header, trailer) = match index_fields_len(input) {
+        Some(n) if n < input.len() => {
+            (CHUNK_TYPE_INDEX_DICT, INDEX_DICT_HEADER, INDEX_DICT_TRAILER)
+        }
+        _ => (CHUNK_TYPE_INDEX, INDEX_HEADER, INDEX_TRAILER),
+    };
+    let mut b = Vec::with_capacity(4 + header.len() + input.len() + trailer.len() + 4);
+    b.extend_from_slice(&[chunk_type, 0, 0, 0]);
+    b.extend_from_slice(header);
     b.extend_from_slice(input);
-    let size = (b.len() + 4 + INDEX_TRAILER.len()) as u32;
+    let size = (b.len() + 4 + trailer.len()) as u32;
     b.extend_from_slice(&size.to_le_bytes());
-    b.extend_from_slice(INDEX_TRAILER);
+    b.extend_from_slice(trailer);
     let chunk_len = (b.len() - SKIPPABLE_FRAME_HEADER) as u32;
     b[1] = chunk_len as u8;
     b[2] = (chunk_len >> 8) as u8;
     b[3] = (chunk_len >> 16) as u8;
     b
+}
+
+/// The length of the fields that every index has (`SPEC.md` 4.12) at the start of `b`, if they
+/// parse (Go `indexFieldsLen`).
+fn index_fields_len(mut b: &[u8]) -> Option<usize> {
+    let len = b.len();
+    // The totals and the block size estimate, then the number of entries.
+    for _ in 0..3 {
+        chunk_varint(&mut b).ok()?;
+    }
+    let entries = chunk_varint(&mut b).ok()?;
+    let (&has_uncomp, rest) = b.split_first()?;
+    if entries < 0 || entries > MAX_INDEX_ENTRIES as i64 || has_uncomp > 1 {
+        return None;
+    }
+    b = rest;
+    for _ in 0..entries * (1 + i64::from(has_uncomp)) {
+        chunk_varint(&mut b).ok()?;
+    }
+    Some(len - b.len())
 }
 
 // -------- internal helpers --------
@@ -901,5 +1648,15 @@ fn read_varint(b: &[u8]) -> Result<(i64, usize)> {
     Ok((v, n))
 }
 
+/// Reads a varint of an index chunk from `b`, and advances past it. The chunk is complete, so a
+/// varint that runs out is corrupt, as in Go.
+fn chunk_varint(b: &mut &[u8]) -> Result<i64> {
+    let (v, n) = read_varint(b).map_err(|_| Error::Invalid("bad varint"))?;
+    *b = &b[n..];
+    Ok(v)
+}
+
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
