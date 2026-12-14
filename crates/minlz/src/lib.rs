@@ -87,12 +87,12 @@
 #![deny(missing_docs)]
 
 pub mod block;
-pub mod dict;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub mod cpu;
 #[cfg(not(feature = "unstable-internals"))]
 mod cpu;
+pub mod dict;
 mod error;
 #[cfg(test)]
 mod fuzz_seeds;
