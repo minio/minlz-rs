@@ -22,6 +22,7 @@ mod args;
 mod bench;
 mod compress;
 mod decompress;
+mod dict;
 mod io_util;
 mod verify;
 
@@ -60,6 +61,7 @@ Options (compress):
   --classic           Write classic MinLZ blocks, which all MinLZ decoders
                       can read.  Without it, SIMD blocks are written, which
                       need a decoder for MinLZ format specification v1.1.
+                      With --dict, both need v1.2.
   --simd.delta        Store SIMD literals as deltas, mainly for binary data.
                       Not with --classic, -0, -3 or --ultra, which decide
                       themselves.
@@ -67,6 +69,10 @@ Options (compress):
   --pad N             Pad total output to a multiple of N bytes.
   --block             Single-block mode (.mzb).  Loads entire input into memory.
   --index, --no-index Toggle seek-index appending (default: on).
+  --dict FILE         Compress with the dictionary in FILE.  Streams include
+                      it, so they decompress without the file.
+  --dict.id           With --dict, streams only name the dictionary, so
+                      decompressing them needs the dictionary file too.
 
 Options (decompress):
   --offset SIZE       Seek to uncompressed offset before reading.  Stream
@@ -77,6 +83,15 @@ Options (decompress):
   --follow            Re-open the input file when EOF is reached (like
                       `tail -f`).  Sleeps 1 s between retries.  Cannot
                       be combined with --tail / --bench / stdin.
+  --dict FILE         Decompress with this dictionary.  Repeat it, or give a
+                      comma-separated list, for several.
+  --dict.dir DIR      Look for the dictionaries that streams need in DIR too.
+
+Streams compressed with --dict.id need their dictionary: given with --dict,
+or found as <id>.mzd next to the input, in the current directory, in
+--dict.dir or in the directories of MZ_DICT_PATH, in this order.  Blocks
+don't name their dictionary: give the one they were compressed with as their
+only --dict.  See https://github.com/minio/minlz/blob/main/DICTIONARIES.md.
 
 Common options:
   -c, --stdout        Write all output to stdout.
@@ -86,6 +101,7 @@ Common options:
   --verify            Read + validate without producing output (decompress).
                       Or, for compress, re-decode in parallel and check.
   --bench N           Repeat operation N times; print best/avg throughput.
+                      Not with dictionaries.
   --threads N, --cpu N
                       Worker-thread count (default: available_parallelism()).
                       `1` forces the single-threaded path.

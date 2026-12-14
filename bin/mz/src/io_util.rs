@@ -76,10 +76,31 @@ pub fn remove_output() {
 /// path aliases, symlinks, hard links and stdin redirected from the
 /// output are all caught.
 pub fn check_not_input(input: &Path, output: &Path) -> io::Result<()> {
-    if output != Path::new("-") && is_file(output) && is_input(input, output) {
+    if output == Path::new("-") || !is_file(output) {
+        return Ok(());
+    }
+    if is_input(input, output) {
         return Err(io::Error::other("input and output are the same file"));
     }
+    let dicts = DICT_FILES.lock().unwrap();
+    if dicts
+        .iter()
+        .any(|d| same_file::is_same_file(d, output).unwrap_or(false))
+    {
+        return Err(io::Error::other(format!(
+            "output {} would overwrite a --dict file",
+            output.display()
+        )));
+    }
     Ok(())
+}
+
+/// The `--dict` files, which outputs must not overwrite: streams that only name a dictionary
+/// need its file (Go `dictFiles`).
+static DICT_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub fn add_dict_file(p: &Path) {
+    DICT_FILES.lock().unwrap().push(p.to_owned());
 }
 
 // Only regular files are compared: `same_file` opens both paths, and opening a FIFO blocks
