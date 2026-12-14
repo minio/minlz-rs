@@ -17,8 +17,7 @@
 //! Port of `encode_l3.go:encodeBlockBest`.  Multi-candidate search with
 //! encoded-size scoring.  Two hash tables (20-bit long, 18-bit short),
 //! each slot storing two candidates (current + previous) packed into a
-//! `u64`.  Dictionary support is intentionally omitted per the project
-//! rules — there is no `dict` parameter and no dictionary lookup paths.
+//! `u64`. Blocks after the content of a dictionary start with tables that hold it.
 
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_copy_size, emit_literal, emit_literal_size_n,
@@ -31,6 +30,8 @@ use super::format::{
 use super::hash::{hash4, hash8};
 use super::load_store::{load32, load64};
 use super::table_pool::{self, U64_18, U64_20};
+use crate::dict::encode::{BEST, Setup, Work, setup_for};
+use crate::{Dict, Level};
 
 const INPUT_MARGIN_L3: usize = 8 + 2;
 const L_TABLE_BITS: u32 = 20;
@@ -39,7 +40,7 @@ const S_TABLE_BITS: u32 = 18;
 const S_TABLE_SIZE: usize = 1 << S_TABLE_BITS;
 const MAX_SKIP: usize = 64;
 /// The largest block whose table slots put_tables clears one by one, Go's `bestRehashMax`.
-pub(super) const REHASH_MAX: usize = 512 << 10;
+pub(crate) const REHASH_MAX: usize = 512 << 10;
 
 /// Returns clean hash tables for the Smallest encoders, Go's `getBestTables`.
 pub(super) fn get_tables() -> (Box<[u64; L_TABLE_SIZE]>, Box<[u64; S_TABLE_SIZE]>) {
@@ -108,6 +109,32 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     let (mut l_table, mut s_table) = get_tables();
     let n = inner(dst, src, &mut l_table, &mut s_table, 0, 1);
     put_tables(l_table, s_table, src);
+    n
+}
+
+/// Encodes the block after the content in buf, Go's `(d *Dict) encodeBlockBest` and `bestRun`.
+// Type 5: with a phrase book, Go passes the index of its entries.
+pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> usize {
+    let (s0, r0) = (d.content_size(), d.repeat());
+    if buf.len() - s0 < MIN_NON_LITERAL_BLOCK_SIZE {
+        return 0;
+    }
+    let setup = setup_for(Level::Smallest, buf.len() - s0);
+    if setup == Setup::F {
+        return d.dict_run(BEST, setup, buf, s0, |w| {
+            let (l, s) = w.u64x2();
+            inner(dst, buf, l, s, s0, r0)
+        });
+    }
+    // The clean tables of the level hold 10 MiB, which put_tables cleans after the block, content
+    // included.
+    let (l, s) = get_tables();
+    let mut w = Work::of_u64(l, s);
+    d.dict_prepare(BEST, setup, &mut w, true, buf, s0);
+    let (l, s) = w.u64x2();
+    let n = inner(dst, buf, l, s, s0, r0);
+    let (l, s) = w.into_u64();
+    put_tables(l, s, buf);
     n
 }
 

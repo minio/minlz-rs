@@ -24,13 +24,14 @@
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::block::format::{get_uvarint, put_uvarint};
 use crate::block::{self, Level, MAX_BLOCK_SIZE};
 use crate::{Error, xxh3};
 
 mod build;
+pub(crate) mod encode;
 #[cfg(fuzzing)]
 mod fuzz;
 mod tables;
@@ -97,6 +98,8 @@ struct Inner {
     /// The dictionary tables, if any.
     tables: Option<DictTables>,
     phrases: Option<Phrases>,
+    /// The tables and buffers of the encoders, built at first use.
+    enc: OnceLock<Box<encode::DictEnc>>,
 }
 
 /// Decoded bytes followed by [`PAD`] zero bytes.
@@ -328,6 +331,9 @@ impl Dict {
 
     /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
     pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+        if !level.is_simd() {
+            return encode::encode_minlz(self, dst, src, level);
+        }
         if src.len() > MAX_BLOCK_SIZE - self.content_size() {
             return Err(Error::TooLarge);
         }
@@ -524,6 +530,7 @@ fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
         tables,
         phrases,
         stored,
+        enc: OnceLock::new(),
     };
     Ok(Dict { inner: Arc::new(d) })
 }

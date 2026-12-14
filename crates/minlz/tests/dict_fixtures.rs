@@ -32,7 +32,14 @@ const DECODE_PENDING: &[u8] = &[];
 
 /// Go levels at which the Rust dictionary encoders write Go's blocks byte for byte. The encoders
 /// add theirs.
-const IDENTICAL_LEVELS: &[i32] = &[];
+const IDENTICAL_LEVELS: &[i32] = &[-1, 1, 2, 3, 8];
+
+/// Reports whether Go's blocks at level take entries of a phrase book, if the dictionary has one
+/// (Go's `usesPhrases`): blocks of types 4 and 5, which the Rust encoders don't write yet. Every
+/// level but SuperFast takes them. The encoders of types 4 and 5 remove this.
+fn takes_entries(d: &Dict, level: i32) -> bool {
+    d.info().phrase_entries.is_some() && level != -1
+}
 
 struct Fixtures {
     files: HashMap<String, Vec<u8>>,
@@ -182,13 +189,17 @@ fn blocks_decode() {
 fn blocks_encode_as_go() {
     let fx = Fixtures::load();
     let mut dicts = HashMap::new();
-    let mut checked = 0;
+    let (mut checked, mut pending) = (0, 0);
     for b in fx
         .blocks()
         .into_iter()
         .filter(|b| IDENTICAL_LEVELS.contains(&b.level))
     {
         let d = dicts.entry(b.dict).or_insert_with(|| fx.dict(b.dict));
+        if takes_entries(d, b.level) {
+            pending += 1;
+            continue;
+        }
         let mut out = Vec::new();
         d.encode(
             &mut out,
@@ -205,7 +216,8 @@ fn blocks_encode_as_go() {
         );
         checked += 1;
     }
-    eprintln!("{checked} blocks as Go's");
+    eprintln!("{checked} blocks as Go's, {pending} with entries pending");
+    assert!(checked >= 200, "only {checked} blocks");
 }
 
 /// Every level encodes every input with every dictionary to a block that decodes.
@@ -228,6 +240,7 @@ fn rust_blocks_roundtrip() {
                 d.encode(&mut enc, src, Level::try_from(level).unwrap())
                     .unwrap();
                 if DECODE_PENDING.contains(&block_type(&enc)) {
+                    reference_check(&d, &enc, src, &format!("{name} {input} L{level}"));
                     continue;
                 }
                 let mut out = Vec::new();
@@ -238,6 +251,18 @@ fn rust_blocks_roundtrip() {
         }
     }
 }
+
+/// Checks that the reference decoder decodes block, which d encoded, to src.
+#[cfg(feature = "reference")]
+fn reference_check(d: &Dict, block: &[u8], src: &[u8], name: &str) {
+    let rd = minlz::reference::parse_dict(d.as_bytes()).unwrap();
+    let out = minlz::reference::decode_block_dict(block, Some(&rd))
+        .unwrap_or_else(|e| panic!("{name}: reference: {e}"));
+    assert!(out == src, "{name}: the reference decodes another output");
+}
+
+#[cfg(not(feature = "reference"))]
+fn reference_check(_: &Dict, _: &[u8], _: &[u8], _: &str) {}
 
 /// The Go helper `_helpers/dictgo` built as a binary, from env `MINLZ_DICTGO`.
 fn go_helper() -> Option<PathBuf> {
@@ -266,7 +291,6 @@ impl GoDict {
     }
 
     /// Returns Go's `Dict.Encode` of `src` with `dict` at Go's int `level`.
-    #[allow(dead_code)]
     fn encode(&self, dict: &Dict, src: &[u8], level: i32) -> Vec<u8> {
         let p = |n: &str| self.dir.join(n).to_str().unwrap().to_string();
         std::fs::write(p("d.mzd"), dict.as_bytes()).unwrap();
@@ -312,4 +336,120 @@ fn go_decodes_rust_blocks() {
             assert!(go.decode(&d, &enc) == src, "{name} L{level}");
         }
     }
+}
+
+/// n bytes of the words of the excerpt of Tom Sawyer in the repository's testdata, in an order of
+/// a fixed random generator: text without the long repeats of the excerpt repeated.
+fn sawyer_words(n: usize) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/Mark.Twain-Tom.Sawyer.txt");
+    let text = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let words: Vec<&[u8]> = text.split_inclusive(|&b| b == b' ').collect();
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    let mut b = Vec::with_capacity(n + 64);
+    while b.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b.extend_from_slice(words[(x % words.len() as u64) as usize]);
+    }
+    b.truncate(n);
+    b
+}
+
+/// n bytes of corpus from start, which it repeats from its beginning as needed.
+fn cycled(corpus: &[u8], start: usize, n: usize) -> Vec<u8> {
+    corpus.iter().cycle().skip(start).take(n).copied().collect()
+}
+
+/// The classic levels encode blocks of 16 bytes to 4 MiB after content of 0, 300, 64 KiB with a
+/// repeat position and 128 KiB, of JSON records or text, byte for byte as Go does with its
+/// noasm encoders: every setup and size class they take by default. Blocks after content with a
+/// repeat position start with its bytes, so they start with a repeat. Large blocks at Ultra and
+/// Smallest are slow without optimizations.
+#[test]
+fn rust_encodes_as_go_live() {
+    let Some(go) = go_helper() else {
+        eprintln!("skip: set MINLZ_DICTGO to a build of _helpers/dictgo (noasm)");
+        return;
+    };
+    let fx = Fixtures::load();
+    let corpora = [fx.input("stream").to_vec(), sawyer_words(600 << 10)];
+    const SIZES: [usize; 17] = [
+        16,
+        17,
+        100,
+        1 << 10,
+        4 << 10,
+        16 << 10,
+        (16 << 10) + 1,
+        32 << 10,
+        (32 << 10) + 1,
+        60 << 10,
+        64 << 10,
+        (64 << 10) + 1,
+        100 << 10,
+        512 << 10,
+        (512 << 10) + 1,
+        1 << 20,
+        4 << 20,
+    ];
+    let slow = cfg!(debug_assertions);
+    // Blocks checked by type: 0 or 1 (stored or without the dictionary), 3.
+    let checked = [0; 2].map(std::sync::atomic::AtomicUsize::new);
+    std::thread::scope(|sc| {
+        for (i, level) in [-1, 1, 2, 3, 8].into_iter().enumerate() {
+            let (go, corpora, checked) = (go.clone(), &corpora, &checked);
+            sc.spawn(move || {
+                let go = GoDict::new(go, &format!("live{i}"));
+                for (k, corpus) in corpora.iter().enumerate() {
+                    let content = |n| &corpus[..n];
+                    let dicts = [
+                        (Dict::from_content(content(0), None).unwrap(), None),
+                        (
+                            Dict::from_content(content(300), Some(280)).unwrap(),
+                            Some(280),
+                        ),
+                        (
+                            Dict::from_content(content(64 << 10), Some(60000)).unwrap(),
+                            Some(60000),
+                        ),
+                        (Dict::from_content(content(128 << 10), None).unwrap(), None),
+                    ];
+                    for (d, rp) in &dicts {
+                        let cs = d.content_size();
+                        for n in SIZES {
+                            let max = match level {
+                                8 if slow => 64 << 10,
+                                8 => 1 << 20,
+                                3 if slow => 1 << 20,
+                                _ => 4 << 20,
+                            };
+                            if n > max {
+                                continue;
+                            }
+                            let src = cycled(corpus, rp.unwrap_or(cs + 1000), n);
+                            let mut b = Vec::new();
+                            d.encode(&mut b, &src, minlz::Level::try_from(level).unwrap())
+                                .unwrap();
+                            let name = format!("corpus {k}, content {cs}, {n} bytes, L{level}");
+                            reference_check(d, &b, &src, &name);
+                            let want = go.encode(d, &src, level);
+                            assert!(
+                                b == want,
+                                "{name}: {} bytes, Go {}, first difference at {}",
+                                b.len(),
+                                want.len(),
+                                b.iter().zip(&want).take_while(|(a, b)| a == b).count()
+                            );
+                            checked[usize::from(block_type(&b) == 3)]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let [plain, t3] = checked.map(|n| n.into_inner());
+    eprintln!("{} blocks as Go's, {t3} of type 3", plain + t3);
+    assert!(t3 > plain, "{t3} blocks of type 3, {plain} others");
 }

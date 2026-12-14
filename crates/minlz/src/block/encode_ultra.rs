@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The ultra levels, a port of Go's `encode_ultra.go`: the parser of `Level::Ultra` and
-//! `Level::UltraSimd`, and the classic blocks of `Level::Ultra`. The SIMD blocks are in
-//! `simd/parse_ultra.rs`.
+//! `Level::UltraSimd`, and the classic blocks of `Level::Ultra`, also after the content of a
+//! dictionary. The SIMD blocks are in `simd/parse_ultra.rs`.
 //!
 //! They parse like zstd's btultra2 (`zstd_opt.c`): a binary tree finds the matches at a position,
 //! and a forward dynamic program over segments of up to OPT_NUM bytes picks the cheapest path
@@ -33,6 +33,7 @@ use super::format::{
 };
 use super::load_store::{load32, load64};
 use super::simd::{ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
+use crate::Dict;
 
 const OPT_NUM: usize = 4096;
 pub(super) const MAX_PRICE: i32 = 1 << 30;
@@ -163,13 +164,25 @@ pub(super) fn put(u: Box<Parser>, n: usize) {
 /// Encodes src as `encode_l3::encode_block` does, and shares its assumptions, except that src
 /// may be short: the encoders of streams get the last block of any size. Go's `encodeBlockUltra`.
 pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
+    classic(dst, src, None)
+}
+
+/// Encodes the block after the content in buf, Go's `(d *Dict) encodeBlockUltra`.
+// Type 5: with a phrase book, Go passes the index of its entries.
+pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> usize {
+    classic(dst, buf, Some(d))
+}
+
+/// Encodes src, or with a dictionary d the block after its content in src. Go's `ultraClassic`.
+fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> usize {
     let mut u = get();
     // Offsets are below src.len(), which sizes the tree.
     (u.simd, u.min_rep) = (false, 3);
     u.max_off = src.len().saturating_sub(1).min(MAX_COPY3_OFFSET);
     (u.short, u.op_cost) = (false, 0);
-    u.parse(src, 0, 1);
-    let n = emit_classic(dst, src, &u.seqs, 0, 1);
+    let (s0, r0) = d.map_or((0, 1), |d| (d.content_size(), d.repeat()));
+    u.parse(src, s0, r0);
+    let n = emit_classic(dst, src, &u.seqs, s0, r0);
     put(u, src.len());
     n
 }

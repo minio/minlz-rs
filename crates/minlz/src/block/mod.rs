@@ -78,6 +78,7 @@ mod match_len;
 pub(crate) mod simd;
 mod table_pool;
 
+pub(crate) use encode_l3::REHASH_MAX as BEST_REHASH_MAX;
 pub use format::{MAX_BLOCK_SIZE, max_encoded_len};
 
 use crate::Error;
@@ -246,7 +247,7 @@ pub fn append_encoded(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(),
 /// Reserves the encoders' room after `dst`. An empty `dst`, such as one made with Go's idiom
 /// `with_capacity(max_encoded_len(n))`, grows by the slack instead of doubling; appends keep
 /// amortized growth.
-fn reserve_room(dst: &mut Vec<u8>, max: usize) {
+pub(crate) fn reserve_room(dst: &mut Vec<u8>, max: usize) {
     if dst.is_empty() {
         dst.reserve_exact(max + ENCODE_SLACK);
     } else {
@@ -604,6 +605,20 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
     let h = format::put_uvarint_at(dst, src.len() as u64);
     let n = encode_block(&mut dst[h..], src);
     if n > 0 && h + n <= room { h + n } else { 0 }
+}
+
+/// Encodes the block after the content of d in buf at a classic level to dst, which has room for
+/// the block plus 2 + [`ENCODE_SLACK`] bytes, and returns its size, or 0 if the encoder gives up.
+/// The dictionary levels of Go's `encodeMinLZBlock`.
+pub(crate) fn encode_dict_block(dst: &mut [u8], buf: &[u8], d: &Dict, level: Level) -> usize {
+    match level {
+        Level::SuperFast => encode_l0::encode_dict(dst, buf, d),
+        Level::Fastest => encode_l1::encode_dict(dst, buf, d),
+        Level::Balanced => encode_l2::encode_dict(dst, buf, d),
+        Level::Smallest => encode_l3::encode_dict(dst, buf, d),
+        Level::Ultra => encode_ultra::encode_dict(dst, buf, d),
+        _ => unreachable!("{level:?} is a SIMD level"),
+    }
 }
 
 /// Decode a MinLZ stream-chunk body (`varint(dlen) + body`).  `dst` is

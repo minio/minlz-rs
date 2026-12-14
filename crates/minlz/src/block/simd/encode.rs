@@ -336,7 +336,7 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
 /// # Safety
 /// `b < a <= src.len()` must hold.
 #[inline(always)]
-pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
+pub(crate) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
     debug_assert!(b < a && a <= src.len());
     let mut n = 0;
     while a + n + 8 <= src.len() {

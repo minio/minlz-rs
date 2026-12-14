@@ -577,6 +577,38 @@ fn best_tables_clean() {
     }
 }
 
+/// The Smallest tables also go back clean after blocks with a dictionary whose content setups C
+/// and A put into them: `put_tables` clears the slots of the content and the block, or all of them
+/// past `REHASH_MAX` bytes.
+#[test]
+#[cfg_attr(miri, ignore = "10 MiB tables")]
+fn best_tables_clean_dict() {
+    use super::encode_l3::REHASH_MAX as R;
+    use super::table_pool::{self, U64_18, U64_20};
+    use crate::dict::encode::{Setup, force_setup};
+    let Some(text) = twain_expanded(1 << 20) else {
+        eprintln!("skip: testdata Mark.Twain-Tom.Sawyer.txt not found");
+        return;
+    };
+    let cs = 100 << 10;
+    let d = crate::Dict::from_content(&text[..cs], Some(1000)).unwrap();
+    for setup in [Setup::C, Setup::A] {
+        let _g = force_setup(Some(setup));
+        for n in [100, 64 << 10, R - cs, R - cs + 1] {
+            d.encode(&mut Vec::new(), &text[cs..][..n], Level::Smallest)
+                .unwrap();
+            let l = U64_20.take().expect("the encoder returns the long table");
+            let s = U64_18.take().expect("the encoder returns the short table");
+            assert!(
+                l.iter().chain(s.iter()).all(|&v| v == 0),
+                "{setup:?}, size {n}: tables not clean"
+            );
+            table_pool::put(&U64_20, l);
+            table_pool::put(&U64_18, s);
+        }
+    }
+}
+
 /// Ports `TestEncodeBetterLTableClean` (minio/minlz#119): Balanced returns the long table of
 /// blocks up to 64 KiB clean, as in [`best_tables_clean`]. A slot left behind could point past
 /// the end of the next block.

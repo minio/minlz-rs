@@ -15,7 +15,8 @@
 //! L2 / Balanced encoder.
 //!
 //! Ports `encode_l2.go:encodeBlockBetterGo` (for inputs > 64 KiB) and
-//! `encode_l2.go:encodeBlockBetterGo64K` (for inputs ≤ 64 KiB).  Uses a
+//! `encode_l2.go:encodeBlockBetterGo64K` (for inputs ≤ 64 KiB), and the encoders of blocks after
+//! the content of a dictionary: those two from the content, and `encodeBetterBlockDictB`. Uses a
 //! long (8-byte hash) table and a short (4-byte hash) table, from
 //! [`table_pool`] except the 8 KiB short table of the 64 KiB path, so the
 //! SIMD Balanced parser shares the big ones (Go's `encLPool`).
@@ -23,11 +24,17 @@
 use super::emit::{emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_repeat};
 use super::format::{
     INPUT_MARGIN, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MAX_COPY3_LITS, MAX_COPY3_OFFSET,
-    MIN_NON_LITERAL_BLOCK_SIZE,
+    MIN_COPY2_OFFSET, MIN_NON_LITERAL_BLOCK_SIZE,
 };
 use super::hash::{hash4, hash6, hash7};
 use super::load_store::{load32, load64};
+use super::simd::match_at;
 use super::table_pool::{self, U16_15, U32_14, U32_17};
+use crate::dict::encode::{
+    B_BALANCED, B_CLASSES, B_LONG, B_SHORT, BClass, BETTER_GO, BETTER_GO_64K, Hasher, Setup,
+    b_class_of, b_run, setup_for,
+};
+use crate::{Dict, Level};
 
 /// Entry point: dispatches on `src.len()`.  Returns the number of bytes
 /// written into `dst` or `0` if the block is incompressible.
@@ -53,6 +60,26 @@ const S_TABLE_SIZE_64K: usize = 1 << S_TABLE_BITS_64K;
 /// The largest block whose long-table slots encode_block_64k clears one by one, Go's
 /// `betterRehashMax`.
 pub(super) const REHASH_MAX_64K: usize = 512;
+
+/// Encodes the block after the content in buf with the Go encoders, Go's
+/// `(d *Dict) encodeBetterGo`.
+pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> usize {
+    let (s0, r0) = (d.content_size(), d.repeat());
+    let setup = setup_for(Level::Balanced, buf.len() - s0);
+    if setup == Setup::B {
+        return encode_dict_b(dst, buf, d);
+    }
+    if buf.len() <= 64 << 10 {
+        return d.dict_run(BETTER_GO_64K, setup, buf, s0, |w| {
+            let (l, s) = w.u16x2();
+            encode_better_inner_64k(dst, buf, l, s, s0, r0)
+        });
+    }
+    d.dict_run(BETTER_GO, setup, buf, s0, |w| {
+        let (l, s) = w.u32x2();
+        encode_better_inner_big(dst, buf, l, s, s0, r0)
+    })
+}
 
 /// L2 encoder for inputs > 64 KiB.  Port of `encodeBlockBetterGo`.
 fn encode_block_big(dst: &mut [u8], src: &[u8]) -> usize {
@@ -546,4 +573,197 @@ fn encode_better_inner_64k(
         d += emit_literal(&mut dst[d..], &src[next_emit..]);
     }
     d
+}
+
+/// Encodes the block after the content in buf with setup B, Go's `(d *Dict) encodeBetterGoB`.
+fn encode_dict_b(dst: &mut [u8], buf: &[u8], d: &Dict) -> usize {
+    let s0 = d.content_size();
+    if buf.len() - s0 <= MIN_NON_LITERAL_BLOCK_SIZE {
+        return 0;
+    }
+    let c = b_class_of(buf.len() - s0);
+    let (dt, dts) = (d.b_content(B_LONG), d.b_content(B_SHORT));
+    let cl = &B_CLASSES[B_BALANCED][c];
+    b_run(B_BALANCED, c, |t| {
+        let (l, s) = t.split_at_mut(1 << cl.bits[0]);
+        encode_block_dict_b(dst, buf, l, s, dt, dts, cl, s0, d.repeat())
+    })
+}
+
+/// Encodes the block after the content in `src[..s0]` with setup B, starting with repeat offset
+/// r0, as Go's `encodeBetterBlockAsm1K` to `encodeBetterBlockAsm64K` do with size class c. The
+/// tables hold positions of the block, and dt and dts those of the content, hashed as the long
+/// and the short table. Where the long table has no match at s, dt is probed before the short
+/// table, and dts where neither table has a match. Go's `encodeBetterBlockDictB`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn encode_block_dict_b(
+    dst: &mut [u8],
+    src: &[u8],
+    l_table: &mut [u32],
+    s_table: &mut [u32],
+    dt: &[u32],
+    dts: &[u32],
+    c: &BClass,
+    s0: usize,
+    r0: usize,
+) -> usize {
+    const OUTPUT_MARGIN: usize = 11;
+    // The largest literal header in blocks of up to 64 KiB.
+    const LIT_MAX: usize = 3;
+    // The repeat is checked at s+1, for 4 bytes.
+    const REPEAT_MASK: u64 = 0xffff_ffff << 8;
+    let (lh, sh) = (Hasher::new(c.hash, c.bits[0]), Hasher::new(4, c.bits[1]));
+    let (ch, chs) = (Hasher::of_b(dt, B_LONG), Hasher::of_b(dts, B_SHORT));
+    let skip_log = c.skip_log as u32;
+    let s_limit = src.len() - INPUT_MARGIN;
+    let n = src.len() - s0;
+    // Positive, as n > 16.
+    let dst_limit = n - OUTPUT_MARGIN - (n >> 5);
+    let (mut next_emit, mut s, mut repeat) = (s0, s0.max(1), r0);
+    let mut d = 0;
+    // The loads are of positions before s_limit = src.len() - 8: those of the tables before s, or
+    // of the content with 4 or 8 bytes in it.
+    'outer: loop {
+        let (mut candidate, mut next_s);
+        loop {
+            next_s = s + ((s - next_emit) >> skip_log) + 1;
+            if next_s >= s_limit {
+                break 'outer;
+            }
+            // SAFETY: s < s_limit.
+            let cv = unsafe { load64(src, s) };
+            let (hl, hs) = (lh.hash(cv), sh.hash(cv));
+            candidate = l_table[hl] as usize;
+            let candidate_s = s_table[hs] as usize;
+            (l_table[hl], s_table[hs]) = (s as u32, s as u32);
+            // SAFETY: the tables hold 0 or positions before s.
+            let long_val = unsafe { load64(src, candidate) };
+            if long_val == cv {
+                break;
+            }
+            // SAFETY: repeat is at most s.
+            if (unsafe { load64(src, s - repeat) } ^ cv) & REPEAT_MASK == 0 {
+                let mut base = s + 1;
+                let mut i = base - repeat;
+                while i > 0 && base > next_emit && src[i - 1] == src[base - 1] {
+                    i -= 1;
+                    base -= 1;
+                }
+                if d + base - next_emit + LIT_MAX >= dst_limit {
+                    return 0;
+                }
+                d += emit_literal(&mut dst[d..], &src[next_emit..base]);
+                s += 5;
+                // SAFETY: repeat ≥ 1, and s < s_limit + 5.
+                s += unsafe { match_at(src, s, s - repeat) };
+                d += emit_repeat(&mut dst[d..], s - base);
+                next_emit = s;
+                if s >= s_limit {
+                    break 'outer;
+                }
+                let (mut i0, mut i1) = (base + 1, s - 2);
+                while i0 < i1 {
+                    // SAFETY: i0 < i1 < s < s_limit.
+                    let (x0, x1) = unsafe { (load64(src, i0), load64(src, i1)) };
+                    l_table[lh.hash(x0)] = i0 as u32;
+                    s_table[sh.hash(x0 >> 8)] = (i0 + 1) as u32;
+                    l_table[lh.hash(x1)] = i1 as u32;
+                    s_table[sh.hash(x1 >> 8)] = (i1 + 1) as u32;
+                    (i0, i1) = (i0 + 2, i1 - 2);
+                }
+                continue;
+            }
+            if long_val as u32 == cv as u32 {
+                break;
+            }
+            candidate = dt[ch.hash(cv)] as usize;
+            // SAFETY: dt holds positions with 8 bytes of content.
+            if cv as u32 == unsafe { load32(src, candidate) } {
+                break;
+            }
+            // SAFETY: as candidate.
+            if cv as u32 == unsafe { load32(src, candidate_s) } {
+                // A long match at s+1 goes first.
+                let h = lh.hash(cv >> 8);
+                candidate = l_table[h] as usize;
+                l_table[h] = (s + 1) as u32;
+                // SAFETY: as candidate.
+                if (cv >> 8) as u32 == unsafe { load32(src, candidate) } {
+                    s += 1;
+                    break;
+                }
+                candidate = candidate_s;
+                break;
+            }
+            candidate = dts[chs.hash(cv)] as usize;
+            // SAFETY: dts holds positions with 4 bytes of content.
+            if cv as u32 == unsafe { load32(src, candidate) } {
+                break;
+            }
+            s = next_s;
+        }
+
+        while candidate > 0 && s > next_emit && src[candidate - 1] == src[s - 1] {
+            candidate -= 1;
+            s -= 1;
+        }
+        if d + s - next_emit + LIT_MAX >= dst_limit {
+            return 0;
+        }
+        let base = s;
+        // SAFETY: candidate < s, and the 4 bytes at s match.
+        let length = 4 + unsafe { match_at(src, s + 4, candidate + 4) };
+        let offset = base - candidate;
+        // A match of 4 bytes at a copy3 offset saves nothing, unless it is a repeat.
+        if length == 4 && offset > MAX_COPY2_OFFSET && offset != repeat {
+            s = next_s + 1;
+            continue;
+        }
+        repeat = offset;
+        s = base + length;
+        let lits = &src[next_emit..base];
+        if lits.is_empty() {
+            d += emit_copy(&mut dst[d..], offset, length);
+        } else if offset < MIN_COPY2_OFFSET
+            || lits.len() > MAX_COPY2_LITS
+            || offset > MAX_COPY2_OFFSET && lits.len() > MAX_COPY3_LITS
+        {
+            d += emit_literal(&mut dst[d..], lits);
+            d += emit_copy(&mut dst[d..], offset, length);
+        } else if offset > MAX_COPY2_OFFSET {
+            d += emit_copy_lits3(&mut dst[d..], lits, offset, length);
+        } else {
+            d += emit_copy_lits2(&mut dst[d..], lits, offset, length);
+        }
+        next_emit = s;
+        if s >= s_limit {
+            break 'outer;
+        }
+        if d >= dst_limit {
+            return 0;
+        }
+        // The two ends of the match, then every other position from base+2 and from the middle
+        // in the long table.
+        let (i0, i1) = (base + 1, s - 2);
+        // SAFETY: i0 ≤ i1 < s < s_limit.
+        let (x0, x1) = unsafe { (load64(src, i0), load64(src, i1)) };
+        l_table[lh.hash(x0)] = i0 as u32;
+        l_table[lh.hash(x1)] = i1 as u32;
+        s_table[sh.hash(x0 >> 8)] = (i0 + 1) as u32;
+        s_table[sh.hash(x1 >> 8)] = (i1 + 1) as u32;
+        let (mut i0, mut i2) = (i0 + 1, (i0 + i1 + 1) >> 1);
+        while i2 + 1 < i1 {
+            // SAFETY: i0 < i2 < i1.
+            let (x0, x2) = unsafe { (load64(src, i0), load64(src, i2)) };
+            l_table[lh.hash(x0)] = i0 as u32;
+            l_table[lh.hash(x2)] = i2 as u32;
+            (i0, i2) = (i0 + 2, i2 + 2);
+        }
+    }
+
+    if d + src.len() - next_emit + LIT_MAX >= dst_limit {
+        return 0;
+    }
+    d + emit_literal(&mut dst[d..], &src[next_emit..])
 }

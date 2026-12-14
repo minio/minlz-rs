@@ -327,11 +327,12 @@ fn id_display() {
     assert_eq!(IdDisplay(1).to_string(), "0000-0000-0000-0001");
 }
 
+/// Without content, blocks don't use the dictionary, and decode with it.
 #[test]
 #[cfg_attr(miri, ignore = "reads testdata")]
 fn plain_blocks_roundtrip() {
     let text = twain10();
-    let d = Dict::from_content(&text[..1000], None).unwrap();
+    let d = Dict::from_content(&[], None).unwrap();
     for level in [Level::Fastest, Level::BalancedSimd] {
         let mut enc = Vec::new();
         d.encode(&mut enc, &text[1000..20000], level).unwrap();
