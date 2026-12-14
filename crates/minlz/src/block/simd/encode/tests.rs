@@ -1093,7 +1093,7 @@ fn simd_entropy_bits() {
             low as f64 <= h,
             "{name} layout {layout}: bound {low} above entropy {h:.3}"
         );
-        c.tmp[0].set_code(k, &c.hist);
+        c.tmp[0].set_code(&c.hist, syms);
         c.tmp[1].set_class(layout, &c.hist, syms);
         for (i, size) in [CODE_BYTES[k], CLASS_BYTES[layout]].into_iter().enumerate() {
             let (cost, ok) = c.tmp[i].cost(&c.hist, syms);
@@ -1504,7 +1504,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, 0, 1, (None, false), short);
+            parse_simd(&mut u, b, 0, 1, (None, false), None, short);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1548,7 +1548,7 @@ fn ultra_simd_ops() {
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
     let mut u = Parser::new();
-    parse_simd(&mut u, src, 0, 1, (None, false), false);
+    parse_simd(&mut u, src, 0, 1, (None, false), None, false);
     let mut first = Stats::new();
     first.init(src);
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
@@ -1602,7 +1602,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, 0, 1, (None, false), short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), None, short);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1619,7 +1619,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, 0, 1, (None, false), true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), None, true);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,
@@ -1744,6 +1744,7 @@ fn put_takes_dict_tables() {
         lit_save: 0,
         table_bits: TABLE_BITS,
         tabs: d.tables(),
+        tok4: false,
     };
     // Returns the mode of the record of a put, and the bytes of its table.
     let mut put = |c: &mut Coder, k: usize, v: &[u8], pc: PutCfg| {

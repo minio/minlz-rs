@@ -833,11 +833,11 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
     4 + m
 }
 
-/// Encodes src as a block with the dictionary d at a SIMD level, appending to dst: of type 2, also
+/// Encodes src as a block with the dictionary d at a SIMD level, appending to dst: of type 4 if it
+/// copies entries of the phrase book of d, which every SIMD level looks for, else of type 2, also
 /// without content, as the block may select dictionary tables, or stored as type 0 when that isn't
 /// smaller. Go's `(d *Dict) encodeSIMD`.
-// Type 4: Go writes blocks of type 4 at the levels that take entries of a phrase book (all SIMD
-// levels), and the builder's sink gets what the encoder does. Both are later stages.
+// Sink: Go's builder encodes with a sink, which gets what the encoder does (encodeSIMDSink).
 pub(crate) fn encode_simd(
     d: &Dict,
     dst: &mut Vec<u8>,
@@ -877,7 +877,7 @@ pub(crate) fn encode_simd(
 }
 
 /// Encodes the block after the content of d in buf at a SIMD level as the body of a stream chunk
-/// at `dst[start..]`, a block of type 2, as stream writers keep the content in front of their
+/// at `dst[start..]`, a block of type 2 or 4, as stream writers keep the content in front of their
 /// blocks. It returns the size, or 0 if the block doesn't compress. `dst` grows as needed and
 /// keeps its length. The SIMD part of Go's `(w *Writer) encodeBlock` with a dictionary.
 pub(crate) fn encode_simd_chunk(

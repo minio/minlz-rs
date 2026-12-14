@@ -201,10 +201,6 @@ impl<'a> PhraseChains<'a> {
 
     /// Returns the number and length of the longest entry at `src[p..]`, of the lowest number of
     /// its length, or a length of 0. src has 8 bytes to read at p. Go's `longest`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the type 4 encoder of Smallest takes it")
-    )]
     pub(crate) fn longest(&self, src: &[u8], p: usize) -> (usize, usize) {
         let cv = load64(src, p);
         self.chain(cv)
