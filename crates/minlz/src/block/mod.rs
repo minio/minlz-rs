@@ -681,13 +681,14 @@ pub(crate) fn encode_dict_block<S: Sink>(
     }
 }
 
-/// Gets what the classic encoders do with a block after the content of a dictionary, for the
-/// dictionary builder: the entries of the phrase book that they copy, and the copies and repeats
-/// that they write, in block order. Go's `dictSink`, whose sites these are. The encoders of
-/// blocks of type 5 report both, but Fastest's no copies, and Smallest and Ultra report them also
-/// in blocks of type 3. The encoders are generic over it, and call it only if [`Sink::ON`]: `()`
-/// takes nothing, so they compile as without one. A sink is a type, not a value, so that
-/// closures of the encoders capture nothing more; the builder's keeps what it gets per thread.
+/// Gets what the encoders do with a block after the content of a dictionary, for the dictionary
+/// builder: the entries of the phrase book that they copy, the copies and repeats that they write,
+/// in block order, and the streams of SIMD blocks. Go's `dictSink`, whose sites these are. The
+/// encoders of blocks of type 5 report entries and copies, but Fastest's no copies, and Smallest
+/// and Ultra report copies also in blocks of type 3; the SIMD encoder reports all three. The
+/// encoders are generic over it, and call it only if [`Sink::ON`]: `()` takes nothing, so they
+/// compile as without one. A sink is a type, not a value, so that closures of the encoders
+/// capture nothing more; the builder's keeps what it gets per thread.
 pub(crate) trait Sink {
     /// Whether the sink takes anything.
     const ON: bool = false;
@@ -698,6 +699,35 @@ pub(crate) trait Sink {
     /// Gets a copy, or a repeat of the offset before, of n bytes at offset off that starts at
     /// pos in the block. Copies from the content start before the block, at pos - off < 0.
     fn copy(_pos: usize, _n: usize, _off: usize, _repeat: bool) {}
+
+    /// Reports whether the sink takes copies, which makes the SIMD parsers emit each match as
+    /// operations of its own (Go's `e.copies`).
+    fn copies() -> bool {
+        false
+    }
+
+    /// Gets a stream of a SIMD block that put can code: its layout, the counts of its values, the
+    /// mode put chose and the bytes it stored, the data and a new table, and the settings put
+    /// chose with: the encoder's fast_code, table bits and lit_save (Go's `add`).
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        _layout: usize,
+        _h: &[u64],
+        _mode: usize,
+        _size: usize,
+        _fast_code: usize,
+        _table_bits: usize,
+        _lit_save: u32,
+    ) {
+    }
+
+    /// Starts a parse that the block may not take, LevelUltraSimd's fallback: what the sink gets
+    /// until [`Sink::join`] is kept apart.
+    fn fork() {}
+
+    /// Ends the parse that [`Sink::fork`] started: what the sink got in it replaces what it had
+    /// if keep, else it is dropped.
+    fn join(_keep: bool) {}
 }
 
 impl Sink for () {}

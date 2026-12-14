@@ -25,7 +25,7 @@ use crate::{Dict, Level, reference};
 
 /// Returns n bytes of JSON lines of seed, with words of a small vocabulary between their fields
 /// (Go `testDictRecords`).
-fn records(seed: u64, n: usize) -> Vec<u8> {
+pub(super) fn records(seed: u64, n: usize) -> Vec<u8> {
     let words = [
         "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
         "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
@@ -71,10 +71,11 @@ fn round_trip(d: &Dict, src: &[u8], level: Level) -> usize {
 
 /// Checks builds, which were built for levels, with test the test samples (Go `testDictBuilds`):
 /// the dictionaries parse, also with the reference, have the parts that the builds report, and
-/// phrase books only at the levels that take them, and no tables yet. The test samples encode to
-/// `size` with them, and round-trip.
+/// phrase books only at the levels that take them, and tables only at the SIMD levels. The test
+/// samples encode to `size` with them, and round-trip.
 fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
     assert_eq!(builds.len(), levels.len());
+    let mut tables = 0;
     for (r, &level) in builds.iter().zip(levels) {
         let d = Dict::parse(r.dict.as_bytes()).unwrap();
         assert_eq!(d.id(), r.dict.id());
@@ -87,18 +88,18 @@ fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
         let parts = ID_SIZE + 1 + r.stored_tables + r.stored_phrases + r.stored_content;
         assert_eq!(r.dict.as_bytes().len(), parts, "{level:?}");
         assert_eq!(info.repeat_position, None);
-        // Sink, 2b: phrase books and tables at the SIMD levels.
-        assert_eq!((info.tables, r.stored_tables), ([0; 5], 0));
+        let n: usize = info.tables.iter().sum();
+        tables += n;
+        assert_eq!(r.stored_tables > 0, n > 0, "{level:?}");
+        assert!(n == 0 || level.is_simd(), "{level:?}");
         assert_eq!(
             r.stored_phrases > 0,
             info.phrase_entries.is_some(),
             "{level:?}"
         );
-        let entries = matches!(
-            level,
-            Level::Fastest | Level::Balanced | Level::Smallest | Level::Ultra
-        );
+        let entries = level != Level::SuperFast;
         assert!(entries || info.phrase_entries.is_none(), "{level:?}");
+        assert!(n > 0 || r.size == r.phrases, "{level:?}");
         assert!(
             r.size <= r.phrases && r.phrases <= r.content && r.content < r.without,
             "{level:?}: without {}, content {}, phrases {}, size {}",
@@ -110,6 +111,10 @@ fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
         let size: usize = test.iter().map(|t| round_trip(&r.dict, t, level)).sum();
         assert_eq!(size as u64, r.size, "{level:?}");
     }
+    assert!(
+        tables > 0 || !levels.iter().any(|l| l.is_simd()),
+        "no tables"
+    );
 }
 
 /// Reports whether a and b have the same dictionaries and sizes.
@@ -355,14 +360,11 @@ fn build_stream() {
             .build_stream(&r, size as u64, block + content)
             .unwrap();
         let b0 = &builds[0];
-        // Pass 2 reads every block but those of the test samples from effort 2. Sink, 2b: and the
-        // tables of each SIMD level the training blocks.
-        let pass2 = if effort > 1 {
-            size as u64 - b0.test_bytes
-        } else {
-            0
-        };
-        assert_eq!(r.read.get(), size as u64 + pass2);
+        // Pass 2 reads every block but those of the test samples from effort 2, and the tables
+        // step of the SIMD level every block but those too.
+        let rest = size as u64 - b0.test_bytes;
+        let pass2 = if effort > 1 { rest } else { 0 };
+        assert_eq!(r.read.get(), size as u64 + pass2 + rest);
         assert_eq!(b0.train_samples + b0.test_samples, 32);
         assert_eq!(b0.train_bytes + b0.test_bytes, size as u64);
         check_builds(&builds, &levels, &test_of(super::MEMORY));
@@ -380,12 +382,9 @@ fn build_stream() {
             .build_stream(&r, size as u64, block + content)
             .unwrap();
         let b0 = &builds[0];
-        let pass2 = if effort > 1 {
-            size as u64 - b0.test_bytes
-        } else {
-            0
-        };
-        assert_eq!(r.read.get(), half + pass2);
+        let rest = size as u64 - b0.test_bytes;
+        let pass2 = if effort > 1 { rest } else { 0 };
+        assert_eq!(r.read.get(), half + pass2 + rest);
         assert_eq!(b0.train_samples + b0.test_samples, 16);
         assert_eq!(b0.train_bytes + b0.test_bytes, half);
         check_builds(&builds, &levels, &test_of(half));

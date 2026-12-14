@@ -124,8 +124,8 @@ fn classes() {
     }
 }
 
-/// Go `TestDictBuildUsesEntries`, at the classic levels: those from Fastest up write blocks of
-/// type 5. Sink, 2b: the SIMD levels, which write blocks of type 4.
+/// Go `TestDictBuildUsesEntries`: the levels from Fastest up write blocks of type 5, or of type 4
+/// at the SIMD levels.
 #[test]
 fn levels_use_entries() {
     for level in [
@@ -134,6 +134,11 @@ fn levels_use_entries() {
         Level::Balanced,
         Level::Smallest,
         Level::Ultra,
+        Level::SuperFastSimd,
+        Level::FastestSimd,
+        Level::BalancedSimd,
+        Level::SmallestSimd,
+        Level::UltraSimd,
     ] {
         assert_eq!(
             uses_entries(level).unwrap(),

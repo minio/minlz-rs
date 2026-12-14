@@ -157,8 +157,7 @@ impl<'a> PhraseBuilder<'a> {
     /// and their uses, or none if the options or the level want no phrase book (Go `start`, but
     /// for the sizes of the test blocks).
     pub(super) fn book(&self, content: &[u8], level: Level) -> io::Result<Book<'_>> {
-        // Sink, 2b: phrase books at the SIMD levels, which need blocks of type 4 and their keys.
-        if self.entries == 0 || level.is_simd() || !uses_entries(level)? {
+        if self.entries == 0 || !uses_entries(level)? {
             return Ok((Vec::new(), Vec::new()));
         }
         let cands = self.candidates()?;
@@ -622,13 +621,13 @@ struct Keys {
 }
 
 /// Returns the phrase tables that the parser of level checks in blocks of n bytes after c bytes of
-/// content, or `None` if level checks no phrase tables (Go `phraseKeyOf`). Sink, 2b: the SIMD
-/// levels' keys.
+/// content, or `None` if level checks no phrase tables (Go `phraseKeyOf`).
 fn keys(level: Level, n: usize, c: usize) -> Option<Keys> {
-    matches!(level, Level::Fastest | Level::Balanced).then(|| {
-        let (hash, bits, short) = block::phrase_keys(level, n, c);
-        Keys { hash, bits, short }
-    })
+    let (hash, bits, short) = match level {
+        Level::Fastest | Level::Balanced => block::phrase_keys(level, n, c),
+        _ => block::simd::phrase_keys(level, n, c)?,
+    };
+    Some(Keys { hash, bits, short })
 }
 
 /// Returns the entries of ents that have uses, most first and then by bytes, and their uses (Go
