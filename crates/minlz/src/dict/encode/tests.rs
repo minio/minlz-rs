@@ -12,13 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Ports of the type 3 parts of Go's `TestDictEncode*` (`dict_test.go`). Every block is checked
-//! with the reference decoder; `tests/dict_fixtures.rs` compares the blocks with Go's.
+//! Ports of the type 2 and 3 parts of Go's `TestDictEncode*` (`dict_test.go`). Every block is
+//! checked with the reference decoder; `tests/dict_fixtures.rs` compares the blocks with Go's.
 
 use super::*;
 use crate::MAX_DICT_CONTENT_SIZE;
 use crate::block::max_encoded_len;
-use crate::reference::{RefDict, decode_block_dict, parse_dict};
+use crate::block::simd::decode_tests::TestDictTab;
+use crate::block::simd::decode_tests::dict::{full_tables, test_simd_dict};
+use crate::block::simd::{CODE_LENS, LITS};
+use crate::dict::SIMD_DICT_BLOCK_TYPE;
+use crate::reference::{
+    DictWalker, RefDict, SimdWalker, decode_block_dict, parse_dict, walk_block_dict,
+};
 
 const LEVELS: [Level; 5] = [
     Level::SuperFast,
@@ -27,6 +33,32 @@ const LEVELS: [Level; 5] = [
     Level::Smallest,
     Level::Ultra,
 ];
+
+const SIMD_LEVELS: [Level; 8] = [
+    Level::SuperFastSimd,
+    Level::FastestSimd,
+    Level::BalancedSimd,
+    Level::SmallestSimd,
+    Level::UltraSimd,
+    Level::SuperFastSimdDelta,
+    Level::FastestSimdDelta,
+    Level::BalancedSimdDelta,
+];
+
+/// The classic levels, then the SIMD levels.
+const ALL_LEVELS: [Level; 13] = {
+    let mut l = [Level::SuperFast; 13];
+    let mut i = 0;
+    while i < 13 {
+        l[i] = if i < 5 { LEVELS[i] } else { SIMD_LEVELS[i - 5] };
+        i += 1;
+    }
+    l
+};
+
+fn is_ultra(level: Level) -> bool {
+    level == Level::Ultra || level == Level::UltraSimd
+}
 
 /// The tests encode large blocks only with optimizations.
 const SLOW: bool = cfg!(debug_assertions);
@@ -77,18 +109,24 @@ fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
     b
 }
 
-/// Checks that block, which d encoded from src, is of type 0, 1 or 3, no larger than a stored
-/// block, and decodes to src, also with the reference decoder. Go's `testDictCheck`.
-fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], name: &str) {
+/// Checks that block, which d encoded from src at level, is of type 0, 1, or 3 at the classic
+/// levels and 2 at the SIMD levels, no larger than a stored block, and decodes to src, also with
+/// the reference decoder. Go's `testDictCheck`.
+fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: &str) {
     assert!(
         block.len() <= max_encoded_len(src.len()).unwrap(),
         "{name}: {} bytes encoded to {}",
         src.len(),
         block.len()
     );
+    let typ = if level.is_simd() {
+        SIMD_DICT_BLOCK_TYPE
+    } else {
+        MINLZ_DICT_BLOCK_TYPE
+    };
     match d.block_header(block) {
         Ok(None) => {}
-        Ok(Some(b)) if b.typ == MINLZ_DICT_BLOCK_TYPE => {}
+        Ok(Some(b)) if b.typ == typ => {}
         Ok(Some(b)) => panic!("{name}: block type {}", b.typ),
         Err(e) => panic!("{name}: {e}"),
     }
@@ -118,19 +156,24 @@ const SETUPS: [Option<Setup>; 5] = [
 
 /// TestDictEncode: blocks encoded with dictionaries decode, and the setups encode them alike, as
 /// each starts the block from the same tables. Setup B has tables of its own, so its blocks
-/// compare among themselves.
+/// compare among themselves. Dictionary tables change only SIMD blocks.
 #[test]
 #[cfg_attr(miri, ignore = "large blocks")]
 fn encode_setups() {
     let content = records(1, MAX_DICT_CONTENT_SIZE);
+    let tabs = full_tables();
+    let with_tables = |c: &[u8], r| test_simd_dict(c, r, Some(&tabs), None).0;
     let dicts = [
         ("empty", new_dict(&[], None)),
+        ("empty-tables", with_tables(&[], None)),
         ("small", new_dict(&content[..300], Some(280))),
+        ("small-tables", with_tables(&content[..300], None)),
         ("128K", new_dict(&content, None)),
         (
             "128K-repeat",
             new_dict(&content, Some(MAX_DICT_CONTENT_SIZE - 100)),
         ),
+        ("128K-repeat-tables", with_tables(&content, Some(1000))),
     ];
     let recs = records(2, MAX_BLOCK_SIZE);
     for (name, d) in &dicts {
@@ -148,8 +191,8 @@ fn encode_setups() {
             // Blocks start at the repeat position, or with the last byte of the content.
             let start = cl - cl.min(d.repeat());
             let src: Vec<u8> = [&content[start..cl], &recs[..n]].concat()[..n].to_vec();
-            for level in LEVELS {
-                let ultra = level == Level::Ultra;
+            for level in ALL_LEVELS {
+                let ultra = is_ultra(level);
                 if ultra && (n > 1 << 20 || SLOW && n > 64 << 10) {
                     continue;
                 }
@@ -161,7 +204,7 @@ fn encode_setups() {
                     let g = usize::from(setup_for(level, n) == Setup::B);
                     let name = format!("{name}, {n} bytes, {level:?}, setup {setup:?}");
                     let b = encode(d, &src, level);
-                    check(d, &rd, &src, &b, &name);
+                    check(d, &rd, &src, &b, level, &name);
                     def.get_or_insert_with(|| b.clone());
                     match &first[g] {
                         None => first[g] = Some(b),
@@ -189,7 +232,7 @@ fn encode_setups() {
 fn encode_too_large() {
     let d = new_dict(&records(1, 64 << 10), None);
     let src = vec![0; MAX_BLOCK_SIZE - d.content_size() + 1];
-    for level in LEVELS {
+    for level in ALL_LEVELS {
         assert!(
             matches!(d.encode(&mut Vec::new(), &src, level), Err(Error::TooLarge)),
             "{level:?}"
@@ -211,7 +254,7 @@ fn encode_max_size() {
     let src = records(2, MAX_BLOCK_SIZE - d.content_size());
     for level in [Level::SuperFast, Level::Fastest, Level::Balanced] {
         let b = encode(&d, &src, level);
-        check(&d, &rd, &src, &b, &format!("{level:?}"));
+        check(&d, &rd, &src, &b, level, &format!("{level:?}"));
         assert!(b.len() < src.len() / 2, "{level:?}: {} bytes", b.len());
     }
 }
@@ -235,13 +278,14 @@ fn encode_repeat() {
     }));
     for level in [Level::Fastest, Level::Smallest, Level::Ultra] {
         let b = encode(&d, &src, level);
-        check(&d, &rd, &src, &b, &format!("{level:?}"));
+        check(&d, &rd, &src, &b, level, &format!("{level:?}"));
         assert!(b.len() >= 6 && b[5] & 7 == 4, "{level:?}: no repeat first");
     }
 }
 
 /// Blocks of up to Go's `dictSmallBlock` bytes, whose stored form Go writes to a buffer of the
-/// pool, go after what dst holds, and are stored when not smaller.
+/// pool, go after what dst holds, and are stored when not smaller: at the SIMD levels all of up
+/// to MIN_SAVING bytes.
 #[test]
 #[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
 fn small_blocks() {
@@ -258,13 +302,13 @@ fn small_blocks() {
                 *b = (x >> 56) as u8;
             });
         }
-        for level in LEVELS {
+        for level in ALL_LEVELS {
             let mut dst = b"prefix".to_vec();
             d.append_encoded(&mut dst, &src, level).unwrap();
             assert_eq!(&dst[..6], b"prefix");
             let name = format!("{n} bytes, {level:?}");
-            check(&d, &rd, &src, &dst[6..], &name);
-            if d.block_header(&dst[6..]).unwrap().is_none() {
+            check(&d, &rd, &src, &dst[6..], level, &name);
+            if d.block_header(&dst[6..]).unwrap().is_none() || level.is_simd() && n <= MIN_SAVING {
                 assert_eq!(dst[6..8], [0, 0], "{name}: not stored");
             }
         }
@@ -278,7 +322,7 @@ fn encode_concurrent() {
     let d = new_dict(&records(1, 32 << 10), Some(1000));
     let recs = records(2, 64 << 10);
     let srcs = [&recs[..100], &recs[100..5000], &recs[5000..]];
-    let want: Vec<Vec<u8>> = LEVELS
+    let want: Vec<Vec<u8>> = ALL_LEVELS
         .iter()
         .flat_map(|&l| srcs.iter().map(move |s| (l, s)))
         .map(|(l, s)| encode(&d, s, l))
@@ -287,7 +331,7 @@ fn encode_concurrent() {
         for _ in 0..4 {
             sc.spawn(|| {
                 for (i, w) in want.iter().enumerate() {
-                    let (l, s) = (LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+                    let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
                     assert!(encode(&d, s, l) == *w, "{l:?}, block {}", i % srcs.len());
                 }
             });
@@ -370,7 +414,14 @@ fn class_tables() {
         for &n in &sizes {
             let src = &recs[..n];
             let buf = [&content[..], src].concat();
-            for level in [Level::SuperFast, Level::Fastest, Level::Balanced] {
+            for level in [
+                Level::SuperFast,
+                Level::Fastest,
+                Level::Balanced,
+                Level::SuperFastSimd,
+                Level::FastestSimd,
+                Level::BalancedSimd,
+            ] {
                 encode(&d, src, level);
                 for (c, t) in d.encoder().tabs.iter().enumerate() {
                     for w in lock(&t.work).iter() {
@@ -381,11 +432,10 @@ fn class_tables() {
             }
         }
     }
-    // The tables of Smallest with setup C aren't the dictionary's, nor are the SIMD classes.
-    assert_eq!(
-        seen[..BEST + 1],
-        [true, true, true, true, true, true, false]
-    );
+    // The tables of Smallest with setup C aren't the dictionary's.
+    let mut want = [true; CLASS_COUNT];
+    want[BEST] = false;
+    assert_eq!(seen, want);
 }
 
 /// Checks that the tables of setup F in the pools of d are as the masters, and the heads of the
@@ -428,11 +478,11 @@ fn encode_history() {
     let mut checked = 0;
     for setup in [Setup::C, Setup::A, Setup::F, Setup::B] {
         let _g = force_setup(Some(setup));
-        for level in LEVELS {
+        for level in ALL_LEVELS {
             // Small content keeps small blocks in the small size classes.
             for content in [records(1, 2 << 10), records(1, 100 << 10)] {
                 for &n in &sizes {
-                    if level == Level::Ultra && n > 64 << 10 {
+                    if is_ultra(level) && n > 64 << 10 {
                         continue;
                     }
                     let b = &recs[..n];
@@ -482,11 +532,11 @@ fn restore_masters() {
     let mut checked = 0;
     for cl in [300, 2 << 10, 8 << 10, 32 << 10, 100 << 10] {
         let d = new_dict(&records(1, cl), Some(cl / 2));
-        for level in LEVELS {
+        for level in ALL_LEVELS {
             for (i, &n) in sizes.iter().enumerate() {
                 // Ultra is slow on large blocks, for which it copies the heads instead of
                 // restoring them.
-                if level == Level::Ultra && n > 64 << 10 {
+                if is_ultra(level) && n > 64 << 10 {
                     continue;
                 }
                 encode(&d, &recs[i << 10..][..n], level);
@@ -506,14 +556,17 @@ fn ultra_lends_heads() {
     let rd = ref_dict(&d);
     let recs = records(2, 64 << 10);
     for n in [16, 1000, 2048, 2049, 4096, 64 << 10] {
-        let buf = [&content[..], &recs[..n]].concat();
-        let (s, lend) = d.ultra_snap(Level::Ultra, &buf);
-        let bits = block::ultra_hash_bits(buf.len());
-        assert!(s.is_some());
-        assert_eq!(lend, n <= 1 << bits >> 6, "{n} bytes");
-        let b = encode(&d, &recs[..n], Level::Ultra);
-        check(&d, &rd, &recs[..n], &b, &format!("{n} bytes"));
-        check_masters(&d, &format!("{n} bytes"));
+        for level in [Level::Ultra, Level::UltraSimd] {
+            let buf = [&content[..], &recs[..n]].concat();
+            let (s, lend) = d.ultra_snap(level, &buf);
+            let bits = block::ultra_hash_bits(buf.len());
+            assert!(s.is_some());
+            assert_eq!(lend, n <= 1 << bits >> 6, "{n} bytes");
+            let b = encode(&d, &recs[..n], level);
+            let name = format!("{n} bytes, {level:?}");
+            check(&d, &rd, &recs[..n], &b, level, &name);
+            check_masters(&d, &name);
+        }
     }
 }
 
@@ -596,13 +649,237 @@ fn encode_content_cases() {
         let d = new_dict(&c, repeat);
         let rd = ref_dict(&d);
         let _g = force_setup(setup);
-        for level in LEVELS {
+        for level in ALL_LEVELS {
             let name = format!(
                 "content {}, {} bytes, repeat {repeat:?}, setup {setup:?}, {level:?}",
                 c.len(),
                 src.len()
             );
-            check(&d, &rd, &src, &encode(&d, &src, level), &name);
+            check(&d, &rd, &src, &encode(&d, &src, level), level, &name);
+        }
+    }
+}
+
+/// The excerpt of Tom Sawyer in the repository's testdata.
+fn sawyer() -> Vec<u8> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/Mark.Twain-Tom.Sawyer.txt");
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// n random bytes, which don't compress.
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect()
+}
+
+/// TestDictEncodeSIMD: the SIMD levels encode blocks of type 2 after content of 0 to 128 KiB,
+/// with and without a repeat position, or store them. Blocks copy from the content where it
+/// holds the input.
+#[test]
+#[cfg_attr(miri, ignore = "large blocks")]
+fn simd_blocks() {
+    let text = sawyer();
+    // The text in pieces, so matches end.
+    let mut x = 5u64;
+    let mut r = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let mut big = Vec::new();
+    while big.len() < 300 << 10 {
+        let p = r(text.len() - 100);
+        big.extend_from_slice(&text[p..p + 100 + r(text.len() - p - 100)]);
+        big.push(r(256) as u8);
+    }
+    let random = noise(5, 5000);
+    let mut inputs = vec![
+        &text[7000..7090],
+        &text[7000..9000],
+        &text[9000..],
+        &random[..],
+        &big[..20 << 10],
+    ];
+    if !SLOW {
+        inputs.push(&big[..300 << 10]);
+    }
+    let contents = [
+        &[][..],
+        &text[..100],
+        &text[..9000],
+        &big[100 << 10..][..MAX_DICT_CONTENT_SIZE],
+    ];
+    for content in contents {
+        for rep in [None, Some(content.len() / 2)] {
+            if rep.is_some_and(|r| r >= content.len()) {
+                continue;
+            }
+            let d = new_dict(content, rep);
+            let rd = ref_dict(&d);
+            for level in SIMD_LEVELS {
+                for &src in &inputs {
+                    let name = format!(
+                        "content {}, repeat {rep:?}, {level:?}, {} bytes",
+                        content.len(),
+                        src.len()
+                    );
+                    let b = encode(&d, src, level);
+                    check(&d, &rd, src, &b, level, &name);
+                    // Only random data, and short inputs that the content doesn't hold, are
+                    // stored.
+                    let stored = src == &random[..] || src.len() < 100 && content.len() < 9000;
+                    match d.block_header(&b).unwrap() {
+                        None => assert!(stored && b[1] == 0, "{name}: not of type 2"),
+                        Some(h) => assert!(
+                            !stored && h.typ == SIMD_DICT_BLOCK_TYPE && h.size == src.len(),
+                            "{name}: type {}, size {}",
+                            h.typ,
+                            h.size
+                        ),
+                    }
+                    if content.len() > 9000 && src.len() <= 2000 {
+                        let mut plain = Vec::new();
+                        crate::encode(&mut plain, src, level).unwrap();
+                        assert!(
+                            b.len() < plain.len() / 2,
+                            "{name}: {} bytes, {} without the content",
+                            b.len(),
+                            plain.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let d = new_dict(&text, None);
+    let src = vec![0; MAX_BLOCK_SIZE - text.len() + 1];
+    assert!(matches!(
+        d.encode(&mut Vec::new(), &src, Level::FastestSimd),
+        Err(Error::TooLarge)
+    ));
+}
+
+/// Adds the modes of the records of the SIMD block b of rd to modes, by the streams of
+/// [`SimdWalker`]: 5 is the literals.
+fn simd_modes(rd: &RefDict, b: &[u8], modes: &mut [[usize; 8]; 6]) {
+    struct W<'a>(&'a mut [[usize; 8]; 6]);
+    impl SimdWalker for W<'_> {
+        fn entry(&mut self, stream: usize, mode: usize, _: usize, _: usize, _: usize) {
+            self.0[stream][mode] += 1;
+        }
+    }
+    impl DictWalker for W<'_> {
+        fn simd(&mut self) -> Option<&mut dyn SimdWalker> {
+            Some(self)
+        }
+    }
+    walk_block_dict(b, Some(rd), &mut W(modes)).unwrap();
+}
+
+/// TestDictEncodeSIMDTables: blocks of text select dictionary tables, which cost them no table
+/// bytes, among them a literal table made for the text, and are hardly larger than with tables of
+/// their own.
+#[test]
+#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
+fn simd_tables() {
+    let text = sawyer();
+    let mut tabs = full_tables();
+    let mut h = [1u64; 256];
+    for &c in &text {
+        h[c as usize] += 1;
+    }
+    let mut lens = [0; 256];
+    assert!(crate::pivco::build_lengths(&h, &mut lens));
+    tabs[LITS][2] = TestDictTab {
+        mode: CODE_LENS,
+        l: lens.to_vec(),
+    };
+    let with = test_simd_dict(&text[..1000], Some(10), Some(&tabs), None).0;
+    let without = test_simd_dict(&text[..1000], Some(10), None, None).0;
+    let rd = ref_dict(&with);
+    for level in SIMD_LEVELS {
+        let mut modes = [[0; 8]; 6];
+        let (mut size, mut plain) = (0, 0);
+        for i in (2000..=text.len() - 1500).step_by(1500) {
+            let src = &text[i..i + 1500];
+            let b = encode(&with, src, level);
+            check(&with, &rd, src, &b, level, &format!("{level:?} at {i}"));
+            simd_modes(&rd, &b, &mut modes);
+            size += b.len();
+            plain += encode(&without, src, level).len();
+        }
+        // The literal table of the dictionary, mode 7, codes the plain literals. Delta literals
+        // of text don't fit it.
+        let delta = matches!(
+            level,
+            Level::SuperFastSimdDelta | Level::FastestSimdDelta | Level::BalancedSimdDelta
+        );
+        assert!(
+            modes[5][7] > 0 || delta,
+            "{level:?}: literal modes {:?}",
+            modes[5]
+        );
+        // A dictionary table may be a little larger than a table of the block's own.
+        assert!(
+            size <= plain + plain / 100,
+            "{level:?}: {size} bytes, {plain} without tables"
+        );
+    }
+}
+
+/// TestDictEncodeSmallFirst: blocks of up to MIN_SAVING bytes, which no SIMD block saves enough
+/// of, are stored without building the encoder state of a fresh dictionary.
+#[test]
+fn simd_small_first() {
+    let content = records(1, 64 << 10);
+    let src = records(2, MIN_SAVING);
+    for level in SIMD_LEVELS {
+        for n in [MIN_NON_LITERAL_BLOCK_SIZE, 32, MIN_SAVING] {
+            let d = new_dict(&content, Some(0));
+            let mut b = Vec::new();
+            block::encode_uncompressed(&mut b, &src[..n]);
+            assert!(encode(&d, &src[..n], level) == b, "{level:?}, {n} bytes");
+            assert!(
+                d.inner.enc.get().is_none(),
+                "{level:?}, {n} bytes: state built"
+            );
+        }
+    }
+}
+
+/// Stream chunks at the SIMD levels: blocks of type 2 after the content in front of them, as
+/// Dict::encode writes them, or 0 when no smaller than the block.
+#[test]
+#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
+fn simd_chunks() {
+    let content = records(1, 32 << 10);
+    let d = new_dict(&content, Some(1000));
+    for level in SIMD_LEVELS {
+        for src in [
+            records(2, 64),
+            records(2, 65),
+            records(2, 20 << 10),
+            noise(3, 4000),
+        ] {
+            let buf = [&content[..], &src].concat();
+            let mut dst = vec![7; 3];
+            let n = encode_simd_chunk(&d, &mut dst, 3, &buf, level).unwrap();
+            let b = encode(&d, &src, level);
+            let name = format!("{level:?}, {} bytes", src.len());
+            assert_eq!(dst[..3], [7; 3], "{name}");
+            match d.block_header(&b).unwrap() {
+                Some(_) => assert!(n > 0 && dst[3..3 + n] == b[1..], "{name}: differs"),
+                None => assert_eq!(n, 0, "{name}: not stored"),
+            }
         }
     }
 }

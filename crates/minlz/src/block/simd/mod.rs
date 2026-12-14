@@ -19,7 +19,7 @@
 
 mod decode;
 #[cfg(test)]
-mod decode_tests;
+pub(crate) mod decode_tests;
 mod exec;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod exec_avx2;
