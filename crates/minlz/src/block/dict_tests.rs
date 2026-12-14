@@ -31,7 +31,7 @@ use super::format::{
     COPY2_LIT_MAX_LEN, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MIN_COPY2_OFFSET, put_uvarint,
 };
 use super::*;
-use crate::dict::{MINLZ_DICT_BLOCK_TYPE as T3, MINLZ_PHRASE_BLOCK_TYPE as T5, PAD};
+use crate::dict::{MINLZ_DICT_BLOCK_TYPE as T3, MINLZ_PHRASE_BLOCK_TYPE as T5, PAD, decode_ways};
 use crate::guard::Buffer;
 use crate::xxh3;
 
@@ -344,15 +344,14 @@ fn decode_guarded(
     res.map(|()| dst[n - size..].to_vec())
 }
 
-/// Decodes `block` with `d` through [`Dict::decode`] and, for blocks of type 3 and 5, after the
-/// content in a `Vec` with other bytes in front of it, and with [`decode_guarded`] in both
+/// Decodes `block` with `d` every way of [`decode_ways`] and, for blocks of type 3 and 5, after
+/// the content in a `Vec` with other bytes in front of it, and with [`decode_guarded`] in both
 /// layouts. All must agree, and the result is their output or error.
 ///
 /// A block larger than its decoded size, which `Dict::decode` rejects first, must only decode
 /// alike in [`decode_guarded`].
 fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    let got = d.decode(&mut out, block).map(|()| out);
+    let got = decode_ways(d, block);
     let want = reference_decode(d, block);
     assert_eq!(
         got.as_ref().ok(),

@@ -16,7 +16,7 @@
 //! API. Only fuzz builds (`--cfg fuzzing`) have it.
 
 use super::*;
-use crate::block::simd::{FORCE_PLACE, decode_simd_dict, simd_header_of};
+use crate::block::simd::{decode_simd_dict, simd_header_of};
 
 /// The sections of a dictionary, from [`Dict::fuzz_sections`].
 #[doc(hidden)]
@@ -78,8 +78,8 @@ impl Dict {
         }
     }
 
-    /// Is [`Dict::decode`], with SIMD blocks of types 2 and 4 forced to decode in place, or after
-    /// the content in the scratch buffer of the thread (Go's `dictDecodePlace`).
+    /// Is [`Dict::decode`], with blocks of types 2 to 5 forced to decode in place, or after the
+    /// content in the scratch buffer of the thread (Go's `dictDecodePlace`).
     #[doc(hidden)]
     pub fn fuzz_decode(&self, dst: &mut Vec<u8>, src: &[u8], in_place: bool) -> Result<(), Error> {
         FORCE_PLACE.set(Some(in_place));

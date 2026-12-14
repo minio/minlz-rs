@@ -13,11 +13,12 @@
 // limitations under the License.
 
 //! Go's `FuzzDictDecodeMinLZ` and `FuzzDictDecodeSIMD`: a block that uses a dictionary must
-//! decode as the reference decoder decodes it, or fail as it does, with `Dict::decode` with SIMD
-//! blocks in place and after the content, and after the content in dst, as stream readers decode.
-//! SIMD blocks decode on every exec tier, each with the pivco tier of its instruction set. The
-//! outputs have exactly their size as capacity, so writes past them are heap overflows under
-//! ASan, and `Dict::decode` gets them filled with garbage, which varies between decodes.
+//! decode as the reference decoder decodes it, or fail as it does, with `Dict::decode` in place
+//! and after the content, with a `DictDecoder`, and after the content in dst, as stream readers
+//! decode. SIMD blocks decode on every exec tier, each with the pivco tier of its instruction set.
+//! The outputs of `Dict::decode` and after the content in dst have exactly their size as
+//! capacity, so writes past them are heap overflows under ASan, and `Dict::decode` gets them
+//! filled with garbage, which varies between decodes.
 //!
 //! The input is a selector byte, then:
 //! - below 0x80: the block, with dictionary `selector % n` of the `n` of
@@ -120,14 +121,17 @@ fuzz_target!(|data: &[u8]| {
     let cont = rd.content();
     let mut fill = 0xfe ^ block.len() as u8;
     let mut run = |tiers: &dyn Debug| {
-        // The place only matters to SIMD blocks.
-        for in_place in [true, false].into_iter().take(1 + usize::from(simd)) {
+        for in_place in [true, false] {
             let mut dst = Vec::with_capacity(n);
             fill = fill.wrapping_add(0x35);
             common::garbage(&mut dst, fill);
             let got = d.fuzz_decode(&mut dst, block, in_place);
             check(&(tiers, "in place", in_place), got, &dst, want);
         }
+        let mut dec = d.decoder();
+        let got = dec.decode(block);
+        let out = got.unwrap_or_default();
+        check(&(tiers, "DictDecoder"), got.map(|_| ()), out, want);
         let mut dst = Vec::with_capacity(PRE.len() + cont.len() + n);
         dst.extend_from_slice(&PRE);
         dst.extend_from_slice(cont);

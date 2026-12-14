@@ -26,7 +26,7 @@ use super::{
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
-use crate::dict::{Dict, DictBlock, DictTables, DictTag, MAX_ENTRY, SIMD_PHRASE_BLOCK_TYPE};
+use crate::dict::{Dict, DictBlock, DictTables, MAX_ENTRY, SIMD_PHRASE_BLOCK_TYPE};
 use crate::pivco;
 use crate::xxh3::Hasher;
 
@@ -150,27 +150,6 @@ pub(super) struct Reader<'a> {
 
 thread_local! {
     static DECODERS: Cell<Option<Box<Decoder>>> = const { Cell::new(None) };
-    static SCRATCH: Cell<Scratch> = const {
-        Cell::new(Scratch {
-            buf: Vec::new(),
-            dict: None,
-        })
-    };
-}
-
-#[cfg(any(test, fuzzing))]
-thread_local! {
-    /// Makes [`decode_dict_at`] decode in place (true) or after the content (false), as Go's
-    /// `dictDecodePlace` does for tests.
-    pub(crate) static FORCE_PLACE: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-/// The buffer of a thread that [`decode_dict_at`] decodes blocks into after the content: the
-/// content of dict, which blocks never write, and the output of the last block.
-#[derive(Default)]
-struct Scratch {
-    buf: Vec<u8>,
-    dict: Option<DictTag>,
 }
 
 /// Decodes a SIMD block, from its flags byte, into dst, which must have the decoded size
@@ -276,11 +255,8 @@ fn decode_simd_dict_from(
     decode_with(dst, block, hash, &cx)
 }
 
-/// Decodes blk, a SIMD block of type 2 or 4 of d, into dst from start, keeping `dst[..start]`,
-/// all dst keeps on error (Go `(*Dict).decodeSIMD`).
-///
-/// Small blocks decode in place, the others after the content in the thread's scratch buffer,
-/// from which their output is copied: see [`in_place`].
+/// Decodes blk, a SIMD block of type 2 or 4 of d, in place: into dst from start, keeping
+/// `dst[..start]`, all dst keeps on error. Copies from before the block read the content in d.
 pub(crate) fn decode_dict_at(
     dst: &mut Vec<u8>,
     start: usize,
@@ -289,52 +265,22 @@ pub(crate) fn decode_dict_at(
 ) -> Result<(), Error> {
     let (size, typ, block) =
         simd_header_of(blk.header, true).inspect_err(|_| dst.truncate(start))?;
-    let phrases = typ == SIMD_PHRASE_BLOCK_TYPE;
-    let cl = d.content_size();
-    let mut s = SCRATCH.try_with(Cell::take).unwrap_or_default();
-    let cached = s.dict.as_ref().is_some_and(|t| d.is(t));
-    let res = if in_place(size, cl, cached) {
-        decode_simd_dict(
-            super::output(dst, start, size),
-            block,
-            d,
-            phrases,
-            true,
-            false,
-        )
-    } else {
-        if !cached {
-            s.buf.clear();
-            s.buf.extend_from_slice(d.content().bytes());
-            s.dict = Some(d.tag());
-        }
-        s.buf.resize(cl + size, 0);
-        decode_simd_dict(&mut s.buf, block, d, phrases, false, false).inspect(|_| {
-            dst.truncate(start);
-            dst.extend_from_slice(&s.buf[cl..]);
-        })
-    };
-    let _ = SCRATCH.try_with(|c| c.set(s));
-    res.map(|_| ()).inspect_err(|_| dst.truncate(start))
+    let out = super::output(dst, start, size);
+    decode_simd_dict(out, block, d, typ == SIMD_PHRASE_BLOCK_TYPE, true, false)
+        .map(|_| ())
+        .inspect_err(|_| dst.truncate(start))
 }
 
-/// Reports whether [`decode_dict_at`] decodes a block of size bytes with a content of cl bytes in
-/// place, with cached set if the scratch buffer holds the content. Copies cost more in place, so
-/// larger blocks decode after the content, from Go's thresholds (`(*Dict).decodeSIMD`): from
-/// cl/4 on with AVX-512, which has no relocating loops and runs the AVX2 ones in place, and from
-/// cl/2 on otherwise. After the content they cost a copy of the output, and of the content when
-/// the scratch buffer holds another, so with the content cached they always decode there. To be
-/// timed. Without content, both are the same, and in place saves the copy.
-fn in_place(size: usize, cl: usize, cached: bool) -> bool {
-    #[cfg(any(test, fuzzing))]
-    if let Some(p) = FORCE_PLACE.get() {
-        return p;
+/// How the tier of this thread decodes blocks with a dictionary in place, which costs more than
+/// after the content: 0 with the AVX-512 tier, which runs the AVX2 loops in place; 1 with the
+/// AVX2 and NEON tiers, which have loops for it; 2 with the Go tier, which runs the slower loop
+/// of blocks with entries in place.
+pub(crate) fn in_place_class() -> usize {
+    match Tier::current() {
+        Tier::Avx512 | Tier::Avx512Esc => 0,
+        Tier::Go => 2,
+        _ => 1,
     }
-    let lim = match Tier::current() {
-        Tier::Avx512 | Tier::Avx512Esc => cl / 4,
-        _ => cl / 2,
-    };
-    cl == 0 || !cached && size < lim
 }
 
 /// Decodes block into dst with what cx gives, with the decoder of this thread, which keeps its

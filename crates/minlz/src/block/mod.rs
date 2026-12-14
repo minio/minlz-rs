@@ -367,6 +367,43 @@ pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Decodes `src`, a block that uses no dictionary, to `buf[start..]`, and returns its decoded
+/// size. Unlike [`decode_at`], it keeps the bytes `buf` holds past the output, so SIMD blocks
+/// zero-fill only where `buf` grows past its largest output. On error, `buf` keeps its length.
+///
+/// # Panics
+/// If `buf` is shorter than `start`.
+pub(crate) fn decode_into(buf: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<usize, Error> {
+    assert!(buf.len() >= start);
+    let (body, dlen) = match parse_header(src)? {
+        Header::Simd { block, size } => {
+            if buf.len() < start + size {
+                buf.resize(start + size, 0);
+            }
+            simd::decode_simd(&mut buf[start..start + size], block)?;
+            return Ok(size);
+        }
+        Header::Literal(lits) => {
+            let n = lits.len().min(buf.len() - start);
+            buf[start..start + n].copy_from_slice(&lits[..n]);
+            buf.extend_from_slice(&lits[n..]);
+            return Ok(lits.len());
+        }
+        Header::Classic { body, dlen } => (body, dlen),
+    };
+    let end = start + dlen;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: `buf` has room for `end` bytes, and the decoder fills `buf[start..end]` on
+    // success, so `buf[..end]` is initialised then.
+    unsafe {
+        decode::minlz_decode(buf.as_mut_ptr().add(start), dlen, body)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
+    }
+    Ok(dlen)
+}
+
 /// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, into `dst` from `start`, keeping
 /// `dst[..start]`, all `dst` keeps on error.
 ///
@@ -418,6 +455,34 @@ pub(crate) fn append_decoded_dict_after_content(
         let base = dst.as_mut_ptr().add(start - cl);
         decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;
         dst.set_len(start + blk.size);
+    }
+    Ok(())
+}
+
+/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, to `buf[cl..cl + blk.size]`, after the
+/// content of `dict`, `buf[..cl]`, which it doesn't check against `dict` and never writes. It
+/// keeps the bytes `buf` holds past the output, and on error its length.
+///
+/// # Panics
+/// If `buf` is shorter than the content.
+pub(crate) fn decode_dict_into(
+    buf: &mut Vec<u8>,
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    let cl = dict.content_size();
+    assert!(buf.len() >= cl, "buf holds no content of {cl} bytes");
+    let book = minlz_dict_book(dict, blk)?;
+    let end = cl + blk.size;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: `buf[..cl]` is initialised and `buf` has room for `end` bytes, which the decoder
+    // fills from `cl` on success, so `buf[..end]` is initialised then. The book is the
+    // dictionary's, whose directory leaves PAD bytes after each offset, outside `buf`.
+    unsafe {
+        decode::minlz_decode_after(buf.as_mut_ptr(), cl, end, blk.body, dict.repeat(), book)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
     }
     Ok(())
 }

@@ -27,11 +27,13 @@ use super::*;
 use crate::block::dict_tests::reference_decode;
 use crate::block::format::get_uvarint;
 use crate::block::simd::decode::{
-    Chunk, Ctx, FORCE_PLACE, decode_simd_dict, decode_simd_dict_at, ent_stats, off_stats,
+    Chunk, Ctx, decode_simd_dict, decode_simd_dict_at, ent_stats, off_stats,
 };
 use crate::block::simd::exec::{Book, Tier, exec_ent, simd_tiers};
 use crate::block::simd::{MAX_LONG, OFF_TAB, PAD, simd_header_of};
-use crate::dict::{Dict, DictTables, MAX_DICT_CONTENT_SIZE, PAD as DICT_PAD};
+use crate::dict::{
+    Dict, DictTables, FORCE_PLACE, MAX_DICT_CONTENT_SIZE, PAD as DICT_PAD, decode_ways,
+};
 use crate::guard::Buffer;
 use crate::pivco::kernel::Tier as PivcoTier;
 use crate::{Error, Level, xxh3};
@@ -307,6 +309,8 @@ fn test_dict_decode(name: &str, d: &Dict, block: &[u8], want: &[u8]) {
         check_output(&dst[at..], want, &what);
         assert_eq!(h, xxh3::hash(want), "{what}: hash");
     }
+    let got = decode_ways(d, block).unwrap_or_else(|e| panic!("{name}: {e}"));
+    check_output(&got, want, name);
     test_dict_reference(d, block, Some(want));
 }
 
@@ -324,6 +328,8 @@ fn test_dict_corrupt(name: &str, d: &Dict, block: &[u8]) {
         FORCE_PLACE.set(None);
         assert!(matches!(res, Err(Error::Corrupt(_))), "{what}: {res:?}");
         assert_eq!(got, b"prefix", "{what}");
+        let res = decode_ways(d, block);
+        assert!(matches!(res, Err(Error::Corrupt(_))), "{what}: {res:?}");
         let Ok((size, typ, b)) = simd_header_of(&block[1..], true) else {
             continue;
         };
@@ -2077,6 +2083,8 @@ fn fuzz_dict_decode_simd(d: &Dict, typ: u8, extra: u32, body: &[u8]) {
             assert!(dst[..at] == cont[..at], "{what}: content changed");
             assert_eq!(got.is_ok(), direct.is_ok(), "{what}: {got:?} {direct:?}");
             let got = got.ok();
+            let dec = d.decoder().decode(src).map(<[u8]>::to_vec).ok();
+            assert!(dec == got, "{what}: DictDecoder differs");
             if let Some(o) = &got {
                 assert!(
                     dst[at..] == o[..],

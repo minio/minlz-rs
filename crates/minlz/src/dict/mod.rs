@@ -25,13 +25,15 @@
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
 use std::fmt;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::block::format::{get_uvarint, put_uvarint};
 use crate::block::{self, Level, MAX_BLOCK_SIZE};
 use crate::{Error, xxh3};
 
 mod build;
+mod decode;
 pub(crate) mod encode;
 #[cfg(fuzzing)]
 mod fuzz;
@@ -41,6 +43,11 @@ mod tables;
 mod tests;
 
 pub use build::{DictBuild, DictBuilder, ReadAt};
+pub use decode::DictDecoder;
+#[cfg(any(test, fuzzing))]
+pub(crate) use decode::FORCE_PLACE;
+#[cfg(test)]
+pub(crate) use decode::decode_ways;
 #[cfg(fuzzing)]
 pub use fuzz::FuzzSections;
 pub(crate) use phrases::{PhraseChains, PhraseTab};
@@ -90,6 +97,8 @@ pub struct Dict {
 }
 
 struct Inner {
+    /// Tells this dictionary from all others made by the process (see [`Dict::tag`]).
+    serial: u64,
     /// The dictionary as parsed or created, which [`Dict::as_bytes`] returns.
     stored: Box<[u8]>,
     /// `stored` without its comment, which streams embed, or `None` if it has no comment.
@@ -351,6 +360,13 @@ impl Dict {
     /// with [`decode`](crate::decode).
     ///
     /// On success `dst` holds the decoded bytes; on error it is empty.
+    ///
+    /// Most blocks decode faster after a copy of the content than with the content where it is
+    /// in the dictionary, even with the copy of their output to `dst`. So each thread keeps a
+    /// buffer with the content of the dictionary it last decoded a block of there. Small blocks of
+    /// other dictionaries decode in place, as do blocks of the types that gain nothing. A thread
+    /// that decodes many blocks of one dictionary saves the copy of the output with a
+    /// [`DictDecoder`] ([`Dict::decoder`]).
     pub fn decode(&self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
         self.decode_at(dst, 0, src)
     }
@@ -368,17 +384,15 @@ impl Dict {
             .inspect_err(|_| dst.truncate(start))?
         {
             None => block::decode_at(dst, start, src),
-            Some(b) if b.typ == MINLZ_DICT_BLOCK_TYPE || b.typ == MINLZ_PHRASE_BLOCK_TYPE => {
-                block::decode_dict_at(dst, start, self, &b)
-            }
-            Some(b) if b.typ == SIMD_DICT_BLOCK_TYPE || b.typ == SIMD_PHRASE_BLOCK_TYPE => {
-                block::simd::decode_dict_at(dst, start, self, &b)
-            }
-            Some(_) => {
-                dst.truncate(start);
-                Err(Error::Unsupported)
-            }
+            Some(b) => decode::decode_at(dst, start, self, &b),
         }
+    }
+
+    /// Returns a decoder of blocks that may use the dictionary, which keeps a copy of the content
+    /// and the output of the last block in a buffer of its own: blocks decode as with
+    /// [`Dict::decode`], without the copy of the output. See [`DictDecoder`] for when to use it.
+    pub fn decoder(&self) -> DictDecoder {
+        DictDecoder::new(self)
     }
 
     /// Returns the block `src`, which starts with its indicator byte, if it uses a dictionary
@@ -440,20 +454,22 @@ impl Dict {
         self.inner.phrases.as_ref()
     }
 
-    /// Returns a tag that tells this dictionary from others without keeping it alive.
+    /// Returns a tag that tells this dictionary and its clones from every other dictionary that
+    /// the process makes, without keeping it alive.
     pub(crate) fn tag(&self) -> DictTag {
-        DictTag(Arc::downgrade(&self.inner))
+        DictTag(self.inner.serial)
     }
 
     /// Reports whether t is the tag of this dictionary, not merely of one with the same ID.
     pub(crate) fn is(&self, t: &DictTag) -> bool {
-        std::ptr::eq(Arc::as_ptr(&self.inner), t.0.as_ptr())
+        self.inner.serial == t.0
     }
 }
 
-/// Tells a dictionary from others (see [`Dict::tag`]). The weak reference keeps the address of
-/// the dictionary from being reused while the tag lives, but not its sections.
-pub(crate) struct DictTag(Weak<Inner>);
+/// Tells a dictionary from others (see [`Dict::tag`]): a number that no other dictionary of the
+/// process gets, as 64 bits don't wrap.
+#[derive(Clone, Copy)]
+pub(crate) struct DictTag(u64);
 
 fn corrupt() -> Error {
     Error::Corrupt("invalid dictionary")
@@ -527,7 +543,9 @@ fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
             .concat()
             .into_boxed_slice()
     });
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let d = Inner {
+        serial: SERIAL.fetch_add(1, Ordering::Relaxed),
         id,
         bare,
         comment,
