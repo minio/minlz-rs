@@ -13,6 +13,7 @@ exclude = [
     "tests/simd_fixtures.rs",
     "tests/simd_decode_allocs.rs",
     "tests/dict_fixtures.rs",
+    "tests/dict_index.rs",
     "src/reference/testdata/dict_vectors.zip",
 ]
 edition.workspace = true

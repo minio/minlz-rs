@@ -1478,22 +1478,9 @@ fn minlz_chunk_header(block: &[u8]) -> Result<(usize, usize, u8)> {
 fn simd_chunk_block(payload: &[u8], max_block: usize) -> Result<(usize, u8)> {
     let bad = Error::Invalid("bad SIMD block header");
     let src = payload.get(SIMD_HASH_SIZE..).ok_or(bad)?;
-    let (v, n) = match read_uvarint(src) {
-        Ok((v, n)) if n < src.len() && v <= u32::MAX.into() => (v, n),
-        _ => return Err(bad),
-    };
-    let typ = (v >> 24) as u8;
-    if typ != simd::BLOCK_TYPE as u8 && typ != SIMD_DICT_BLOCK_TYPE && typ != SIMD_PHRASE_BLOCK_TYPE
-    {
-        return Err(bad);
-    }
-    let size = (v & ((1 << 24) - 1)) as usize;
+    let (size, typ, _) = simd::simd_header_of(src, true).map_err(|_| bad)?;
     if size > max_block {
         return Err(Error::Invalid("block exceeds the max block size"));
-    }
-    let f = src[n];
-    if src.len() + simd::MIN_SAVING > size || f & 0xe0 != 0 || f & 7 > 6 {
-        return Err(bad);
     }
     Ok((size, typ))
 }
