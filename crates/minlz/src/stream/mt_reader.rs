@@ -277,10 +277,12 @@ fn dispatch_loop<R: Read>(
                 reader.header_read = false;
             }
             CHUNK_TYPE_STREAM_IDENTIFIER => {
-                let (simd, max_block) =
-                    read_stream_identifier(&mut reader.r, chunk_len, reader.max_block_user)?;
-                reader.simd = simd;
-                reader.max_block = max_block;
+                let id = read_stream_identifier(&mut reader.r, chunk_len, reader.max_block_user)?;
+                if id.dict {
+                    return Err(io::Error::from(Error::Unsupported));
+                }
+                reader.simd = id.simd;
+                reader.max_block = id.max_block;
                 uncomp_emitted = 0;
                 reader.expect_eof = true;
             }

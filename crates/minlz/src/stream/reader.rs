@@ -32,9 +32,9 @@ use super::format::{
     CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
     CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_STREAM_IDENTIFIER,
     CHUNK_TYPE_UNCOMPRESSED_DATA, MAGIC_BODY, MAGIC_BODY_LEN, MAX_BLOCK_SIZE,
-    MAX_NON_SKIPPABLE_CHUNK, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
-    MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, STREAM_FLAG_RESERVED,
-    STREAM_FLAG_SIMD, block_size_from_indicator, get_uvarint, read_chunk_len, read_u32_le,
+    MAX_NON_SKIPPABLE_CHUNK, MAX_STREAM_ID_LEN, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
+    MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, StreamId, get_uvarint,
+    parse_stream_id, read_chunk_len, read_u32_le,
 };
 
 /// Callback invoked when a user-defined chunk (`0x80..=0xfd`) is encountered.
@@ -720,10 +720,12 @@ impl<R: Read> Reader<R> {
     }
 
     fn handle_stream_identifier(&mut self, chunk_len: usize) -> Result<()> {
-        let (simd, max_block) =
-            read_stream_identifier(&mut self.r, chunk_len, self.max_block_user)?;
-        self.simd = simd;
-        self.max_block = max_block;
+        let id = read_stream_identifier(&mut self.r, chunk_len, self.max_block_user)?;
+        if id.dict {
+            return Err(Error::Unsupported.into());
+        }
+        self.simd = id.simd;
+        self.max_block = id.max_block;
         self.block_start += self.decoded.len() as u64;
         self.stream_start = self.block_start..=self.block_start;
         self.decoded.clear();
@@ -917,36 +919,33 @@ pub(super) fn read_uncompressed<R: Read>(
     Ok(())
 }
 
-/// Reads the body of a stream identifier chunk of chunk_len bytes, and returns whether the stream
-/// holds SIMD chunks and its largest block size. It fails unless the body is the MinLZ magic with
-/// bit 7 of the block size indicator clear and a block size of at most max_block_user. A longer
-/// body or bit 7, which are reserved for a later version, are unsupported rather than corrupt.
+/// Reads the body of a stream identifier chunk of chunk_len bytes, and returns the identifier.
+/// It fails unless the body is the MinLZ magic with a valid stream info byte and extension bytes
+/// (`SPEC.md` 4.1) and a block size of at most max_block_user. A longer body, or flags this
+/// version doesn't know, come from a later version, so they are unsupported rather than corrupt.
 pub(super) fn read_stream_identifier<R: Read>(
     r: &mut R,
     chunk_len: usize,
     max_block_user: usize,
-) -> Result<(bool, usize)> {
-    if chunk_len > MAGIC_BODY_LEN {
+) -> Result<StreamId> {
+    if chunk_len > MAX_STREAM_ID_LEN {
         return Err(Error::Unsupported.into());
     }
-    if chunk_len != MAGIC_BODY_LEN {
+    if chunk_len < MAGIC_BODY_LEN {
         return Err(Error::Corrupt.into());
     }
-    let mut tmp = [0u8; MAGIC_BODY_LEN];
-    read_exact_or_corrupt(r, &mut tmp)?;
-    if &tmp[..MAGIC_BODY.len()] != MAGIC_BODY {
+    let mut tmp = [0u8; MAX_STREAM_ID_LEN];
+    let body = &mut tmp[..chunk_len];
+    read_exact_or_corrupt(r, body)?;
+    if &body[..MAGIC_BODY.len()] != MAGIC_BODY {
         // Snappy/S2 fallback is out of scope.
         return Err(Error::Unsupported.into());
     }
-    let indicator = tmp[MAGIC_BODY_LEN - 1];
-    if indicator & STREAM_FLAG_RESERVED != 0 {
-        return Err(Error::Unsupported.into());
-    }
-    let max_block = block_size_from_indicator(indicator).ok_or(Error::Corrupt)?;
-    if max_block > max_block_user {
+    let id = parse_stream_id(body)?;
+    if id.max_block > max_block_user {
         return Err(Error::TooLarge.into());
     }
-    Ok((indicator & STREAM_FLAG_SIMD != 0, max_block))
+    Ok(id)
 }
 
 /// Reads the body of an EOF chunk of chunk_len bytes, and returns the decoded stream size it

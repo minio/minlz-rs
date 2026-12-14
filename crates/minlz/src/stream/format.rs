@@ -20,6 +20,8 @@
 
 pub use crate::block::MAX_BLOCK_SIZE;
 
+use super::Error;
+
 /// Minimum block size accepted by [`crate::stream::WriterBuilder::block_size`].
 pub const MIN_BLOCK_SIZE: usize = 4 << 10;
 
@@ -61,8 +63,12 @@ pub(crate) const SIMD_HASH_SIZE: usize = 8;
 
 /// The stream identifier flag of streams with SIMD chunks.
 pub(crate) const STREAM_FLAG_SIMD: u8 = 1 << 6;
-/// Reserved for a later version: this one can't read streams that set it.
-pub(crate) const STREAM_FLAG_RESERVED: u8 = 1 << 7;
+/// Announces an extension byte, in the stream info byte and in extension bytes (`SPEC.md` 4.1.2).
+pub(crate) const STREAM_FLAG_EXT: u8 = 1 << 7;
+/// The flag of the first extension byte of streams with a dictionary (`SPEC_DICT.md` 3.1).
+pub(crate) const STREAM_FLAG_DICT: u8 = 1 << 0;
+/// The longest stream identifier body the readers read. Only later versions can have longer ones.
+pub(crate) const MAX_STREAM_ID_LEN: usize = 16;
 
 pub(crate) const MAGIC_BODY: &[u8] = b"MinLz";
 /// Magic body + 1-byte block-size indicator.
@@ -94,6 +100,48 @@ pub(crate) fn block_size_from_indicator(indicator: u8) -> Option<usize> {
         return None;
     }
     Some(1usize << n)
+}
+
+/// A MinLZ stream identifier (`SPEC.md` 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamId {
+    pub(crate) max_block: usize,
+    pub(crate) simd: bool,
+    /// A dictionary chunk follows the identifier (`SPEC_DICT.md` 3.1).
+    pub(crate) dict: bool,
+}
+
+/// Parses `b`, the body of a MinLZ stream identifier: its magic, stream info byte and extension
+/// bytes. Flags it doesn't know are unsupported, and extension bytes that don't match the length
+/// are corrupt (Go `parseStreamID`).
+pub(crate) fn parse_stream_id(b: &[u8]) -> Result<StreamId, Error> {
+    let (info, ext) = (b[MAGIC_BODY.len()], &b[MAGIC_BODY_LEN..]);
+    let mut id = StreamId {
+        max_block: 0,
+        simd: info & STREAM_FLAG_SIMD != 0,
+        dict: false,
+    };
+    let mut n = 0;
+    let mut more = info & STREAM_FLAG_EXT != 0;
+    while more {
+        let &e = ext.get(n).ok_or(Error::Corrupt)?;
+        let flags = e & !STREAM_FLAG_EXT;
+        // Only the first extension byte has a flag yet.
+        if flags & !STREAM_FLAG_DICT != 0 || n > 0 && flags != 0 {
+            return Err(Error::Unsupported);
+        }
+        more = e & STREAM_FLAG_EXT != 0;
+        if !more && flags == 0 {
+            return Err(Error::Corrupt);
+        }
+        id.dict |= flags != 0;
+        n += 1;
+    }
+    if n != ext.len() {
+        return Err(Error::Corrupt);
+    }
+    id.max_block = block_size_from_indicator(info).ok_or(Error::Corrupt)?;
+    Ok(id)
 }
 
 /// Build the 10-byte stream-identifier chunk for `block_size`. `simd` sets the flag of streams

@@ -22,7 +22,8 @@ use crate::stream::format::{
     CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
     CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_PADDING,
     CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE, MAGIC_BODY, MAGIC_BODY_LEN, MAX_BLOCK_SIZE,
-    STREAM_FLAG_SIMD, get_uvarint, make_stream_header, put_uvarint, read_chunk_len,
+    MAX_STREAM_ID_LEN, STREAM_FLAG_SIMD, get_uvarint, make_stream_header, put_uvarint,
+    read_chunk_len,
 };
 use crate::stream::{Error, MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, WriterBuilder};
 
@@ -1389,12 +1390,12 @@ fn reader_simd_chunks() {
         *id.last_mut().unwrap() |= 1 << 7;
         id
     };
-    // long_id is id with bit 7 set and one more byte.
-    let long_id = |id: &[u8]| {
+    // long_id is id with the bytes ext after its stream info byte.
+    let long_id = |id: &[u8], ext: &[u8]| {
         [
-            &b"\xff\x07\x00\x00"[..],
-            MAGIC_BODY,
-            &[id[id.len() - 1] | 1 << 7, 1],
+            &[0xff, (MAGIC_BODY_LEN + ext.len()) as u8, 0, 0][..],
+            &id[4..],
+            ext,
         ]
         .concat()
     };
@@ -1494,31 +1495,83 @@ fn reader_simd_chunks() {
             false,
             Some(Error::Corrupt),
         ),
-        // Bit 7 and longer identifiers are reserved for a later version, so they are
-        // unsupported, not corrupt.
+        // Flags of extension bytes that this version doesn't know are unsupported, not corrupt
+        // (SPEC.md 4.1.2).
+        (
+            "unknown-flag",
+            cat(&[&long_id(&bit7(&no_flag), &[2]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "unknown-flag-simd",
+            cat(&[&long_id(&bit7(&hdr), &[1 << 6]), &simd_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "unknown-flag-concatenated",
+            cat(&[
+                &hdr,
+                &simd_chunk,
+                &eof,
+                &long_id(&bit7(&no_flag), &[2]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "second-extension",
+            cat(&[&long_id(&bit7(&no_flag), &[1 << 7, 1]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "too-long-identifier",
+            cat(&[
+                &long_id(&no_flag, &[0; MAX_STREAM_ID_LEN - MAGIC_BODY_LEN + 1]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        // Extension bytes must match bit 7 and the length, and the last one must set a flag.
         (
             "bit-7",
             cat(&[&bit7(&no_flag), &min_lz_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "bit-7-simd",
             cat(&[&bit7(&hdr), &simd_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
+        ),
+        (
+            "extension-missing",
+            cat(&[
+                &long_id(&bit7(&no_flag), &[1 << 7 | 1]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Corrupt),
+        ),
+        (
+            "extension-without-flag",
+            cat(&[&long_id(&bit7(&no_flag), &[0]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Corrupt),
         ),
         (
             "long-identifier",
-            cat(&[&long_id(&no_flag), &min_lz_chunk, &eof]),
+            cat(&[&long_id(&no_flag, &[0]), &min_lz_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
-        ),
-        (
-            "long-identifier-simd",
-            cat(&[&long_id(&hdr), &simd_chunk, &eof]),
-            false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "long-identifier-concatenated",
@@ -1526,12 +1579,12 @@ fn reader_simd_chunks() {
                 &hdr,
                 &simd_chunk,
                 &eof,
-                &long_id(&no_flag),
-                &min_lz_chunk,
+                &long_id(&bit7(&hdr), &[1, 0]),
+                &simd_chunk,
                 &eof,
             ]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "short-identifier",
@@ -1578,12 +1631,9 @@ fn reader_simd_chunks() {
     ];
     for (name, stream, ok, want) in &tests {
         for (r, hash, read) in readers {
-            // index_stream doesn't check the identifier's block size or reserved bit, and
-            // returns index errors.
+            // index_stream doesn't check the identifier's block size, and returns index errors.
             let index = r == "IndexStream";
-            if *name == "bad-hash" && !hash
-                || index && (*name == "too-large" || name.starts_with("bit-7"))
-            {
+            if *name == "bad-hash" && !hash || index && *name == "too-large" {
                 continue;
             }
             let res = read(stream, &data);
@@ -1598,10 +1648,13 @@ fn reader_simd_chunks() {
             }
         }
     }
-    // index_stream reports a longer identifier as unsupported and a shorter one as invalid, as
-    // Go's ErrUnsupported and ErrCorrupt.
+    // index_stream reports identifiers of a later version as unsupported and broken ones as
+    // invalid, as Go's ErrUnsupported and ErrCorrupt.
     for (name, kind) in [
-        ("long-identifier", io::ErrorKind::Unsupported),
+        ("unknown-flag", io::ErrorKind::Unsupported),
+        ("too-long-identifier", io::ErrorKind::Unsupported),
+        ("bit-7", io::ErrorKind::InvalidData),
+        ("long-identifier", io::ErrorKind::InvalidData),
         ("short-identifier", io::ErrorKind::InvalidData),
     ] {
         let stream = &tests.iter().find(|t| t.0 == name).unwrap().1;

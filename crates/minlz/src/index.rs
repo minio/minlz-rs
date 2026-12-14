@@ -24,7 +24,9 @@
 use core::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::stream::{MAX_BLOCK_SIZE, MAX_USER_CHUNK_SIZE};
+use crate::stream::{
+    Error as StreamError, MAX_BLOCK_SIZE, MAX_STREAM_ID_LEN, MAX_USER_CHUNK_SIZE, parse_stream_id,
+};
 
 /// Errors from index parsing and construction. The public API returns them as [`io::Error`]s:
 /// `Truncated` → `UnexpectedEof`, `BadFormat` → `Unsupported`, `Invalid` → `InvalidData`.
@@ -96,7 +98,6 @@ const MAGIC_BODY_MINLZ: &[u8] = b"MinLz";
 const MAGIC_BODY_S2: &[u8] = b"S2sTwO";
 const MAGIC_BODY_SNAPPY: &[u8] = b"sNaPpY";
 const MAGIC_BODY_LEN: usize = 6;
-const STREAM_FLAG_SIMD: u8 = 1 << 6;
 
 /// Pair of `(compressed, uncompressed)` stream offsets, in bytes from the
 /// start of the stream.  Sorted ascending by both fields inside an [`Index`].
@@ -733,21 +734,32 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
             CHUNK_TYPE_STREAM_IDENTIFIER => {
                 // A longer identifier may come from a later version, so it is unsupported
                 // rather than invalid.
-                if chunk_len > MAGIC_BODY_LEN {
+                if chunk_len > MAX_STREAM_ID_LEN {
                     return Err(Error::BadFormat("stream identifier of a later version").into());
                 }
-                if chunk_len != MAGIC_BODY_LEN {
+                if chunk_len < MAGIC_BODY_LEN {
                     return Err(Error::Invalid("bad stream identifier length").into());
                 }
-                let magic = &body[..MAGIC_BODY_LEN];
-                if !magic.starts_with(MAGIC_BODY_MINLZ)
-                    && magic != MAGIC_BODY_S2
-                    && magic != MAGIC_BODY_SNAPPY
+                if body.starts_with(MAGIC_BODY_MINLZ) {
+                    let id = parse_stream_id(body).map_err(|e| match e {
+                        StreamError::Unsupported => {
+                            Error::BadFormat("stream identifier of a later version")
+                        }
+                        _ => Error::Invalid("bad stream identifier"),
+                    })?;
+                    if id.dict {
+                        return Err(Error::BadFormat("stream with a dictionary").into());
+                    }
+                    simd = id.simd;
+                } else if chunk_len == MAGIC_BODY_LEN
+                    && (body == MAGIC_BODY_S2 || body == MAGIC_BODY_SNAPPY)
                 {
+                    simd = false;
+                } else if chunk_len == MAGIC_BODY_LEN {
                     return Err(Error::BadFormat("unknown stream magic").into());
+                } else {
+                    return Err(Error::Invalid("bad stream identifier length").into());
                 }
-                simd = magic.starts_with(MAGIC_BODY_MINLZ)
-                    && magic[MAGIC_BODY_LEN - 1] & STREAM_FLAG_SIMD != 0;
             }
             CHUNK_TYPE_EOF => {}
             t if t <= MAX_NON_SKIPPABLE_CHUNK => {
