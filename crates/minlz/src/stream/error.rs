@@ -45,6 +45,9 @@ pub enum Error {
     /// methods return it inside an [`io::ErrorKind::InvalidInput`] error; carries a short,
     /// stable reason for diagnostics — do not match on its exact text.
     Config(&'static str),
+    /// The stream names a dictionary by its ID (chunk 0x22) that the reader wasn't given.
+    /// Equivalent to Go `DictMissingError`.
+    DictMissing(u64),
 }
 
 impl core::fmt::Display for Error {
@@ -56,6 +59,13 @@ impl core::fmt::Display for Error {
             Error::Unsupported => f.write_str("minlz: unsupported chunk or stream"),
             Error::Block(e) => write!(f, "minlz: block decode failed: {e}"),
             Error::Config(m) => write!(f, "minlz: invalid configuration: {m}"),
+            Error::DictMissing(id) => {
+                write!(
+                    f,
+                    "minlz: dictionary {} missing",
+                    crate::dict::IdDisplay(*id)
+                )
+            }
         }
     }
 }

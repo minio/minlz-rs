@@ -71,7 +71,7 @@ mod encode_l1;
 mod encode_l2;
 mod encode_l3;
 mod encode_ultra;
-mod format;
+pub(crate) mod format;
 mod hash;
 mod load_store;
 mod match_len;
@@ -339,7 +339,7 @@ pub fn append_decoded(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
 }
 
 /// Decodes `src` into `dst` from `start`, keeping `dst[..start]`, all `dst` keeps on error.
-fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
+pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
     let (body, dlen) = match parse_header(src).inspect_err(|_| dst.truncate(start))? {
         Header::Simd { block, size } => return simd::decode_at(dst, start, size, block),
         Header::Literal(lits) => {
@@ -426,6 +426,12 @@ fn parse_header(src: &[u8]) -> Result<Header<'_>, Error> {
     let (v, n) =
         format::get_uvarint(after_magic).ok_or(Error::Corrupt("bad decoded-length varint"))?;
     if v >= 1 << 24 {
+        if (2..=5).contains(&(v >> 24)) {
+            if v & ((1 << 24) - 1) > MAX_BLOCK_SIZE as u64 {
+                return Err(Error::TooLarge);
+            }
+            return Err(Error::DictMissing);
+        }
         let (size, block) = simd::simd_header(after_magic)?;
         return Ok(Header::Simd { block, size });
     }
@@ -448,7 +454,7 @@ fn parse_header(src: &[u8]) -> Result<Header<'_>, Error> {
     Ok(Header::Classic { body, dlen })
 }
 
-fn encode_uncompressed(dst: &mut Vec<u8>, src: &[u8]) {
+pub(crate) fn encode_uncompressed(dst: &mut Vec<u8>, src: &[u8]) {
     if src.is_empty() {
         dst.push(0);
         return;

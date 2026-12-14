@@ -12,6 +12,559 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Dictionaries (`SPEC_DICT.md` v1.2): data that blocks start from.
+//! Dictionaries ([`SPEC_DICT.md`] v1.2): data that blocks start from.
+//!
+//! A dictionary has a *content* of up to 128 KiB that blocks copy from as if it had been decoded
+//! just before them. It may also have a *phrase book* of up to 65535 short entries that blocks
+//! copy whole by number, *dictionary tables* that SIMD blocks select instead of coding their own,
+//! a *repeat position* in the content, and a *comment*.
+//!
+//! A [`Dict`] is immutable, so one can be shared by any number of encoders and decoders.
+//!
+//! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::block::format::{get_uvarint, put_uvarint};
+use crate::block::{self, Level, MAX_BLOCK_SIZE};
+use crate::{Error, xxh3};
 
 mod build;
+#[cfg(test)]
+mod tests;
+
+/// The largest content a dictionary can have: 128 KiB.
+pub const MAX_DICT_CONTENT_SIZE: usize = 128 << 10;
+
+/// The longest entry of a phrase book.
+const MAX_ENTRY: usize = 64;
+/// The largest decoded phrase book: the count, 65535 lengths and as many entries of 64 bytes.
+const MAX_PHRASE_BOOK: usize = 2 + 65535 + 65535 * MAX_ENTRY;
+/// The number of zero bytes after the decoded content and phrase book, so copies can read past
+/// them.
+pub(crate) const PAD: usize = 64;
+const ID_SIZE: usize = 8;
+const MAX_COMMENT: usize = 16 << 10;
+/// Bounds the size of a dictionary: the ID, the flags, the comment, the repeat position, 19 tables
+/// of at most 129 bytes, and the blocks of the phrase book and the content, with every varint in
+/// 10 bytes.
+const MAX_SIZE: usize = ID_SIZE
+    + 1
+    + (10 + 11 + MAX_COMMENT)
+    + 10
+    + (10 + 5 + 19 * 129)
+    + (10 + 11 + MAX_PHRASE_BOOK)
+    + (11 + MAX_DICT_CONTENT_SIZE);
+
+const FLAG_REPEAT: u8 = 1 << 0;
+const FLAG_TABLES: u8 = 1 << 1;
+const FLAG_PHRASES: u8 = 1 << 2;
+const FLAG_COMMENT: u8 = 1 << 3;
+
+/// Block types of blocks that use a dictionary (`SPEC_DICT.md` 2).
+pub(crate) const SIMD_DICT_BLOCK_TYPE: u8 = 2;
+#[allow(dead_code)] // The encoders write it.
+pub(crate) const MINLZ_DICT_BLOCK_TYPE: u8 = 3;
+pub(crate) const SIMD_PHRASE_BLOCK_TYPE: u8 = 4;
+pub(crate) const MINLZ_PHRASE_BLOCK_TYPE: u8 = 5;
+
+/// A dictionary (`SPEC_DICT.md`), made by [`Dict::parse`] or [`Dict::from_content`].
+///
+/// It is immutable and cheap to clone, so it can be shared by any number of encoders and
+/// decoders, on any number of threads.
+#[derive(Clone)]
+pub struct Dict {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    /// The dictionary as parsed or created, which [`Dict::as_bytes`] returns.
+    stored: Box<[u8]>,
+    /// `stored` without its comment, which streams embed, or `None` if it has no comment.
+    bare: Option<Box<[u8]>>,
+    id: u64,
+    comment: Box<str>,
+    content: Padded,
+    /// The repeat offset that blocks start with, at least 1.
+    repeat: usize,
+    /// The dictionary tables after their size, if any.
+    tables: Option<Box<[u8]>>,
+    phrases: Option<Phrases>,
+}
+
+/// Decoded bytes followed by [`PAD`] zero bytes.
+pub(crate) struct Padded {
+    buf: Box<[u8]>,
+    len: usize,
+}
+
+impl Padded {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// The bytes and the padding after them.
+    pub(crate) fn padded(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+/// A decoded phrase book (`SPEC_DICT.md` 1.4).
+pub(crate) struct Phrases {
+    /// The decoded phrase book: the count, the lengths and the bytes of the entries.
+    buf: Padded,
+    /// Each entry number's offset in `buf`, or'ed with its length << 24. Numbers from the count up
+    /// have length 0, as the format says.
+    dir: Box<[u32; 65536]>,
+    count: usize,
+}
+
+#[allow(dead_code)] // The encoders and decoders of types 4 and 5 read it.
+impl Phrases {
+    /// The number of entries.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The decoded phrase book, with [`PAD`] zero bytes after it.
+    pub(crate) fn book(&self) -> &[u8] {
+        self.buf.padded()
+    }
+
+    /// Each entry number's offset in [`Phrases::book`] or'ed with its length << 24.
+    pub(crate) fn dir(&self) -> &[u32; 65536] {
+        &self.dir
+    }
+
+    /// The bytes of entry `idx`; empty for numbers from the count up.
+    pub(crate) fn entry(&self, idx: u16) -> &[u8] {
+        let v = self.dir[idx as usize] as usize;
+        let off = v & ((1 << 24) - 1);
+        &self.buf.bytes()[off..off + (v >> 24)]
+    }
+}
+
+/// Describes the sections of a dictionary (`SPEC_DICT.md` 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DictInfo {
+    /// The size of the content.
+    pub content_size: usize,
+    /// The repeat position in the content, if the dictionary has one.
+    pub repeat_position: Option<usize>,
+    /// The number of entries of the phrase book, if the dictionary has one.
+    pub phrase_entries: Option<usize>,
+    /// The sum of the lengths of the entries of the phrase book, if the dictionary has one.
+    pub phrase_bytes: Option<usize>,
+    /// The numbers of dictionary tables of the tokens, literal lengths, offset symbols, escapes
+    /// and literals.
+    pub tables: [usize; 5],
+    /// The size of the comment in bytes, 0 without one.
+    pub comment_size: usize,
+}
+
+/// A block that uses a dictionary, from [`Dict::block_header`].
+#[allow(dead_code)] // The decoders of types 2-5 read it.
+pub(crate) struct DictBlock<'a> {
+    /// The block type, 2-5.
+    pub(crate) typ: u8,
+    /// The decoded size of the block, without the content.
+    pub(crate) size: usize,
+    /// The block from its header varint.
+    pub(crate) header: &'a [u8],
+    /// The block after its header varint.
+    pub(crate) body: &'a [u8],
+}
+
+/// Formats a dictionary ID for people: 16 hex digits in groups of 4, as mz names dictionary files.
+pub(crate) struct IdDisplay(pub(crate) u64);
+
+impl fmt::Display for IdDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = self.0;
+        write!(
+            f,
+            "{:04x}-{:04x}-{:04x}-{:04x}",
+            id >> 48,
+            (id >> 32) & 0xffff,
+            (id >> 16) & 0xffff,
+            id & 0xffff
+        )
+    }
+}
+
+impl fmt::Debug for Dict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dict")
+            .field("id", &format_args!("{}", IdDisplay(self.id())))
+            .field("info", &self.info())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Dict {
+    /// Parses a serialized dictionary, and checks all of it (`SPEC_DICT.md` A.1).
+    ///
+    /// Equivalent to Go's `ParseDict`.
+    pub fn parse(b: &[u8]) -> Result<Dict, Error> {
+        if b.len() > MAX_SIZE {
+            return Err(Error::Corrupt("dictionary too large"));
+        }
+        parse(b.into())
+    }
+
+    /// Returns a dictionary with only `content`, at most [`MAX_DICT_CONTENT_SIZE`] bytes, and the
+    /// repeat position `repeat` in it, if any.
+    ///
+    /// It is stored in the form of `SPEC_DICT.md` Appendix B, so the same content and repeat
+    /// position always get the same ID, in every implementation that stores it so. Equivalent to
+    /// Go's `NewDict`, with `None` for a negative repeat.
+    pub fn from_content(content: &[u8], repeat: Option<usize>) -> Result<Dict, Error> {
+        if content.len() > MAX_DICT_CONTENT_SIZE {
+            return Err(Error::TooLarge);
+        }
+        let mut b = vec![0; ID_SIZE];
+        match repeat {
+            Some(r) if r >= content.len() => {
+                return Err(Error::InvalidInput("repeat position is not in the content"));
+            }
+            Some(r) => {
+                b.push(FLAG_REPEAT);
+                put_uvarint(&mut b, r as u64);
+            }
+            None => b.push(0),
+        }
+        block::encode_uncompressed(&mut b, content);
+        let id = xxh3::hash(&b[ID_SIZE..]);
+        b[..ID_SIZE].copy_from_slice(&id.to_le_bytes());
+        parse(b.into())
+    }
+
+    /// Returns the ID of the dictionary: the XXH3 hash of its bytes after the ID, without the
+    /// comment (`SPEC_DICT.md` 1.1). Dictionaries that differ only in their comments have the
+    /// same ID.
+    ///
+    /// IDs have 64 bits, so they are not globally unique: among n different dictionaries, two
+    /// share an ID with a probability of about n²/2^65. Don't mix more dictionaries in one
+    /// context, such as those given to one stream reader, than that risk allows. The hash is not
+    /// cryptographic: a dictionary with a given ID is easy to make, so an ID doesn't prove where a
+    /// dictionary came from.
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Returns the serialized dictionary, with its comment, which [`Dict::parse`] reads.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.inner.stored
+    }
+
+    /// Returns the comment of the dictionary, or `""` if it has none.
+    pub fn comment(&self) -> &str {
+        &self.inner.comment
+    }
+
+    /// Returns a copy of the dictionary with the comment `text` instead of its own, or without a
+    /// comment if `text` is empty. The copy has the same ID. A comment is at most 16384 bytes.
+    pub fn with_comment(&self, text: &str) -> Result<Dict, Error> {
+        if text.len() > MAX_COMMENT {
+            return Err(Error::InvalidInput("comment longer than 16384 bytes"));
+        }
+        let bare = self.bare();
+        if text.is_empty() {
+            return parse(bare.into());
+        }
+        // Stored as it is, the comment can be read in the file.
+        let mut blk = Vec::with_capacity(2 + text.len());
+        block::encode_uncompressed(&mut blk, text.as_bytes());
+        let mut b = Vec::with_capacity(bare.len() + 10 + blk.len());
+        b.extend_from_slice(&bare[..ID_SIZE]);
+        b.push(bare[ID_SIZE] | FLAG_COMMENT);
+        put_uvarint(&mut b, blk.len() as u64);
+        b.extend_from_slice(&blk);
+        b.extend_from_slice(&bare[ID_SIZE + 1..]);
+        parse(b.into())
+    }
+
+    /// Returns the size of the content. In streams, blocks hold the block size minus this.
+    pub fn content_size(&self) -> usize {
+        self.inner.content.len
+    }
+
+    /// Describes the sections of the dictionary.
+    pub fn info(&self) -> DictInfo {
+        let d = &*self.inner;
+        // Only the flag tells a repeat position at the last byte from none: both give repeat
+        // offset 1.
+        let repeat_position =
+            (d.stored[ID_SIZE] & FLAG_REPEAT != 0).then(|| d.content.len - d.repeat);
+        let mut tables = [0; 5];
+        if let Some(t) = d.tables.as_deref() {
+            for (n, &c) in tables.iter_mut().zip(t) {
+                *n = c as usize;
+            }
+        }
+        DictInfo {
+            content_size: d.content.len,
+            repeat_position,
+            phrase_entries: d.phrases.as_ref().map(|p| p.count),
+            phrase_bytes: d.phrases.as_ref().map(|p| p.buf.len - 2 - p.count),
+            tables,
+            comment_size: d.comment.len(),
+        }
+    }
+
+    /// Encodes `src` as a block that may use the dictionary (`SPEC_DICT.md` 2), *replacing* the
+    /// contents of `dst`.
+    ///
+    /// The content and `src` must fit in a block together: `content_size() + src.len()` must not
+    /// exceed [`MAX_BLOCK_SIZE`], or it returns [`Error::TooLarge`].
+    pub fn encode(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+        dst.clear();
+        self.append_encoded(dst, src, level)
+    }
+
+    /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
+    pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+        if src.len() > MAX_BLOCK_SIZE - self.content_size() {
+            return Err(Error::TooLarge);
+        }
+        // Blocks without the dictionary decode with it too.
+        block::append_encoded(dst, src, level)
+    }
+
+    /// Decodes a block that may use the dictionary into `dst`. Blocks of type 0 and 1 decode as
+    /// with [`decode`](crate::decode).
+    ///
+    /// On success `dst` holds the decoded bytes; on error it is empty.
+    pub fn decode(&self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
+        self.decode_at(dst, 0, src)
+    }
+
+    /// Appends the decoded form of a block that may use the dictionary to `dst`. On error `dst`
+    /// is unchanged.
+    pub fn append_decoded(&self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
+        self.decode_at(dst, dst.len(), src)
+    }
+
+    /// Decodes `src` into `dst` from `start`, keeping `dst[..start]`, all `dst` keeps on error.
+    fn decode_at(&self, dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
+        match self
+            .block_header(src)
+            .inspect_err(|_| dst.truncate(start))?
+        {
+            None => block::decode_at(dst, start, src),
+            Some(_) => {
+                dst.truncate(start);
+                Err(Error::Unsupported)
+            }
+        }
+    }
+
+    /// Returns the block `src`, which starts with its indicator byte, if it uses a dictionary
+    /// (types 2-5), and `None` for blocks that don't, whatever their header, which
+    /// [`decode`](crate::decode) handles.
+    pub(crate) fn block_header<'a>(&self, src: &'a [u8]) -> Result<Option<DictBlock<'a>>, Error> {
+        if src.len() < 2 || src[0] != 0 {
+            return Ok(None);
+        }
+        let header = &src[1..];
+        let Some((v, n)) = get_uvarint(header) else {
+            return Ok(None);
+        };
+        if v >> 24 < SIMD_DICT_BLOCK_TYPE as u64 || v > u32::MAX as u64 {
+            return Ok(None);
+        }
+        let typ = (v >> 24) as u8;
+        let size = (v & ((1 << 24) - 1)) as usize;
+        if typ > MINLZ_PHRASE_BLOCK_TYPE {
+            return Err(Error::Unsupported);
+        }
+        if size == 0 || size > MAX_BLOCK_SIZE - self.content_size() {
+            return Err(Error::Corrupt("bad size of a dictionary block"));
+        }
+        if typ >= SIMD_PHRASE_BLOCK_TYPE && self.inner.phrases.is_none() {
+            return Err(Error::Corrupt(
+                "block uses a phrase book the dictionary lacks",
+            ));
+        }
+        Ok(Some(DictBlock {
+            typ,
+            size,
+            header,
+            body: &header[n..],
+        }))
+    }
+
+    /// The dictionary as stored without its comment, which streams embed.
+    pub(crate) fn bare(&self) -> &[u8] {
+        self.inner.bare.as_deref().unwrap_or(&self.inner.stored)
+    }
+
+    /// The content, with [`PAD`] zero bytes after it.
+    #[allow(dead_code)] // The encoders and decoders of types 2-5 read it.
+    pub(crate) fn content(&self) -> &Padded {
+        &self.inner.content
+    }
+
+    /// The repeat offset that blocks start with, at least 1.
+    #[allow(dead_code)] // The encoders and decoders of types 2-5 read it.
+    pub(crate) fn repeat(&self) -> usize {
+        self.inner.repeat
+    }
+
+    /// The dictionary tables after their size, if any.
+    #[allow(dead_code)] // The SIMD encoders and decoders read it.
+    pub(crate) fn tables(&self) -> Option<&[u8]> {
+        self.inner.tables.as_deref()
+    }
+
+    #[allow(dead_code)] // The encoders and decoders of types 4 and 5 read it.
+    pub(crate) fn phrases(&self) -> Option<&Phrases> {
+        self.inner.phrases.as_ref()
+    }
+}
+
+fn corrupt() -> Error {
+    Error::Corrupt("invalid dictionary")
+}
+
+/// Parses and checks the dictionary `b`, and keeps it.
+fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
+    let b = &stored[..];
+    // The smallest dictionary is the ID, the flags and the single byte of an empty content.
+    if b.len() < ID_SIZE + 2 {
+        return Err(corrupt());
+    }
+    let id = u64::from_le_bytes(b[..ID_SIZE].try_into().expect("8 bytes"));
+    let mut flags = b[ID_SIZE];
+    let mut rest = &b[ID_SIZE + 1..];
+    let mut comment = None;
+    if flags & FLAG_COMMENT != 0 {
+        comment = Some(section(&mut rest)?);
+        flags &= !FLAG_COMMENT;
+    }
+    // The ID hashes the flags without the comment's, and what follows the comment.
+    let hashed = rest;
+    let mut h = xxh3::Hasher::new();
+    h.write(&[flags]);
+    h.write(hashed);
+    if h.sum64() != id {
+        return Err(Error::Corrupt("dictionary ID does not match"));
+    }
+    if flags & !(FLAG_REPEAT | FLAG_TABLES | FLAG_PHRASES) != 0 {
+        return Err(Error::Unsupported);
+    }
+    let mut pos = None;
+    if flags & FLAG_REPEAT != 0 {
+        match get_uvarint(rest) {
+            Some((v, n)) if v < MAX_DICT_CONTENT_SIZE as u64 => {
+                pos = Some(v as usize);
+                rest = &rest[n..];
+            }
+            _ => return Err(corrupt()),
+        }
+    }
+    let tables = if flags & FLAG_TABLES != 0 {
+        Some(section(&mut rest)?)
+    } else {
+        None
+    };
+    let phrases = if flags & FLAG_PHRASES != 0 {
+        Some(section(&mut rest)?)
+    } else {
+        None
+    };
+    let content = section_block(rest, MAX_DICT_CONTENT_SIZE)?;
+    let repeat = match pos {
+        Some(p) if p >= content.len => return Err(corrupt()),
+        Some(p) => content.len - p,
+        None => 1,
+    };
+    let phrases = phrases.map(parse_phrases).transpose()?;
+    let comment = match comment {
+        Some(c) => {
+            let c = section_block(c, MAX_COMMENT)?;
+            std::str::from_utf8(c.bytes())
+                .map_err(|_| corrupt())?
+                .into()
+        }
+        None => "".into(),
+    };
+    let bare = (b[ID_SIZE] & FLAG_COMMENT != 0).then(|| {
+        [&b[..ID_SIZE], &[flags], hashed]
+            .concat()
+            .into_boxed_slice()
+    });
+    let tables = tables.map(Box::from);
+    let d = Inner {
+        id,
+        bare,
+        comment,
+        content,
+        repeat,
+        tables,
+        phrases,
+        stored,
+    };
+    Ok(Dict { inner: Arc::new(d) })
+}
+
+/// Splits a section off `rest`: a uvarint size and that many bytes.
+fn section<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let r = *rest;
+    let (v, n) = get_uvarint(r).ok_or_else(corrupt)?;
+    if v > (r.len() - n) as u64 {
+        return Err(corrupt());
+    }
+    let (s, tail) = r[n..].split_at(v as usize);
+    *rest = tail;
+    Ok(s)
+}
+
+/// Decodes the block of a section (`SPEC_DICT.md` 1.6), a block of type 0 or 1 that decodes to at
+/// most `limit` bytes.
+fn section_block(b: &[u8], limit: usize) -> Result<Padded, Error> {
+    // decoded_len rejects blocks that use a dictionary, and anything but MinLZ blocks.
+    let size = match block::decoded_len(b) {
+        Ok(n) if n <= limit => n,
+        _ => return Err(corrupt()),
+    };
+    let mut out = Vec::with_capacity(size + PAD);
+    block::decode(&mut out, b).map_err(|_| corrupt())?;
+    out.resize(size + PAD, 0);
+    Ok(Padded {
+        buf: out.into(),
+        len: size,
+    })
+}
+
+/// Decodes and checks the phrase book block `b` (`SPEC_DICT.md` 1.4).
+fn parse_phrases(b: &[u8]) -> Result<Phrases, Error> {
+    let buf = section_block(b, MAX_PHRASE_BOOK)?;
+    let bytes = buf.bytes();
+    if bytes.len() < 2 {
+        return Err(corrupt());
+    }
+    let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    if bytes.len() < 2 + count {
+        return Err(corrupt());
+    }
+    // Numbers from the count up stay 0: length 0, which copies nothing.
+    let mut dir: Box<[u32; 65536]> = vec![0; 65536]
+        .into_boxed_slice()
+        .try_into()
+        .expect("65536 entries");
+    let mut off = 2 + count;
+    for (d, &l) in dir.iter_mut().zip(&bytes[2..2 + count]) {
+        if l as usize > MAX_ENTRY {
+            return Err(corrupt());
+        }
+        *d = off as u32 | (l as u32) << 24;
+        off += l as usize;
+    }
+    if off != bytes.len() {
+        return Err(corrupt());
+    }
+    Ok(Phrases { buf, dir, count })
+}

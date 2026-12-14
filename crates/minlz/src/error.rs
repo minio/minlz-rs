@@ -37,6 +37,15 @@ pub enum Error {
     ///
     /// Equivalent to Go's `ErrUnsupported`.
     Unsupported,
+    /// The block uses a dictionary (block types 2-5), which only
+    /// [`Dict::decode`](crate::Dict::decode) can decode. Blocks don't name their dictionary.
+    ///
+    /// Equivalent to Go's `ErrDictMissing`.
+    DictMissing,
+    /// An argument is outside what the function allows, such as a repeat position outside the
+    /// content of a dictionary. The payload is a short, stable reason for diagnostics — do not
+    /// match on its exact text.
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -46,6 +55,8 @@ impl fmt::Display for Error {
             Error::TooLarge => f.write_str("minlz: decoded block is too large"),
             Error::InvalidLevel => f.write_str("minlz: invalid compression level"),
             Error::Unsupported => f.write_str("minlz: unsupported input"),
+            Error::DictMissing => f.write_str("minlz: dictionary missing"),
+            Error::InvalidInput(reason) => write!(f, "minlz: invalid input: {reason}"),
         }
     }
 }

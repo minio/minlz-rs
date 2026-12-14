@@ -87,12 +87,12 @@
 #![deny(missing_docs)]
 
 pub mod block;
-pub mod dict;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub mod cpu;
 #[cfg(not(feature = "unstable-internals"))]
 mod cpu;
+pub mod dict;
 mod error;
 #[cfg(test)]
 mod fuzz_seeds;
@@ -120,6 +120,7 @@ pub use block::{
     Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, decode, decoded_len, encode, is_minlz,
     max_encoded_len, try_encode,
 };
+pub use dict::{Dict, MAX_DICT_CONTENT_SIZE};
 pub use error::Error;
 pub use index::{
     CHUNK_TYPE_INDEX, Index, OffsetPair, index_stream, remove_index_headers, restore_index_headers,

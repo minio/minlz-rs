@@ -77,7 +77,7 @@ pub fn max_encoded_len(n: usize) -> Option<usize> {
 }
 
 /// Append the unsigned LEB128 (Go-style `binary.PutUvarint`) of `v` to `dst`.
-pub(super) fn put_uvarint(dst: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_uvarint(dst: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         dst.push((v as u8) | 0x80);
         v >>= 7;
@@ -102,7 +102,7 @@ pub(super) fn put_uvarint_at(dst: &mut [u8], mut v: u64) -> usize {
 /// Returns `Some((value, bytes_read))` on success, `None` if the buffer is
 /// too short or the value overflows 64 bits.  Matches Go's `binary.Uvarint`
 /// rejection set: `n <= 0` becomes `None`.
-pub(super) fn get_uvarint(src: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn get_uvarint(src: &[u8]) -> Option<(u64, usize)> {
     const MAX_VARINT_LEN_64: usize = 10;
     let mut x: u64 = 0;
     let mut s: u32 = 0;

@@ -1329,7 +1329,10 @@ fn simd_validation() {
             assert!(
                 matches!(
                     r,
-                    Err(Error::Corrupt(_) | Error::Unsupported | Error::TooLarge)
+                    Err(Error::Corrupt(_)
+                        | Error::Unsupported
+                        | Error::TooLarge
+                        | Error::DictMissing)
                 ),
                 "{name}: {r:?}"
             );
@@ -2301,7 +2304,12 @@ fn simd_block_api() {
     };
     let (mut e, want) = test_pad(&mut b, &mut tb);
     assert_eq!(crate::is_minlz(&e.bytes()), Ok(Some(want.len())));
-    for (typ, err) in [(2, Error::Unsupported), (255, Error::Unsupported)] {
+    for (typ, err) in [
+        (2, Error::DictMissing),
+        (5, Error::DictMissing),
+        (6, Error::Unsupported),
+        (255, Error::Unsupported),
+    ] {
         e.typ = typ;
         let block = e.bytes();
         assert_eq!(crate::decoded_len(&block), Err(err), "type {typ}");
