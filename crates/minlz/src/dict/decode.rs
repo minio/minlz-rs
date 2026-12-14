@@ -278,11 +278,17 @@ impl DictDecoder {
 /// Decodes src with d every way [`Dict::decode`] and [`DictDecoder`] can: as `Dict::decode`
 /// chooses, forced in place and after the content, each appended to other bytes, and with a new
 /// decoder whose room holds stale bytes, twice. All must agree, keep the other bytes on error,
-/// and the result is their output or error.
+/// and the result is their output or error. Miri takes each code path once: forced in place and
+/// after the content, and the decoder once.
 #[cfg(test)]
 pub(crate) fn decode_ways(d: &Dict, src: &[u8]) -> Result<Vec<u8>, Error> {
     let mut res = Vec::new();
-    for place in [None, Some(true), Some(false)] {
+    let places: &[_] = if cfg!(miri) {
+        &[Some(true), Some(false)]
+    } else {
+        &[None, Some(true), Some(false)]
+    };
+    for &place in places {
         FORCE_PLACE.set(place);
         let mut out = b"prefix".to_vec();
         let r = d.append_decoded(&mut out, src);
@@ -305,7 +311,9 @@ pub(crate) fn decode_ways(d: &Dict, src: &[u8]) -> Result<Vec<u8>, Error> {
         dec.room.buf[..cl] == *d.content().bytes(),
         "content changed"
     );
-    res.push(dec.decode(src).map(<[u8]>::to_vec));
+    if !cfg!(miri) {
+        res.push(dec.decode(src).map(<[u8]>::to_vec));
+    }
     for (i, r) in res.iter().enumerate() {
         assert_eq!(*r, res[0], "way {i}");
     }
