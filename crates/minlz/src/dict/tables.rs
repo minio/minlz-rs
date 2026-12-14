@@ -76,4 +76,14 @@ impl DictTables {
     pub(crate) fn select(&self, k: usize, mode: usize) -> Option<&pivco::Table> {
         self.tab[k].get(mode - 4 - usize::from(k == LITS))
     }
+
+    /// The tables of stream k, which entries select with mode [`DictTables::mode`].
+    pub(crate) fn stream(&self, k: usize) -> &[pivco::Table] {
+        &self.tab[k]
+    }
+
+    /// The entry mode that selects table i of stream k, as [`DictTables::select`] reads it.
+    pub(crate) fn mode(k: usize, i: usize) -> usize {
+        4 + i + usize::from(k == LITS)
+    }
 }

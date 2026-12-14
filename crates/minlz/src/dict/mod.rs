@@ -331,14 +331,11 @@ impl Dict {
 
     /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
     pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
-        if !level.is_simd() {
-            return encode::encode_minlz(self, dst, src, level);
+        if level.is_simd() {
+            encode::encode_simd(self, dst, src, level)
+        } else {
+            encode::encode_minlz(self, dst, src, level)
         }
-        if src.len() > MAX_BLOCK_SIZE - self.content_size() {
-            return Err(Error::TooLarge);
-        }
-        // Blocks without the dictionary decode with it too.
-        block::append_encoded(dst, src, level)
     }
 
     /// Decodes a block that may use the dictionary into `dst`. Blocks of type 0 and 1 decode as
