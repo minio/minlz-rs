@@ -87,6 +87,7 @@
 #![deny(missing_docs)]
 
 pub mod block;
+pub mod dict;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub mod cpu;
