@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use super::{Dict, MINLZ_DICT_BLOCK_TYPE};
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
-use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE};
+use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, UltraSnap};
 
 /// Reports whether a block of n bytes fits in [`MAX_BLOCK_SIZE`] after content bytes of content.
 fn block_fits(content: usize, n: usize) -> bool {
@@ -512,6 +512,8 @@ pub(crate) struct DictEnc {
     /// The content tables of setup B, short and long.
     b_tabs: [OnceLock<Box<[u32]>>; 2],
     tabs: [Tabs; CLASS_COUNT],
+    /// The trees of Ultra by their bits of heads.
+    ultra: [OnceLock<UltraSnap>; 21],
 }
 
 impl DictEnc {
@@ -520,6 +522,7 @@ impl DictEnc {
             bufs: Mutex::default(),
             b_tabs: Default::default(),
             tabs: Default::default(),
+            ultra: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 }
@@ -671,6 +674,23 @@ impl Dict {
             CLASSES[c].insert(&mut m, content, 0, content.len().saturating_sub(TAIL));
             m
         })
+    }
+
+    /// Returns the tree of the content for a block after it in buf at level, or `None` with
+    /// setup C, which inserts the content into the tree for each block. It also reports whether
+    /// the block borrows the heads instead of copying them: with setup F, when restoring the
+    /// heads of its positions costs less than copying all, which a block of n positions does up
+    /// to about 1/64 of the heads. Go's `ultraSnap`.
+    pub(crate) fn ultra_snap(&self, level: Level, buf: &[u8]) -> (Option<&UltraSnap>, bool) {
+        let n = buf.len() - self.content_size();
+        let setup = setup_for(level, n);
+        if setup == Setup::C {
+            return (None, false);
+        }
+        let bits = block::ultra_hash_bits(buf.len());
+        let s = self.encoder().ultra[bits as usize]
+            .get_or_init(|| UltraSnap::new(self.content().bytes(), bits));
+        (Some(s), setup == Setup::F && n <= 1 << bits >> 6)
     }
 }
 

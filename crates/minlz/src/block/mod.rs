@@ -79,6 +79,7 @@ pub(crate) mod simd;
 mod table_pool;
 
 pub(crate) use encode_l3::REHASH_MAX as BEST_REHASH_MAX;
+pub(crate) use encode_ultra::{Snap as UltraSnap, hash_bits as ultra_hash_bits};
 pub use format::{MAX_BLOCK_SIZE, max_encoded_len};
 
 use crate::Error;

@@ -374,8 +374,8 @@ fn class_tables() {
     assert_eq!(seen, [true, true, true, true, true, true, false]);
 }
 
-/// Checks that the tables of setup F in the pools of d are as the masters, and returns how many it
-/// checked. Go's `testDictMasters`.
+/// Checks that the tables of setup F in the pools of d are as the masters, and the heads of the
+/// trees of Ultra as the snapshots, and returns how many it checked. Go's `testDictMasters`.
 fn check_masters(d: &Dict, name: &str) -> usize {
     let mut checked = 0;
     for (c, t) in d.encoder().tabs.iter().enumerate() {
@@ -384,6 +384,15 @@ fn check_masters(d: &Dict, name: &str) -> usize {
             assert!(
                 w.u16 == m.u16 && w.u32 == m.u32 && w.u64 == m.u64,
                 "{name}: class {c}: tables differ from the masters"
+            );
+            checked += 1;
+        }
+    }
+    for (bits, s) in d.encoder().ultra.iter().enumerate() {
+        if let Some(s) = s.get() {
+            assert!(
+                s.heads_as_snapshot(),
+                "{name}: heads of {bits} bits differ from the snapshot"
             );
             checked += 1;
         }
@@ -472,6 +481,26 @@ fn restore_masters() {
         }
     }
     assert!(checked > 0, "no tables of setup F came back");
+}
+
+/// Setup F with Ultra lends the heads to small blocks only, and they come back as the snapshot.
+#[test]
+#[cfg_attr(miri, ignore = "100 KiB content")]
+fn ultra_lends_heads() {
+    let content = records(1, 100 << 10);
+    let d = new_dict(&content, Some(1000));
+    let rd = ref_dict(&d);
+    let recs = records(2, 64 << 10);
+    for n in [16, 1000, 2048, 2049, 4096, 64 << 10] {
+        let buf = [&content[..], &recs[..n]].concat();
+        let (s, lend) = d.ultra_snap(Level::Ultra, &buf);
+        let bits = block::ultra_hash_bits(buf.len());
+        assert!(s.is_some());
+        assert_eq!(lend, n <= 1 << bits >> 6, "{n} bytes");
+        let b = encode(&d, &recs[..n], Level::Ultra);
+        check(&d, &rd, &recs[..n], &b, &format!("{n} bytes"));
+        check_masters(&d, &format!("{n} bytes"));
+    }
 }
 
 /// The seeds of Go's `FuzzDictEncodeContent`, and random contents, blocks, repeat positions and

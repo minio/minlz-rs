@@ -22,6 +22,7 @@
 //! statistics of their streams.
 
 use std::cell::Cell;
+use std::sync::Mutex;
 
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_literal_size_n, emit_repeat,
@@ -33,7 +34,7 @@ use super::format::{
 };
 use super::load_store::{load32, load64};
 use super::simd::{ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
-use crate::Dict;
+use crate::{Dict, Level};
 
 const OPT_NUM: usize = 4096;
 pub(super) const MAX_PRICE: i32 = 1 << 30;
@@ -180,17 +181,84 @@ fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> usize {
     (u.simd, u.min_rep) = (false, 3);
     u.max_off = src.len().saturating_sub(1).min(MAX_COPY3_OFFSET);
     (u.short, u.op_cost) = (false, 0);
-    let (s0, r0) = d.map_or((0, 1), |d| (d.content_size(), d.repeat()));
-    u.parse(src, s0, r0);
+    let (mut s0, mut r0, mut snap) = (0, 1, (None, false));
+    if let Some(d) = d {
+        (s0, r0) = (d.content_size(), d.repeat());
+        snap = d.ultra_snap(Level::Ultra, src);
+    }
+    u.parse(src, s0, r0, snap);
     let n = emit_classic(dst, src, &u.seqs, s0, r0);
     put(u, src.len());
     n
 }
 
+/// The tree of the content of a dictionary as `parse` inserts it, with heads of some bits. Go's
+/// `ultraSnap`.
+pub(crate) struct Snap {
+    hash: Box<[u32]>,
+    /// The nodes of the positions before next.
+    bt: Box<[u32]>,
+    next: usize,
+    /// Copies of hash, which blocks of setup F borrow.
+    heads: Mutex<Vec<Vec<u32>>>,
+}
+
+impl Snap {
+    /// Inserts content into a tree of heads of hash_bits bits. The last 3 positions of the
+    /// content hash bytes of the block, so each block inserts them.
+    pub(crate) fn new(content: &[u8], hash_bits: u32) -> Snap {
+        let n = content.len();
+        let mut u = Parser::new();
+        (u.hash_bits, u.max_off, u.bt_mask) = (hash_bits, n, (1 << bit_len(n)) - 1);
+        (u.hash, u.bt) = (vec![0; 1 << hash_bits], vec![0; 2 * (u.bt_mask + 1)]);
+        while u.next + 3 < n {
+            u.next += u.insert(content, u.next, n);
+        }
+        u.bt.truncate(2 * u.next);
+        Snap {
+            hash: u.hash.into(),
+            bt: u.bt.into(),
+            next: u.next,
+            heads: Mutex::default(),
+        }
+    }
+
+    /// Makes hash a copy of the heads of s from its pool, and returns the heads it had for
+    /// [`Snap::give`]. The nodes of the tree are still copied: a block rewrites the children of
+    /// the nodes it passes.
+    fn lend(&self, hash: &mut Vec<u32>) -> Vec<u32> {
+        let h = self.lock().pop().unwrap_or_else(|| self.hash.to_vec());
+        std::mem::replace(hash, h)
+    }
+
+    /// Restores the heads that u worked in to those of s at the positions of src from the end of
+    /// s up to end, the only ones it inserted, and returns them to the pool, giving u its own
+    /// heads back.
+    fn give(&self, u: &mut Parser, own: Vec<u32>, src: &[u8], end: usize) {
+        for p in self.next..end {
+            // SAFETY: end + 4 <= src.len().
+            let x = unsafe { u.h4(src, p) };
+            u.hash[x] = self.hash[x];
+        }
+        let h = std::mem::replace(&mut u.hash, own);
+        self.lock().push(h);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u32>>> {
+        self.heads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reports whether the heads in the pool are those of the snapshot.
+    #[cfg(test)]
+    pub(crate) fn heads_as_snapshot(&self) -> bool {
+        self.lock().iter().all(|h| **h == *self.hash)
+    }
+}
+
 /// Returns the bits of the tree heads for a block of n bytes. The tree sorts the positions of a
 /// hash by their bytes, so collisions hardly matter: 2^20 heads for 8 MiB matches 2^22 within
 /// 0.001%, and is faster.
-fn hash_bits(n: usize) -> u32 {
+pub(crate) fn hash_bits(n: usize) -> u32 {
     bit_len(n.wrapping_sub(1)).clamp(12, 20)
 }
 
@@ -545,13 +613,27 @@ impl Parser {
     }
 
     /// Sets seqs to the sequences of `src[s0..]`, after the content `src[..s0]`, starting with
-    /// repeat offset r0. Literals follow the last one.
-    pub(super) fn parse(&mut self, src: &[u8], s0: usize, r0: usize) {
+    /// repeat offset r0. Literals follow the last one. snap, if set, is the tree of the content,
+    /// which parse copies instead of inserting the content, and whether parse borrows its heads
+    /// from the pool of snap instead of copying them (see [`Snap::lend`]).
+    pub(super) fn parse(&mut self, src: &[u8], s0: usize, r0: usize, snap: (Option<&Snap>, bool)) {
         let n = src.len();
         self.seqs.clear();
         self.hash_bits = hash_bits(n);
-        self.hash.clear();
-        self.hash.resize(1 << self.hash_bits, 0);
+        let size = 1 << self.hash_bits;
+        let heads = match snap {
+            (Some(s), true) => Some(s.lend(&mut self.hash)),
+            (Some(s), false) => {
+                self.hash.resize(size, 0);
+                self.hash.copy_from_slice(&s.hash);
+                None
+            }
+            (None, _) => {
+                self.hash.clear();
+                self.hash.resize(size, 0);
+                None
+            }
+        };
         // Every position writes its children when it is inserted, before the tree can lead to
         // it, so bt needs no clear.
         self.bt_mask = (1 << bit_len(self.max_off)) - 1;
@@ -560,8 +642,14 @@ impl Parser {
             self.bt = vec![0; size];
         }
         self.next = 0;
+        if let Some(s) = snap.0 {
+            // The positions of the content are below max_off, so their nodes are where the
+            // snapshot has them.
+            self.bt[..s.bt.len()].copy_from_slice(&s.bt);
+            self.next = s.next;
+        }
         // The content of a dictionary goes into the tree first, compared up to its end only, so
-        // that the tree of the content doesn't depend on the block.
+        // that the tree of the content doesn't depend on the block, and a snapshot can hold it.
         while self.next < s0 {
             self.next += self.insert(src, self.next, s0);
         }
@@ -702,6 +790,10 @@ impl Parser {
                 self.st.set_prices();
             }
             ip = anchor;
+        }
+        if let (Some(s), Some(own)) = (snap.0, heads) {
+            // Positions from ilimit on are not inserted.
+            s.give(self, own, src, ilimit);
         }
     }
 

@@ -249,11 +249,11 @@ pub(super) fn parse_simd(u: &mut Parser, src: &[u8], short: bool) {
         // Streams of few values are stored, which the statistics don't know. A first parse finds
         // them, and its statistics start the second, as zstd's first block.
         let first = u.st;
-        u.parse(src, 0, 1);
+        u.parse(src, 0, 1, (None, false));
         u.st.stored = stored_streams(&u.st, &first);
         u.st.rescale();
     }
-    u.parse(src, 0, 1);
+    u.parse(src, 0, 1, (None, false));
 }
 
 /// Returns the stored bits of the operation streams whose values from first to cur put stores:
