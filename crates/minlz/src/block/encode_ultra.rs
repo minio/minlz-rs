@@ -23,7 +23,8 @@
 //! statistics of their streams.
 
 use std::cell::Cell;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex};
 
 use super::Sink;
 use super::emit::{
@@ -225,12 +226,14 @@ pub(crate) struct Snap {
     next: usize,
     /// Copies of hash, which blocks of setup F borrow.
     heads: Mutex<Vec<Vec<u32>>>,
+    /// How many idle heads the pool keeps: the dictionary's limit.
+    keep: Arc<AtomicUsize>,
 }
 
 impl Snap {
     /// Inserts content into a tree of heads of hash_bits bits. The last 3 positions of the
     /// content hash bytes of the block, so each block inserts them.
-    pub(crate) fn new(content: &[u8], hash_bits: u32) -> Snap {
+    pub(crate) fn new(content: &[u8], hash_bits: u32, keep: Arc<AtomicUsize>) -> Snap {
         let n = content.len();
         let mut u = Parser::new();
         (u.hash_bits, u.max_off, u.bt_mask) = (hash_bits, n, (1 << bit_len(n)) - 1);
@@ -244,6 +247,7 @@ impl Snap {
             bt: u.bt.into(),
             next: u.next,
             heads: Mutex::default(),
+            keep,
         }
     }
 
@@ -265,7 +269,18 @@ impl Snap {
             u.hash[x] = self.hash[x];
         }
         let h = std::mem::replace(&mut u.hash, own);
-        crate::dict::encode::pool_put(&self.heads, h);
+        crate::dict::encode::pool_put(&self.heads, h, &self.keep);
+    }
+
+    /// Drops the idle heads beyond n.
+    pub(crate) fn trim(&self, n: usize) {
+        self.lock().truncate(n);
+    }
+
+    /// The number of idle heads in the pool.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> usize {
+        self.lock().len()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u32>>> {

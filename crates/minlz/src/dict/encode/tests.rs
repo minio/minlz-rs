@@ -369,11 +369,33 @@ fn encode_concurrent() {
             });
         }
     });
-    // The pools keep at most POOL_KEEP of what the threads used at once.
-    let enc = d.encoder();
-    assert!(lock(&enc.bufs).len() <= POOL_KEEP);
-    for t in &enc.tabs {
-        assert!(lock(&t.work).len() <= POOL_KEEP && lock(&t.clean).len() <= POOL_KEEP);
+    // The pools keep what the threads used at once, up to the limit, which set_max_idle_tables
+    // lowers at once, also for the clones of the dictionary.
+    let held = |d: &Dict| {
+        let enc = d.encoder();
+        let mut n = lock(&enc.bufs).len();
+        for t in &enc.tabs {
+            n = n.max(lock(&t.work).len()).max(lock(&t.clean).len());
+        }
+        for s in enc.ultra.iter().filter_map(OnceLock::get) {
+            n = n.max(s.idle());
+        }
+        n
+    };
+    assert!(held(&d) <= d.encoder().keep.load(Relaxed));
+    let c = d.clone();
+    for keep in [1, 0] {
+        c.set_max_idle_tables(keep);
+        assert!(held(&d) <= keep, "limit {keep}");
+        for (i, w) in want.iter().enumerate() {
+            let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+            assert!(
+                encode(&d, s, l) == *w,
+                "limit {keep}: {l:?}, block {}",
+                i % srcs.len()
+            );
+        }
+        assert!(held(&d) <= keep, "limit {keep}, after encoding");
     }
 }
 
