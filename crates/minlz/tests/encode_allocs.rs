@@ -162,21 +162,26 @@ fn fixture_dict(name: &str) -> (Dict, Vec<u8>) {
     (d, file("inputs/stream"))
 }
 
-/// Blocks of type 5, also without content, take the indexes of the phrase book, built at first
-/// use, and the tables and buffers of the dictionary from pools.
+/// Blocks of types 5 and 4, also without content, take the indexes of the phrase book, built at
+/// first use, and the tables and buffers of the dictionary from pools: at the classic levels with
+/// a book built for them, at the SIMD levels with books built for them, one with dictionary
+/// tables, and at every level with the book without content.
 #[test]
 fn dict_phrase_encode_allocs() {
     let mut dst = Vec::new();
-    for name in ["L2", "phrases"] {
+    let classic = [-1, 1, 2, 3, 8];
+    let simd = [4, 5, 6, 7, 9, 260, 261, 262];
+    let all: Vec<i32> = classic.into_iter().chain(simd).collect();
+    for (name, levels) in [
+        ("L2", &classic[..]),
+        ("L6", &simd),
+        ("S6", &simd),
+        ("phrases", &all),
+    ] {
         let (d, recs) = fixture_dict(name);
         for n in [100, 64 << 10] {
-            for level in [
-                Level::SuperFast,
-                Level::Fastest,
-                Level::Balanced,
-                Level::Smallest,
-                Level::Ultra,
-            ] {
+            for &level in levels {
+                let level = Level::try_from(level).unwrap();
                 check_allocs(&format!("{name}, {n} bytes, level {level:?}"), || {
                     d.encode(&mut dst, &recs[..n], level).unwrap();
                 });

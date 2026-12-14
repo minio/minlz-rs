@@ -903,4 +903,6 @@ pub(crate) fn encode_simd_chunk(
 #[cfg(test)]
 mod phrase_tests;
 #[cfg(test)]
+mod simd_phrase_tests;
+#[cfg(test)]
 mod tests;

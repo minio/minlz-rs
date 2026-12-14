@@ -34,7 +34,7 @@ pub(super) const LEVELS: [Level; 5] = [
     Level::Ultra,
 ];
 
-const SIMD_LEVELS: [Level; 8] = [
+pub(super) const SIMD_LEVELS: [Level; 8] = [
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
@@ -731,7 +731,7 @@ fn sawyer() -> Vec<u8> {
 }
 
 /// n random bytes, which don't compress.
-fn noise(seed: u64, n: usize) -> Vec<u8> {
+pub(super) fn noise(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed | 1;
     (0..n)
         .map(|_| {
@@ -833,7 +833,7 @@ fn simd_blocks() {
 
 /// Adds the modes of the records of the SIMD block b of rd to modes, by the streams of
 /// [`SimdWalker`]: 5 is the literals.
-fn simd_modes(rd: &RefDict, b: &[u8], modes: &mut [[usize; 8]; 6]) {
+pub(super) fn simd_modes(rd: &RefDict, b: &[u8], modes: &mut [[usize; 8]; 6]) {
     struct W<'a>(&'a mut [[usize; 8]; 6]);
     impl SimdWalker for W<'_> {
         fn entry(&mut self, stream: usize, mode: usize, _: usize, _: usize, _: usize) {

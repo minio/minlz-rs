@@ -391,6 +391,20 @@ fn sawyer_words(n: usize) -> Vec<u8> {
     b
 }
 
+/// n bytes of a few letters, which hold none of the entries of phrase books built for records.
+fn letters(n: usize) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"aaabbcdef\x00\xff";
+    let mut x = 9u64;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ALPHABET[(x % ALPHABET.len() as u64) as usize]
+        })
+        .collect()
+}
+
 /// n bytes of corpus from start, which it repeats from its beginning as needed.
 fn cycled(corpus: &[u8], start: usize, n: usize) -> Vec<u8> {
     corpus.iter().cycle().skip(start).take(n).copied().collect()
@@ -432,8 +446,8 @@ fn go_built(go: &GoDict, k: usize, corpus: &[u8], levels: &[i32]) -> Vec<Dict> {
 /// dictionary tables blocks select (`dictgo strip`). Every level also takes dictionaries with
 /// phrase books, in blocks of type 5 at the classic levels and of type 4 at the SIMD levels: those
 /// of the fixtures built for them (S5, S6 and S7 with theirs), the one without content, and some
-/// that Go builds from the corpus. Large blocks at Ultra and Smallest are slow without
-/// optimizations.
+/// that Go builds from the corpus, and a block whose first chunk has no entries. Large blocks at
+/// Ultra and Smallest are slow without optimizations.
 #[test]
 fn rust_encodes_as_go_live() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -486,11 +500,41 @@ fn rust_encodes_as_go_live() {
     let tables = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for (i, level) in LEVELS.into_iter().enumerate() {
-            let (go, corpora, checked, tabled, phrased, tables) =
-                (go.clone(), &corpora, &checked, &tabled, &phrased, &tables);
+            let (go, fx, corpora, checked, tabled, phrased, tables) = (
+                go.clone(),
+                &fx,
+                &corpora,
+                &checked,
+                &tabled,
+                &phrased,
+                &tables,
+            );
             sc.spawn(move || {
                 let go = GoDict::new(go, &format!("live{i}"));
                 let simd = Level::try_from(level).unwrap().is_simd();
+                // Encodes src with d as Go does, and counts the block.
+                let check = |d: &Dict, src: &[u8], name: &str| {
+                    let mut b = Vec::new();
+                    d.encode(&mut b, src, Level::try_from(level).unwrap())
+                        .unwrap();
+                    reference_check(d, &b, src, name);
+                    let mut out = Vec::new();
+                    d.decode(&mut out, &b).unwrap();
+                    assert!(out == src, "{name}: the block decodes to other bytes");
+                    let want = go.encode(d, src, level);
+                    assert!(
+                        b == want,
+                        "{name}: {} bytes, Go {}, first difference at {}",
+                        b.len(),
+                        want.len(),
+                        b.iter().zip(&want).take_while(|(a, b)| a == b).count()
+                    );
+                    let t = block_type(&b);
+                    checked[i][t as usize].fetch_add(1, Relaxed);
+                    if (t == 2 || t == 4) && selects_dict_tables(d, &b) {
+                        tables.fetch_add(1, Relaxed);
+                    }
+                };
                 for (k, corpus) in corpora.iter().enumerate() {
                     let content = |n| &corpus[..n];
                     let mut dicts = vec![
@@ -523,31 +567,24 @@ fn rust_encodes_as_go_live() {
                                 continue;
                             }
                             let src = cycled(corpus, rp.unwrap_or(cs + 1000), n);
-                            let mut b = Vec::new();
-                            d.encode(&mut b, &src, Level::try_from(level).unwrap())
-                                .unwrap();
                             let name = format!(
                                 "corpus {k}, dictionary {:016x}, content {cs}, {n} bytes, L{level}",
                                 d.id()
                             );
-                            reference_check(d, &b, &src, &name);
-                            let mut out = Vec::new();
-                            d.decode(&mut out, &b).unwrap();
-                            assert!(out == src, "{name}: the block decodes to other bytes");
-                            let want = go.encode(d, &src, level);
-                            assert!(
-                                b == want,
-                                "{name}: {} bytes, Go {}, first difference at {}",
-                                b.len(),
-                                want.len(),
-                                b.iter().zip(&want).take_while(|(a, b)| a == b).count()
-                            );
-                            let t = block_type(&b);
-                            checked[i][t as usize].fetch_add(1, Relaxed);
-                            if (t == 2 || t == 4) && selects_dict_tables(d, &b) {
-                                tables.fetch_add(1, Relaxed);
-                            }
+                            check(d, &src, &name);
                         }
+                    }
+                }
+                // A block whose first chunk of operations has no entries, and whose second has:
+                // its token tables before the first entry get the form of type 4.
+                if simd && !(slow && level == 9) {
+                    let src = [&letters(512 << 10)[..], fx.input("rec64k")].concat();
+                    for name in ["phrases", "L6"] {
+                        check(
+                            &fx.dict(name),
+                            &src,
+                            &format!("two chunks, {name}, L{level}"),
+                        );
                     }
                 }
             });

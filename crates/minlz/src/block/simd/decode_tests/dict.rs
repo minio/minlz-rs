@@ -367,6 +367,11 @@ fn paired_tiers(mut f: impl FnMut(Tier, PivcoTier)) {
     });
 }
 
+/// Runs f on every tier as [`paired_tiers`] does, with the name of the tiers.
+pub(crate) fn each_tier(mut f: impl FnMut(&str)) {
+    paired_tiers(|t, p| f(&format!("{t:?}, pivco {p:?}")));
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "builds 20 pivco tables per dictionary")]
 fn dict_tables() {
