@@ -14,8 +14,8 @@
 
 //! Seeds of the cargo-fuzz targets in `fuzz/`, derived as Go's fuzzers derive theirs with
 //! `f.Add`. The ignored `write_fuzz_seeds` tests (here, in `block::tests`,
-//! `block::simd::decode_tests::fuzz` and `pivco::tests::fuzz`) add them to
-//! `fuzz/corpus/<target>/`, named by content hash:
+//! `block::simd::decode_tests::fuzz`, `pivco::tests::fuzz` and `reference::dict_tests`) add them
+//! to `fuzz/corpus/<target>/`, named by content hash:
 //!
 //! ```text
 //! MINLZ_TESTDATA=<Go repo>/testdata cargo test -p minio-minlz --release --lib write_fuzz_seeds -- --ignored

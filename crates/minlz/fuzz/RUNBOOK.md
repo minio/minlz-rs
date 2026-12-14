@@ -32,6 +32,8 @@ cargo +nightly fuzz list
 #   pivco_roundtrip
 #   pivco_table
 #   simd_decode
+#   dict_parse
+#   dict_decode
 ```
 
 ## 1. Seed the corpus
@@ -44,7 +46,7 @@ seed.
 
 The ignored `write_fuzz_seeds` tests (`src/fuzz_seeds.rs`,
 `src/block/tests.rs`, `src/block/simd/decode_tests/fuzz.rs`,
-`src/pivco/tests/fuzz.rs`) add the seeds Go's
+`src/pivco/tests/fuzz.rs`, `src/reference/dict_tests.rs`) add the seeds Go's
 fuzzers add with `f.Add`, in each target's input format, named by
 content hash: Go's seed zips encoded at the levels Go's fuzzers use
 (SIMD blocks for `decode_arbitrary` and `simd_decode`, SIMD streams for
@@ -54,8 +56,13 @@ content hash: Go's seed zips encoded at the levels Go's fuzzers use
 and the SIMD fixtures' inputs, plus, with `MINLZ_TESTDATA` set to Go's
 `testdata`, `enc_regressions.zip`, `fuzz/block-corpus-{raw,enc}.zip`
 and `fuzz/FuzzEncodingBlocks/`; `decode_arbitrary` also gets
-`dec-block-regressions.zip` and `fuzz/block-corpus-dec.zip`.  The
-pivco and `simd_decode` targets have no other seeds.
+`dec-block-regressions.zip` and `fuzz/block-corpus-dec.zip`.
+`dict_parse` gets the dictionaries Go's `FuzzParseDict` adds, those of
+`tests/fixtures/dict.zip`, and those of the reference's vectors
+(`src/reference/testdata/dict_vectors.zip`) with their changed copies;
+`dict_decode` the blocks of the fixtures with their dictionaries, and the
+vectors' blocks with theirs.  The pivco and `simd_decode` targets have no
+other seeds, nor have the `dict_*` targets, which the tarball lacks.
 
 ```bash
 cd minlz-rs
@@ -125,6 +132,8 @@ cargo +nightly fuzz run pivco_decode            -- -max_total_time=1200 -jobs=8 
 cargo +nightly fuzz run pivco_roundtrip         -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run pivco_table             -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run simd_decode             -- -max_total_time=1200 -jobs=8 -workers=8
+cargo +nightly fuzz run dict_parse              -- -max_total_time=1200 -jobs=8 -workers=8
+cargo +nightly fuzz run dict_decode             -- -max_total_time=1200 -jobs=8 -workers=8
 ```
 
 `bash run.sh` runs every target in turn (`MAX_SECS`, `JOBS`, `WORKERS`;
@@ -237,6 +246,8 @@ If any target finds a crash, add the minimised seed to
 | `stream_decode_arbitrary`  | Stream decoder (cap 9 MiB): random bytes → ST `Reader::read_to_end` + MT `Reader::decode_concurrent`.  Either path must return `Ok`/`Err`, not panic / deadlock; they agree, and `skip` matches on valid streams.  Mode byte picks threads / ignore CRC / 1 MiB max block size. |
 | `stream_roundtrip`         | Stream codec (cap 9 MiB): payload → ST `Writer` + MT `MtWriter`, decode through matching reader, assert byte-equality and written counts.  Mode byte picks concurrency / write method / block size / padding + index; the second byte the level. |
 | `index_load`               | `Index::load` and `remove_index_headers` on any bytes → no panic; `append_to` → `load` round-trips. |
+| `dict_parse`               | Dictionary with its ID set to its hash: `Dict::parse` and the reference parser accept alike and agree on ID, content, repeat, comment, phrase book and tables; bytes kept; `with_comment` keeps the ID. |
+| `dict_decode`              | Selector byte: a fixture dictionary (below 0x80) or one from the input (3-byte size, ID set), then a block of types 2-5 (SIMD ≤ 1 MiB). `Dict::decode` (SIMD in place and after the content) and decoding after the content in dst, SIMD on every exec tier, all as the reference decoder. |
 | `pivco_*`                  | See [`README.md`](README.md). |
 
 Block fuzzers and stream fuzzers are kept separate because the chunk-
