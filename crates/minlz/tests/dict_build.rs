@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The dictionary builder against Go's `BuildDicts` and `BuildStreamDicts`, without dictionary
-//! tables. `tests/fixtures/dict_build.txt` holds what Go built for the cases below; with
+//! The dictionary builder against Go's `BuildDicts` and `BuildStreamDicts`.
+//! `tests/fixtures/dict_build.txt` holds what Go built for the cases below; with
 //! `MINLZ_DICTGO` set to a build of `_helpers/dictgo`, `go_builds_same` builds them with Go too and
 //! compares the dictionaries byte for byte, and the ignored `write_vectors` rewrites the file.
 
@@ -29,13 +29,6 @@ use minlz::dict::{DictBuild, DictBuilder};
 mod unzip;
 
 const VECTORS: &str = "tests/fixtures/dict_build.txt";
-
-/// Reports whether Go builds a dictionary of case c at `level` and `effort` that the Rust builder
-/// can't yet: at the SIMD levels, phrase books, whose blocks are of type 4, and pass 2 of efforts
-/// 2 and 3, which counts what the SIMD encoders copy from the content.
-fn pending(c: &Case, level: Level, effort: usize) -> bool {
-    level.is_simd() && (effort > 1 || c.opts.phrases != Some(0))
-}
 
 /// Returns the line of a build of the vector file without what Rust reports otherwise than Go: the
 /// size of the test samples without a dictionary at Fastest, where Rust's encoder takes a smaller
@@ -54,6 +47,17 @@ const ALL: [Level; 13] = [
     Level::Balanced,
     Level::Smallest,
     Level::Ultra,
+    Level::SuperFastSimd,
+    Level::FastestSimd,
+    Level::BalancedSimd,
+    Level::SmallestSimd,
+    Level::UltraSimd,
+    Level::SuperFastSimdDelta,
+    Level::FastestSimdDelta,
+    Level::BalancedSimdDelta,
+];
+
+const SIMD: [Level; 8] = [
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
@@ -92,15 +96,17 @@ struct Case {
 struct Opts {
     memory: Option<u64>,
     phrases: Option<usize>,
+    tables: Option<usize>,
     share: Option<f64>,
     phrase_size: Option<usize>,
     any_level: bool,
 }
 
-/// Without phrase books, as the cases of part 1 of the port.
+/// Without phrase books and tables.
 const NONE: Opts = Opts {
     memory: None,
     phrases: Some(0),
+    tables: Some(0),
     share: None,
     phrase_size: None,
     any_level: false,
@@ -311,6 +317,48 @@ fn cases() -> Vec<Case> {
                 ..Opts::default()
             },
         },
+        // Phrase books and tables at the SIMD levels.
+        Case {
+            name: "simd",
+            input: Input::Samples(rec8()),
+            levels: &SIMD,
+            content: 4 << 10,
+            efforts: &[1, 3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "simd-stream",
+            input: Input::Stream(records.clone(), (16 << 10) + (4 << 10)),
+            levels: &[
+                Level::SuperFastSimd,
+                Level::FastestSimd,
+                Level::SmallestSimd,
+                Level::UltraSimd,
+            ],
+            content: 4 << 10,
+            efforts: &[3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "simd-refill",
+            input: Input::Samples(records.chunks(512).map(<[u8]>::to_vec).collect()),
+            levels: &[Level::BalancedSimd, Level::SmallestSimd],
+            content: 32 << 10,
+            efforts: &[3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "tables",
+            input: Input::Samples(binary_records(1, 300)),
+            levels: &[Level::FastestSimd, Level::BalancedSimdDelta],
+            content: 2 << 10,
+            efforts: &[1],
+            opts: Opts {
+                phrases: Some(0),
+                tables: Some(2),
+                ..Opts::default()
+            },
+        },
         Case {
             name: "few-phrases",
             input: Input::Samples(rec8()),
@@ -352,13 +400,15 @@ fn rust_builds(c: &Case, effort: usize) -> Vec<DictBuild> {
     let mut b = DictBuilder::new(c.levels)
         .content_size(c.content)
         .effort(effort)
-        .tables(0)
         .phrases_any_level(o.any_level);
     if let Some(m) = o.memory {
         b = b.memory(m);
     }
     if let Some(n) = o.phrases {
         b = b.phrases(n);
+    }
+    if let Some(n) = o.tables {
+        b = b.tables(n);
     }
     if let Some(s) = o.share {
         b = b.phrase_min_share(s);
@@ -399,19 +449,21 @@ fn go_builds(go: &Path, dir: &Path, c: &Case, effort: usize) -> Vec<(String, Vec
             cmd.args(["buildstream", "-bs", &bs.to_string()]);
         }
     }
-    cmd.args(["-levels", &levels.join(","), "-tables", "0"])
-        .args([
-            "-size",
-            &c.content.to_string(),
-            "-effort",
-            &effort.to_string(),
-        ]);
+    cmd.args(["-levels", &levels.join(",")]).args([
+        "-size",
+        &c.content.to_string(),
+        "-effort",
+        &effort.to_string(),
+    ]);
     let o = c.opts;
     if let Some(m) = o.memory {
         cmd.args(["-memory", &m.to_string()]);
     }
     if let Some(n) = o.phrases {
         cmd.args(["-phrases", &n.to_string()]);
+    }
+    if let Some(n) = o.tables {
+        cmd.args(["-tables", &n.to_string()]);
     }
     if let Some(s) = o.share {
         cmd.args(["-share", &s.to_string()]);
@@ -448,30 +500,36 @@ fn go_helper() -> Option<(PathBuf, PathBuf)> {
     Some((go, dir))
 }
 
-/// Rust builds what Go built for the vector file, but for the builds still pending.
+/// Rust builds what Go built for the vector file.
 #[test]
 fn vectors() {
     let want = String::from_utf8(repo_file(VECTORS)).unwrap();
-    let mut checked = 0;
-    for c in cases() {
-        for &effort in c.efforts {
-            for b in rust_builds(&c, effort) {
-                if pending(&c, b.level, effort) {
-                    continue;
-                }
-                let got = masked(&line(c.name, effort, &b));
-                let key = format!("{} {effort} {} ", c.name, b.level as i32);
-                let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
-                assert_eq!(Some(got), w, "{VECTORS}");
-                checked += 1;
-            }
-        }
-    }
+    let cases = cases();
+    // The cases build at once, as the builds of small samples leave cores idle.
+    let checked: usize = std::thread::scope(|s| {
+        let runs: Vec<_> = cases
+            .iter()
+            .flat_map(|c| c.efforts.iter().map(move |&e| (c, e)))
+            .map(|(c, effort)| {
+                let want = &want;
+                s.spawn(move || {
+                    let builds = rust_builds(c, effort);
+                    for b in &builds {
+                        let got = masked(&line(c.name, effort, b));
+                        let key = format!("{} {effort} {} ", c.name, b.level as i32);
+                        let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
+                        assert_eq!(Some(got), w, "{VECTORS}");
+                    }
+                    builds.len()
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).sum()
+    });
     assert!(checked > 0);
 }
 
-/// Rust builds the dictionaries that Go builds, byte for byte, but for the builds still pending,
-/// which it reports.
+/// Rust builds the dictionaries that Go builds, byte for byte.
 #[test]
 fn go_builds_same() {
     let Some((go, dir)) = go_helper() else {
@@ -486,12 +544,8 @@ fn go_builds_same() {
             assert_eq!(rust.len(), gos.len());
             for (b, (want, dict)) in rust.iter().zip(&gos) {
                 let got = line(c.name, effort, b);
-                let same = masked(&got) == masked(want) && b.dict.as_bytes() == &dict[..];
-                match (same, pending(&c, b.level, effort)) {
-                    (true, true) => eprintln!("pending, but the same: {got}"),
-                    (false, true) => eprintln!("pending: {got}\n    Go: {want}"),
-                    (false, false) => writeln!(fails, "{got}\n    Go: {want}").unwrap(),
-                    (true, false) => {}
+                if masked(&got) != masked(want) || b.dict.as_bytes() != &dict[..] {
+                    writeln!(fails, "{got}\n    Go: {want}").unwrap();
                 }
             }
         }
@@ -505,7 +559,7 @@ fn go_builds_same() {
 fn write_vectors() {
     let (go, dir) = go_helper().expect("MINLZ_DICTGO");
     let mut out = String::from(
-        "# Go's BuildDicts and BuildStreamDicts of the cases of tests/dict_build.rs, without dictionary tables,\n\
+        "# Go's BuildDicts and BuildStreamDicts of the cases of tests/dict_build.rs,\n\
          # written by its write_vectors with _helpers/dictgo. Per build: the case, the effort, Go's level, the ID,\n\
          # the size of the dictionary, and the DictBuild fields from Without to TestBytes.\n",
     );
