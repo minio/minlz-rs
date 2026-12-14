@@ -18,7 +18,9 @@
 use std::cell::Cell;
 
 use super::MAX_LEN;
-use super::encode::{BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table};
+use super::encode::{
+    BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table, log2,
+};
 use crate::block::UltraSnap;
 use crate::block::encode_ultra::{
     self, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
@@ -124,13 +126,16 @@ pub(super) fn try_fallback(c: &mut Coder, src: &[u8], n: usize) -> bool {
         return true;
     }
     c.histogram(src, 256);
-    let mut h0 = 0.0;
+    // The order-0 entropy in 1/256 bits, in integers, as Go since minio/minlz#131: float math, which
+    // Go may fuse into FMA on some platforms, could flip the decision.
+    let mut h0 = src.len() as i64 * log2(src.len() as u64) as i64;
     for &f in c.hist.iter() {
-        if f > 0 {
-            h0 += f as f64 * go_log2(src.len() as f64 / f as f64);
+        if f > 1 {
+            h0 -= f as i64 * log2(f) as i64;
         }
     }
-    (8 * n) as f64 > 0.9 * h0
+    // 8n > 0.9·h0/256
+    80 * 256 * n as i64 > 9 * h0
 }
 
 /// Encodes src, after the content of d if set, with the parse of LevelSmallestSIMD and the free
@@ -159,57 +164,6 @@ fn fallback(
     };
     BUFS.set(b);
     (s, n)
-}
-
-/// Go's `math.Log2` of x >= 1, bit for bit, as amd64 computes it: its assembly `Log` does the
-/// operations of Go's `log`. The fallback gate compares with it, and `f64::log2` is the platform's
-/// libm, which may round differently. Go on arm64 fuses the multiply-adds of `log` and `log2`,
-/// which Rust doesn't, so its last bits can differ from this.
-fn go_log2(x: f64) -> f64 {
-    let (frac, exp) = frexp(x);
-    // Make sure exact powers of two give an exact answer.
-    if frac == 0.5 {
-        return (exp - 1) as f64;
-    }
-    go_log(frac) * std::f64::consts::LOG2_E + exp as f64
-}
-
-/// Go's `math.Log` of a normal x > 0: FreeBSD's `e_log.c`.
-fn go_log(x: f64) -> f64 {
-    let ln2_hi = f64::from_bits(0x3fe62e42fee00000);
-    let ln2_lo = f64::from_bits(0x3dea39ef35793c76);
-    let l1 = f64::from_bits(0x3fe5555555555593);
-    let l2 = f64::from_bits(0x3fd999999997fa04);
-    let l3 = f64::from_bits(0x3fd2492494229359);
-    let l4 = f64::from_bits(0x3fcc71c51d8e78af);
-    let l5 = f64::from_bits(0x3fc7466496cb03de);
-    let l6 = f64::from_bits(0x3fc39a09d078c69f);
-    let l7 = f64::from_bits(0x3fc2f112df3e5244);
-
-    let (mut f1, mut ki) = frexp(x);
-    if f1 < std::f64::consts::FRAC_1_SQRT_2 {
-        f1 *= 2.0;
-        ki -= 1;
-    }
-    let f = f1 - 1.0;
-    let k = ki as f64;
-
-    let s = f / (2.0 + f);
-    let s2 = s * s;
-    let s4 = s2 * s2;
-    let t1 = s2 * (l1 + s4 * (l3 + s4 * (l5 + s4 * l7)));
-    let t2 = s4 * (l2 + s4 * (l4 + s4 * l6));
-    let r = t1 + t2;
-    let hfsq = 0.5 * f * f;
-    k * ln2_hi - ((hfsq - (s * (hfsq + r) + k * ln2_lo)) - f)
-}
-
-/// Go's `math.Frexp` of a normal x > 0: x = frac * 2^exp, with frac in [0.5, 1).
-fn frexp(x: f64) -> (f64, i64) {
-    const MASK: u64 = 0x7ff << 52;
-    let b = x.to_bits();
-    let exp = ((b & MASK) >> 52) as i64 - 1022;
-    (f64::from_bits(b & !MASK | 1022 << 52), exp)
 }
 
 impl<'a> Encoder<'a> {
@@ -329,7 +283,7 @@ fn stored_streams(cur: &Stats, first: &Stats) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUFS, KEEP_MAX, go_log2};
+    use super::{BUFS, KEEP_MAX};
 
     /// A thread keeps the buffer of the samples and the fallback after blocks of up to KEEP_MAX
     /// bytes only. The fallback runs on all of them, as zeros code below 1/32.
@@ -341,38 +295,6 @@ mod tests {
         for (n, keep) in [(KEEP_MAX, true), (KEEP_MAX + 1, false)] {
             crate::encode(&mut dst, &src[..n], crate::Level::UltraSimd).unwrap();
             assert_eq!(BUFS.take().capacity() > 0, keep, "{n} bytes");
-        }
-    }
-
-    /// go_log2 is Go's `math.Log2` on amd64 bit for bit: the FNV-1a hash of the bits of
-    /// `Log2(n/c)` for 200000 block sizes n and counts c, and a few values, from Go 1.26.1 amd64.
-    #[test]
-    #[cfg_attr(miri, ignore = "200000 logarithms")]
-    fn go_log2_matches_go() {
-        let (mut h, mut x) = (0xcbf29ce484222325u64, 1u64);
-        for i in 0..200000 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            let n = 1 + x % (8 << 20);
-            let c = 1 + (x >> 23) % if i % 3 == 0 { n.min(4096) } else { n };
-            let v = go_log2(n as f64 / c as f64).to_bits();
-            for k in 0..8 {
-                h ^= v >> (8 * k) & 0xff;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-        }
-        assert_eq!(h, 0x2c14ad9b2f16f4d4);
-        for (x, want) in [
-            (1.0, 0),
-            (2.0, 0x3ff0000000000000),
-            (3.0, 0x3ff95c01a39fbd69),
-            (1.5, 0x3fe2b803473f7ad2),
-            (8388608.0 / 3.0, 0x40356a3fe5c60429),
-            (8388608.0 / 8388607.0, 0x3e8715477c400000),
-            (1e6 / 7.0, 0x40311fcc7730ba0f),
-        ] {
-            assert_eq!(go_log2(x).to_bits(), want, "{x}");
         }
     }
 }

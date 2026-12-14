@@ -1222,7 +1222,7 @@ fn entropy_bits(h: &[u64], n: usize) -> usize {
 }
 
 /// Returns log2(x) for x > 0 in 1/256 units, from the 9 top bits of x (Go's `simdLog2`).
-fn log2(x: u64) -> usize {
+pub(super) fn log2(x: u64) -> usize {
     let b = 63 - x.leading_zeros() as usize;
     (b << 8) + LOG2_FRAC[((x << (63 - b)) >> 55 & 0xff) as usize] as usize
 }
