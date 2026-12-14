@@ -18,6 +18,7 @@
 use super::MAX_LEN;
 use super::encode::{Encoder, match_at, match_back};
 use super::parse_block::Entry;
+use crate::block::Sink;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::{hash4, hash7};
 use crate::block::load_store::{load32, load64};
@@ -39,7 +40,7 @@ pub(super) fn better_max_off(n: usize) -> [usize; 2] {
     }
 }
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src like Go's function `encodeBlockBetterGo`, without its size and offset limits.
     pub(super) fn encode_block_better(&mut self, src: &'a [u8]) {
         let mut l_table = table_pool::get(&U32_17);

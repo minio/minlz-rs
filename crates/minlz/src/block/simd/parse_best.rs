@@ -17,6 +17,7 @@
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Encoder, match_back};
+use crate::block::Sink;
 use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
 use crate::block::load_store::{load8, load32, load64};
@@ -293,7 +294,7 @@ impl Scorer<'_> {
     }
 }
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src like Go's function `encodeBlockBest`, without its size and offset limits, scoring
     /// matches by their estimated size in a SIMD block.
     pub(super) fn encode_block_best(&mut self, src: &'a [u8]) {

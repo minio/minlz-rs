@@ -15,28 +15,32 @@
 //! The dictionary builder, Go's `dict_build.go`.
 //!
 //! For each level, it selects the content from the samples with cover's `optimize`, which scores
-//! each candidate by encoding the test samples at the level. In Go, it then starts a phrase book
-//! for the content, from effort 2 encodes all the training input with both (pass 2), which numbers
-//! the entries by their uses there and replaces content that it read rarely, trims the phrase book,
-//! and at the SIMD levels adds dictionary tables. Each step is tested on the test samples, which
-//! give no content, phrases or tables, but choose between options.
+//! each candidate by encoding the test samples at the level, starts a phrase book for the content
+//! (phrases.rs), and from effort 2 encodes all the training input with both (pass 2, [`count`]),
+//! which numbers the entries by their uses there and replaces content that it read rarely
+//! ([`refill`]). It then trims the phrase book, and at the SIMD levels adds dictionary tables
+//! (tables.rs). Each step is tested on the test samples, which give no content, phrases or tables,
+//! but choose between options. Pass 2 and the tables step read a stream in batches; every other
+//! step works on the samples in memory.
 //!
 //! Every step encodes as Go's builds without assembly do, so the builder builds Go's dictionaries.
-//! The steps after the content need the encoders to report what they do (Go's `dictSink`): the
-//! entries they copy, the copies and repeats with the bytes of the content they read, and the
-//! streams of SIMD blocks. Until they do, the builder builds no phrase books or tables, and no
-//! pass 2, so efforts 2 and 3 build as effort 1. Those steps take their places marked "Sink:".
+//! The steps after the content take what the encoders do ([`Record`]): the entries they copy, the
+//! copies and repeats with the bytes of the content they read, and the streams of SIMD blocks.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use super::{Dict, ID_SIZE};
-use crate::block::{self, Level, MAX_BLOCK_SIZE};
+use super::{Dict, FLAG_PHRASES, ID_SIZE};
+use crate::block::{self, Level, MAX_BLOCK_SIZE, Sink};
 use crate::{Error, xxh3};
 
 mod cover;
+mod phrases;
 mod samples;
+mod tables;
 #[cfg(test)]
 mod tests;
 
@@ -48,8 +52,7 @@ const CONTENT: usize = 64 << 10;
 const MIN_CONTENT: usize = 64;
 /// The default memory.
 const MEMORY: u64 = 256 << 20;
-/// The most entries of a phrase book (`SPEC_DICT.md` 1.4).
-const MAX_ENTRIES: usize = 65535;
+use phrases::MAX_ENTRIES;
 /// The most dictionary tables of a stream of SIMD blocks.
 const MAX_TABLES: usize = 4;
 /// The efforts are 1 to this.
@@ -302,7 +305,7 @@ impl DictBuilder {
             return Err(invalid("minlz: samples too large for this platform".into()));
         }
         let lens: Vec<usize> = samples.iter().map(|s| s.len()).collect();
-        self.build_samples(&samples.concat(), &lens, false)
+        self.build_samples(&samples.concat(), &lens, None)
     }
 
     /// Builds a dictionary for each level for the stream of `size` bytes in `r`, as
@@ -354,10 +357,14 @@ impl DictBuilder {
                 "minlz: stream of {size} bytes too small for 2 blocks of {block} bytes"
             )));
         }
-        // Sink: pass 2 and the tables read whole blocks of r, but not those of the test samples,
-        // the last quarter of the pieces.
-        let (data, lens, _pieces) = samples::stream_samples(r, size, block, self.memory)?;
-        self.build_samples(&data, &lens, true)
+        let (data, lens, pieces) = samples::stream_samples(r, size, block, self.memory)?;
+        let stream = Stream {
+            r: &r,
+            size,
+            block,
+            test: pieces[pieces.len() * 3 / 4..].to_vec(),
+        };
+        self.build_samples(&data, &lens, Some(&stream))
     }
 
     /// Checks the options and the levels.
@@ -400,12 +407,12 @@ impl DictBuilder {
     }
 
     /// Builds the dictionaries of the samples in `data`, of the sizes `lens`, whose last quarter
-    /// are the test samples. `per_sample` counts a string once per sample (Go `build`).
+    /// are the test samples, of `stream` if they are its samples (Go `build`).
     fn build_samples(
         &self,
         data: &[u8],
         lens: &[usize],
-        per_sample: bool,
+        stream: Option<&Stream<'_>>,
     ) -> io::Result<Vec<DictBuild>> {
         if lens.len() < 2 {
             return Err(invalid(format!(
@@ -428,39 +435,103 @@ impl DictBuilder {
             )));
         }
         let workers = crate::stream::worker_count(self.concurrency);
-        let contents = self.contents(data, lens, per_sample, workers)?;
-        // The sizes of the test samples without a dictionary and with the content alone (Go
-        // phraseBuilder.start).
-        let mut sizes = Vec::with_capacity(self.levels.len());
+        // Stream samples count a string once per sample.
+        let mut contents = self.contents(data, lens, stream.is_some(), workers)?;
+        let block = train
+            .iter()
+            .map(|t| t.len())
+            .chain(stream.map(|s| s.block as usize))
+            .max()
+            .unwrap_or(0);
+        let pb = phrases::PhraseBuilder::new(self, workers, train, test, block);
+        let (mut sizes, mut books, mut uses) = (Vec::new(), Vec::new(), Vec::new());
         for (&level, (content, _)) in self.levels.iter().zip(&contents) {
             let d = Dict::from_content(content, None)?;
             sizes.push((
                 encode_all(workers, test, level, None)?,
                 encode_all(workers, test, level, Some(&d))?,
             ));
-            // Sink: the phrase book candidates that the training samples use at the level.
+            let (b, u) = pb.book(content, level)?;
+            books.push(b);
+            uses.push(u);
         }
-        // Sink: pass 2 at efforts 2 and 3 (count, refill), which may replace contents, with the
-        // parameters that cover selected them with.
+        // How many times more bytes pass 2 counted than the phrase books were refined on.
+        let mut scale = 1;
+        if self.effort >= 2 {
+            let blocks = match stream {
+                Some(s) => Blocks::Stream(s, s.size),
+                None => Blocks::Mem(train),
+            };
+            let (counts, n) = self.count(workers, &blocks, &contents, &books)?;
+            scale = (n / samples::bytes(&pb.train).max(1)).max(1);
+            for ((b, u), c) in books.iter_mut().zip(&mut uses).zip(&counts) {
+                (*b, *u) = if self.phrases_any {
+                    phrases::by_uses_keep(b, &c.uses)
+                } else {
+                    phrases::by_uses(b, &c.uses)
+                };
+            }
+            let train_lens = &lens[..train.len()];
+            let train_data = &data[..train_bytes as usize];
+            self.refill(
+                workers,
+                (train_data, train_lens),
+                test,
+                &mut contents,
+                &counts,
+                n,
+                &books,
+                &mut sizes,
+            )?;
+        }
         let mut builds = Vec::with_capacity(self.levels.len());
-        for ((&level, (content, _)), (without, with_content)) in
-            self.levels.iter().zip(&contents).zip(sizes)
-        {
-            // Go phraseBuilder.finish, without a phrase book. Sink: the phrase book trimmed, and
-            // the tables at the SIMD levels.
-            let stored = store_smallest(content)?;
-            let dict = super::parse(assemble(&stored).into())?;
+        for (i, &level) in self.levels.iter().enumerate() {
+            let (without, with_content) = sizes[i];
+            let content = &contents[i].0;
+            let (mut dict, stored_content, stored_phrases) =
+                pb.finish(content, &books[i], &uses[i], level, scale, with_content)?;
+            let (mut phrases, mut stored_tables) = (None, 0);
+            if self.tables > 0 && level.is_simd() {
+                // The tables come last, as they fit the blocks that the content and the phrase
+                // book leave.
+                let (tr, te) = match stream {
+                    Some(s) => {
+                        let tr = Blocks::Stream(s, samples::piece_budget(TABLE_BYTES, s.block));
+                        let whole = s.block > samples::BLOCK_START;
+                        (
+                            tr,
+                            if whole {
+                                Blocks::Test(s)
+                            } else {
+                                Blocks::Mem(test)
+                            },
+                        )
+                    }
+                    None => (Blocks::Mem(train), Blocks::Mem(test)),
+                };
+                let (section, st) =
+                    tables::build_tables(&dict, &tr, &te, level, self.tables, workers)?;
+                phrases = Some(st.test[0]);
+                if matches!(te, Blocks::Test(_)) {
+                    // The tables were tested on the whole blocks that the test samples start.
+                    phrases = Some(encode_all(workers, test, level, Some(&dict))?);
+                }
+                if let Some(section) = section {
+                    dict = tables::with_tables(&dict, Some(&section))?;
+                    stored_tables = uvarint_len(section.len()) + section.len();
+                }
+            }
             let size = check(workers, test, &dict, level)?;
             builds.push(DictBuild {
                 level,
                 dict,
                 without,
                 content: with_content,
-                phrases: size,
+                phrases: phrases.unwrap_or(size),
                 size,
-                stored_content: stored.len(),
-                stored_phrases: 0,
-                stored_tables: 0,
+                stored_content,
+                stored_phrases,
+                stored_tables,
                 train_samples: train.len(),
                 test_samples: test.len(),
                 train_bytes,
@@ -468,6 +539,169 @@ impl DictBuilder {
             });
         }
         Ok(builds)
+    }
+
+    /// Pass 2: encodes blocks at each level with its content and phrase book, and returns what the
+    /// blocks used, and their size. Stored blocks use nothing. Levels without a phrase book or
+    /// copies to count are left out. Without a level to count, it reads no blocks, and returns a
+    /// size of 0: the size only scales what is counted (Go `count`).
+    ///
+    /// Memory: for each worker and level, a count of each entry and each byte of the content, and
+    /// an encoded block, and the blocks of a batch of a stream.
+    fn count(
+        &self,
+        workers: usize,
+        blocks: &Blocks<'_>,
+        contents: &[(Vec<u8>, cover::Params)],
+        books: &[Vec<&[u8]>],
+    ) -> io::Result<(Vec<Count>, u64)> {
+        let mut ls = Vec::new();
+        let mut ds = Vec::new();
+        let mut counts: Vec<Count> = (0..self.levels.len()).map(|_| Count::default()).collect();
+        for (l, &level) in self.levels.iter().enumerate() {
+            let content = &contents[l].0;
+            let reads = !content.is_empty() && copies_known(level, !books[l].is_empty());
+            if books[l].is_empty() && !reads {
+                continue;
+            }
+            ls.push(l);
+            ds.push(phrases::temp(content, &books[l])?);
+            counts[l].uses = vec![0; books[l].len()];
+            if reads {
+                // Each span adds 1 at its start and takes it off after its end, so the sums from
+                // the start count the reads.
+                counts[l].reads = vec![0; content.len() + 1];
+            }
+        }
+        if ls.is_empty() {
+            return Ok((counts, 0));
+        }
+        let mut n = 0;
+        blocks.each(|bs| {
+            n += samples::bytes(bs);
+            let states = parallel(
+                workers,
+                bs.len() * ls.len(),
+                || (Vec::new(), Record::default(), Vec::<Count>::new()),
+                |(dst, rec, wc), i| {
+                    if wc.is_empty() {
+                        *wc = counts.iter().map(Count::zero_like).collect();
+                    }
+                    let k = i % ls.len();
+                    let l = ls[k];
+                    rec.content = if counts[l].reads.is_empty() {
+                        0
+                    } else {
+                        contents[l].0.len()
+                    };
+                    encode_rec(Some(&ds[k]), dst, bs[i / ls.len()], self.levels[l], rec)?;
+                    if phrases::stored(dst) {
+                        return Ok(());
+                    }
+                    let c = &mut wc[l];
+                    for &e in &rec.ents {
+                        c.uses[e as usize] += 1;
+                    }
+                    for &(pos, len) in &rec.spans {
+                        c.reads[pos as usize] += 1;
+                        c.reads[(pos + len) as usize] -= 1;
+                    }
+                    Ok(())
+                },
+            )?;
+            for (_, _, wc) in states {
+                for (c, w) in counts.iter_mut().zip(wc) {
+                    for (a, b) in c.uses.iter_mut().zip(w.uses) {
+                        *a += b;
+                    }
+                    for (a, b) in c.reads.iter_mut().zip(w.reads) {
+                        *a += b;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for c in &mut counts {
+            if !c.reads.is_empty() {
+                for i in 1..c.reads.len() {
+                    c.reads[i] += c.reads[i - 1];
+                }
+                c.reads.pop();
+            }
+        }
+        Ok((counts, n))
+    }
+
+    /// Replaces the bytes of the content of each level that copies and repeats read less than
+    /// once per [`REFILL_PER`] of the n bytes of pass 2, in runs of at least [`REFILL_RUN`], by
+    /// content that cover selects with the parameters of the level from the d-mers that the rest
+    /// lacks, in front of the rest. Each level takes the new content if that makes its test
+    /// samples smaller with its phrase book, and then sets the size with the content alone in
+    /// sizes again (Go `refill`).
+    #[allow(clippy::too_many_arguments)]
+    fn refill(
+        &self,
+        workers: usize,
+        (data, lens): (&[u8], &[usize]),
+        test: &[&[u8]],
+        contents: &mut [(Vec<u8>, cover::Params)],
+        counts: &[Count],
+        n: u64,
+        books: &[Vec<&[u8]>],
+        sizes: &mut [(u64, u64)],
+    ) -> io::Result<()> {
+        let below = (n / REFILL_PER).max(1) as i64;
+        let mut ls = Vec::new();
+        let mut keeps = Vec::new();
+        for (l, c) in counts.iter().enumerate() {
+            if c.reads.is_empty() {
+                continue;
+            }
+            let (content, params) = &contents[l];
+            let mut keep = Vec::with_capacity(content.len());
+            let mut i = 0;
+            while i < content.len() {
+                let mut j = i + 1;
+                if c.reads[i] < below {
+                    while j < content.len() && c.reads[j] < below {
+                        j += 1;
+                    }
+                    if j - i >= REFILL_RUN {
+                        i = j;
+                        continue;
+                    }
+                }
+                keep.extend_from_slice(&content[i..j]);
+                i = j;
+            }
+            let free = content.len() - keep.len();
+            if free >= params.d {
+                ls.push(l);
+                keeps.push((keep, free, *params));
+            }
+        }
+        if ls.is_empty() {
+            return Ok(());
+        }
+        let wants: Vec<(&[u8], usize, cover::Params)> =
+            keeps.iter().map(|(k, f, p)| (&k[..], *f, *p)).collect();
+        let adds = cover::refill(data, lens, &wants)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        for ((&l, add), (keep, _, _)) in ls.iter().zip(adds).zip(&keeps) {
+            let level = self.levels[l];
+            let next = [&add[..], keep].concat();
+            let before = phrases::temp(&contents[l].0, &books[l])?;
+            let after = phrases::temp(&next, &books[l])?;
+            if encode_all(workers, test, level, Some(&after))?
+                >= encode_all(workers, test, level, Some(&before))?
+            {
+                continue;
+            }
+            let d = Dict::from_content(&next, None)?;
+            sizes[l].1 = encode_all(workers, test, level, Some(&d))?;
+            contents[l].0 = next;
+        }
+        Ok(())
     }
 
     /// Returns the content of each level, selected from the samples by cover's `optimize`, which
@@ -505,14 +739,290 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// The fewest bytes in a row of the content that pass 2 read too rarely, which refill replaces
+/// (Go `dictRefillRun`).
+const REFILL_RUN: usize = 32;
+
+/// The bytes of pass 2 for each read that a byte of the content needs to be kept, which is at
+/// least 1 read. In Go, on the 10 GB cockroach log at 1 MiB blocks, keeping bytes read 100 times
+/// made the test samples 0.03-0.05% smaller, against 0.01% for bytes read once; at 1000 times,
+/// half the content was replaced, and tested larger (Go `dictRefillPer`).
+const REFILL_PER: u64 = 64 << 20;
+
+/// The most bytes of the blocks of a stream that the tables step encodes for training. In Go, 1
+/// GiB compressed streams of 1 and 4 MiB blocks only 0.02% better than 256 MiB, for 4 times the
+/// time (Go `dictTableBytes`).
+const TABLE_BYTES: u64 = 256 << 20;
+
+/// Returns the size of the uvarint of v.
+fn uvarint_len(v: usize) -> usize {
+    (usize::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize
+}
+
+/// The most bytes of blocks that pass 2 reads of a stream at once, unless a block is larger (Go
+/// `dictReadBatch`).
+const READ_BATCH: u64 = 64 << 20;
+
+/// Reports whether the encoders of level report their copies: those of Smallest, Ultra and the
+/// SIMD levels, and of Balanced in blocks with a phrase book (Go `dictCopiesKnown`).
+fn copies_known(level: Level, phrases: bool) -> bool {
+    matches!(level, Level::Smallest | Level::Ultra)
+        || level.is_simd()
+        || level == Level::Balanced && phrases
+}
+
+/// What pass 2 counted at a level: the uses of each entry of the phrase book, and where the
+/// encoders of the level report copies ([`copies_known`]), the copies and repeats that read each
+/// byte of the content (Go `dictCount`).
+#[derive(Default)]
+struct Count {
+    uses: Vec<u64>,
+    reads: Vec<i64>,
+}
+
+impl Count {
+    /// Returns counts of zeros of the sizes of c.
+    fn zero_like(c: &Count) -> Count {
+        Count {
+            uses: vec![0; c.uses.len()],
+            reads: vec![0; c.reads.len()],
+        }
+    }
+}
+
+/// The stream of [`DictBuilder::build_stream`], whose whole blocks pass 2 reads (Go `dictStream`).
+struct Stream<'r> {
+    r: &'r dyn ReadAt,
+    size: u64,
+    block: u64,
+    /// Where the test samples are.
+    test: Vec<samples::Piece>,
+}
+
+/// The blocks that pass 2 and the tables step encode (Go `dtBlocks`).
+enum Blocks<'a> {
+    /// Samples in memory.
+    Mem(&'a [&'a [u8]]),
+    /// The whole blocks of a stream spread evenly over it, at most the budget, but not those of
+    /// the test samples (Go `dictStream.blocks`).
+    Stream(&'a Stream<'a>, u64),
+    /// The whole blocks of a stream that its test samples start.
+    Test(&'a Stream<'a>),
+}
+
+impl Blocks<'_> {
+    /// Gives f the blocks, in order, some at a time: those of a stream up to [`READ_BATCH`] bytes
+    /// of them at a time, or one block (Go `dtMem` and `dictRead`). The blocks of a stream are
+    /// listed when read.
+    fn each(&self, mut f: impl FnMut(&[&[u8]]) -> io::Result<()>) -> io::Result<()> {
+        let (s, pieces) = match *self {
+            Blocks::Mem([]) => return Ok(()),
+            Blocks::Mem(b) => return f(b),
+            Blocks::Stream(s, budget) => {
+                let test: HashSet<u64> = s.test.iter().map(|p| p.off).collect();
+                let pieces: Vec<samples::Piece> = samples::pieces(s.size, s.block, s.block, budget)
+                    .into_iter()
+                    .filter(|p| !test.contains(&p.off))
+                    .collect();
+                (s, pieces)
+            }
+            Blocks::Test(s) => {
+                let pieces = s.test.iter().map(|p| samples::Piece {
+                    off: p.off,
+                    n: s.block.min(s.size - p.off),
+                });
+                (s, pieces.collect())
+            }
+        };
+        let mut buf = Vec::new();
+        let mut ps = &pieces[..];
+        while !ps.is_empty() {
+            let (mut n, mut size) = (1, ps[0].n);
+            while n < ps.len() && size + ps[n].n <= READ_BATCH {
+                (size, n) = (size + ps[n].n, n + 1);
+            }
+            buf.resize(size as usize, 0);
+            let mut blocks = Vec::with_capacity(n);
+            let mut rest = &mut buf[..];
+            for p in &ps[..n] {
+                let (blk, r) = rest.split_at_mut(p.n as usize);
+                s.r.read_exact_at(blk, p.off)?;
+                blocks.push(&*blk);
+                rest = r;
+            }
+            f(&blocks)?;
+            ps = &ps[n..];
+        }
+        Ok(())
+    }
+}
+
+/// What the encoders did with a block, for the builder (Go `dictSink`). [`encode_rec`] resets it
+/// before each block.
+#[derive(Default)]
+struct Record {
+    /// The number of each entry of the phrase book that the block copies, in block order.
+    ents: Vec<u16>,
+    /// If set, gets each copy and repeat, in block order.
+    copies: Option<Vec<CopyOp>>,
+    /// If above 0, the size of the content, and spans gets the bytes of it that copies and repeats
+    /// read: their start and length.
+    content: usize,
+    spans: Vec<(u32, u32)>,
+    /// If set, streams gets the streams of SIMD blocks that put can code, for the tables step.
+    tables: bool,
+    streams: Vec<tables::TableEnt>,
+}
+
+impl Record {
+    const fn new() -> Record {
+        Record {
+            ents: Vec::new(),
+            copies: None,
+            content: 0,
+            spans: Vec::new(),
+            tables: false,
+            streams: Vec::new(),
+        }
+    }
+}
+
+/// A copy, or a repeat of the offset before, of n bytes at offset off that starts at pos in the
+/// block.
+#[derive(Clone, Copy)]
+struct CopyOp {
+    pos: u32,
+    n: u32,
+    off: u32,
+    repeat: bool,
+}
+
+thread_local! {
+    /// The record of the block that [`encode_rec`] encodes on this thread.
+    static RECORD: RefCell<Record> = const { RefCell::new(Record::new()) };
+    /// The record of the parse that LevelUltraSimd's fallback forked from (see [`Sink::fork`]).
+    static FORKED: RefCell<Record> = const { RefCell::new(Record::new()) };
+}
+
+/// The sink of the builder, which gives the encoders [`RECORD`].
+struct Recorder;
+
+impl Sink for Recorder {
+    const ON: bool = true;
+
+    fn entry(idx: usize) {
+        RECORD.with_borrow_mut(|r| r.ents.push(idx as u16));
+    }
+
+    fn copy(pos: usize, n: usize, off: usize, repeat: bool) {
+        RECORD.with_borrow_mut(|r| {
+            if let Some(c) = &mut r.copies {
+                c.push(CopyOp {
+                    pos: pos as u32,
+                    n: n as u32,
+                    off: off as u32,
+                    repeat,
+                });
+            }
+            // A copy reads at most the content and the block before it.
+            let from = (r.content + pos).wrapping_sub(off);
+            if r.content > 0 && from < r.content {
+                r.spans.push((from as u32, n.min(r.content - from) as u32));
+            }
+        });
+    }
+
+    fn copies() -> bool {
+        RECORD.with_borrow(|r| r.content > 0 || r.copies.is_some())
+    }
+
+    fn stream(
+        layout: usize,
+        h: &[u64],
+        mode: usize,
+        size: usize,
+        fast_code: usize,
+        table_bits: usize,
+        lit_save: u32,
+    ) {
+        RECORD.with_borrow_mut(|r| {
+            if r.tables {
+                r.streams.push(tables::TableEnt {
+                    layout,
+                    mode,
+                    size,
+                    h: h.to_vec(),
+                    fast_code,
+                    table_bits,
+                    lit_save,
+                });
+            }
+        });
+    }
+
+    fn fork() {
+        // The forked parse takes the settings, but no copies.
+        RECORD.with_borrow_mut(|r| {
+            let parse = Record {
+                content: r.content,
+                tables: r.tables,
+                ..Record::default()
+            };
+            FORKED.set(std::mem::replace(r, parse));
+        });
+    }
+
+    fn join(keep: bool) {
+        let mut r = FORKED.take();
+        RECORD.with_borrow_mut(|parse| {
+            if keep {
+                r.ents = std::mem::take(&mut parse.ents);
+                r.spans = std::mem::take(&mut parse.spans);
+                r.streams = std::mem::take(&mut parse.streams);
+            }
+            *parse = r;
+        });
+    }
+}
+
 /// Encodes `src` at `level` with `d`, or without a dictionary, to `dst`, as the builder encodes
 /// everything: as Go's builds without assembly encode, as the Rust encoders do, so the builder
-/// builds Go's dictionaries (Go `dictEncodeGo`). Sink: the encoders give it what they do.
+/// builds Go's dictionaries. The output doesn't depend on whether rec takes what the encoders do,
+/// so encodes that need only sizes take this.
 fn encode(d: Option<&Dict>, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
     match d {
         Some(d) => d.encode(dst, src, level),
         None => block::encode(dst, src, level),
     }
+}
+
+/// [`encode`], which gives rec what the encoders do, after resetting it but for its settings (Go
+/// `dictEncodeGo`).
+fn encode_rec(
+    d: Option<&Dict>,
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+    rec: &mut Record,
+) -> Result<(), Error> {
+    rec.ents.clear();
+    rec.spans.clear();
+    rec.streams.clear();
+    if let Some(c) = &mut rec.copies {
+        c.clear();
+    }
+    let Some(d) = d else {
+        return encode(d, dst, src, level);
+    };
+    dst.clear();
+    RECORD.with_borrow_mut(|r| std::mem::swap(r, rec));
+    let res = if level.is_simd() {
+        super::encode::encode_simd_sink::<Recorder>(d, dst, src, level)
+    } else {
+        super::encode::encode_minlz_sink::<Recorder>(d, dst, src, level)
+    };
+    RECORD.with_borrow_mut(|r| std::mem::swap(r, rec));
+    res
 }
 
 /// Calls `f(state, i)` for each `i` below `n` on up to `workers` threads, each with its own state
@@ -589,10 +1099,10 @@ fn check(workers: usize, test: &[&[u8]], d: &Dict, level: Level) -> io::Result<u
     Ok(sizes.iter().map(|s| s.0).sum())
 }
 
-/// Stores `b` in the smallest of a stored, a MinLZ and a SIMD block at the levels that compress
+/// Stores `b` in the smallest of a stored, a classic and a SIMD block at the levels that compress
 /// most, the first of equal size (`SPEC_DICT.md` 1.6). A dictionary decodes them once, so their
-/// size is what counts (Go `storeSmallest`).
-fn store_smallest(b: &[u8]) -> Result<Vec<u8>, Error> {
+/// size is what counts (Go `storeSmallest`). b, a content or a phrase book, fits in a block.
+fn store_smallest(b: &[u8]) -> Vec<u8> {
     let mut best = Vec::new();
     block::encode_uncompressed(&mut best, b);
     let mut blk = Vec::new();
@@ -602,18 +1112,22 @@ fn store_smallest(b: &[u8]) -> Result<Vec<u8>, Error> {
         Level::SmallestSimd,
         Level::UltraSimd,
     ] {
-        encode(None, &mut blk, b, level)?;
+        block::encode(&mut blk, b, level).expect("a content or phrase book fits in a block");
         if blk.len() < best.len() {
             std::mem::swap(&mut best, &mut blk);
         }
     }
-    Ok(best)
+    best
 }
 
-/// Returns a dictionary (`SPEC_DICT.md` 1) of the stored content block `content` (Go
-/// `dictAssemble`). Sink: and of a phrase book.
-fn assemble(content: &[u8]) -> Vec<u8> {
+/// Returns a dictionary (`SPEC_DICT.md` 1) of the stored content block `content`, and the phrase
+/// book section `book`, if any (Go `dictAssemble`).
+fn assemble(content: &[u8], book: Option<&[u8]>) -> Vec<u8> {
     let mut b = vec![0; ID_SIZE + 1];
+    if let Some(book) = book {
+        b[ID_SIZE] = FLAG_PHRASES;
+        b.extend_from_slice(book);
+    }
     b.extend_from_slice(content);
     let id = xxh3::hash(&b[ID_SIZE..]);
     b[..ID_SIZE].copy_from_slice(&id.to_le_bytes());

@@ -17,12 +17,13 @@
 
 use super::encode::{Encoder, match_back};
 use super::parse_block::Entry;
+use crate::block::Sink;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash8;
 use crate::block::load_store::{load32, load64};
 use crate::block::table_pool::{self, U16_13, U32_13};
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src like Go's function `encodeFastBlockGo`, without its size and offset limits.
     pub(super) fn encode_fast_block(&mut self, src: &'a [u8]) {
         let mut table = table_pool::get(&U32_13);

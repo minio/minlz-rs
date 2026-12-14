@@ -1148,7 +1148,7 @@ fn simd_entropy_bits() {
         for src in input.chunks(64 << 10) {
             for level in 0..3 {
                 let mut out = vec![0; max_encoded_len(src.len()).unwrap()];
-                let mut e = Encoder::with_scratch(&mut out, s);
+                let mut e = Encoder::<()>::with_scratch(&mut out, s);
                 e.reset(src, 0, 0);
                 match level {
                     0 => e.encode_fast_block_64k(src),
@@ -1749,7 +1749,7 @@ fn put_takes_dict_tables() {
     // Returns the mode of the record of a put, and the bytes of its table.
     let mut put = |c: &mut Coder, k: usize, v: &[u8], pc: PutCfg| {
         let mut recs = Vec::new();
-        c.put(&mut out, &mut recs, k, v, pc);
+        c.put::<()>(&mut out, &mut recs, k, v, pc);
         let (e, n) = get_uvarint(&recs).unwrap();
         ((e & 7) as usize, recs.len() - n)
     };

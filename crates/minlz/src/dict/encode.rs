@@ -26,7 +26,7 @@ use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLO
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
 use crate::block::simd::{self, MIN_SAVING};
-use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, UltraSnap};
+use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, Sink, UltraSnap};
 
 /// Reports whether a block of n bytes fits in [`MAX_BLOCK_SIZE`] after content bytes of content.
 fn block_fits(content: usize, n: usize) -> bool {
@@ -747,9 +747,18 @@ impl Dict {
 /// encoded after the content, as type 5 at levels that take entries of the phrase book, otherwise
 /// as type 3. A block of type 5 without entries is one of type 3, and without content one of type
 /// 0. Blocks are stored as type 0 when that isn't smaller. Go's `encodeMinLZ`.
-// Sink: Go's builder encodes with a sink, which gets what the encoders do, and the plain Go
-// encoders where this takes block::append_encoded.
 pub(crate) fn encode_minlz(
+    d: &Dict,
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+) -> Result<(), Error> {
+    encode_minlz_sink::<()>(d, dst, src, level)
+}
+
+/// [`encode_minlz`], which gives S what the encoders do (see [`Sink`]). Go's `encodeMinLZ` with
+/// a sink, whose plain encoders are those that [`block::append_encoded`] takes.
+pub(crate) fn encode_minlz_sink<S: Sink>(
     d: &Dict,
     dst: &mut Vec<u8>,
     src: &[u8],
@@ -771,7 +780,7 @@ pub(crate) fn encode_minlz(
     let room = 5 + n + 2 + ENCODE_SLACK;
     block::reserve_room(dst, room);
     dst.resize(start + room, 0);
-    let m = encode_minlz_block(d, &mut dst[start + 1..], &buf, level);
+    let m = encode_minlz_block::<S>(d, &mut dst[start + 1..], &buf, level);
     if m == 0 || 1 + m >= n + 2 {
         dst.truncate(start);
         block::encode_uncompressed(dst, src);
@@ -802,20 +811,20 @@ pub(crate) fn encode_minlz_chunk(
     if dst.len() < end {
         dst.resize(end, 0);
     }
-    let m = encode_minlz_block(d, &mut dst[start..end], buf, level);
+    let m = encode_minlz_block::<()>(d, &mut dst[start..end], buf, level);
     Some(if m < n { m } else { 0 })
 }
 
 /// Encodes buf, the content of d followed by a block, at a classic level to dst as a block from
 /// its header varint, and returns its size, or 0 if the encoder gives up. Go's
 /// `encodeMinLZBlock`.
-fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usize {
+fn encode_minlz_block<S: Sink>(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usize {
     let s0 = d.content_size();
     let n = buf.len() - s0;
     if n < MIN_NON_LITERAL_BLOCK_SIZE {
         return 0;
     }
-    let (m, ents) = block::encode_dict_block(&mut dst[4..], buf, d, level);
+    let (m, ents) = block::encode_dict_block::<S>(&mut dst[4..], buf, d, level);
     let typ = if m == 0 {
         return 0;
     } else if ents {
@@ -837,8 +846,17 @@ fn encode_minlz_block(d: &Dict, dst: &mut [u8], buf: &[u8], level: Level) -> usi
 /// copies entries of the phrase book of d, which every SIMD level looks for, else of type 2, also
 /// without content, as the block may select dictionary tables, or stored as type 0 when that isn't
 /// smaller. Go's `(d *Dict) encodeSIMD`.
-// Sink: Go's builder encodes with a sink, which gets what the encoder does (encodeSIMDSink).
 pub(crate) fn encode_simd(
+    d: &Dict,
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+) -> Result<(), Error> {
+    encode_simd_sink::<()>(d, dst, src, level)
+}
+
+/// [`encode_simd`], which gives S what the encoder does (see [`Sink`]). Go's `encodeSIMDSink`.
+pub(crate) fn encode_simd_sink<S: Sink>(
     d: &Dict,
     dst: &mut Vec<u8>,
     src: &[u8],
@@ -865,7 +883,7 @@ pub(crate) fn encode_simd(
     let start = dst.len();
     block::reserve_room(dst, max);
     dst.resize(start + max, 0);
-    let m = simd::encode_block_simd_dict(&mut dst[start + 1..], buf, level.into(), Some(d));
+    let m = simd::encode_block_simd_dict::<S>(&mut dst[start + 1..], buf, level.into(), Some(d));
     if m == 0 {
         dst.truncate(start);
         block::encode_uncompressed(dst, src);
@@ -896,7 +914,7 @@ pub(crate) fn encode_simd_chunk(
     if dst.len() < end {
         dst.resize(end, 0);
     }
-    let m = simd::encode_block_simd_dict(&mut dst[start..end], buf, level.into(), Some(d));
+    let m = simd::encode_block_simd_dict::<()>(&mut dst[start..end], buf, level.into(), Some(d));
     Ok(if m < n { m } else { 0 })
 }
 

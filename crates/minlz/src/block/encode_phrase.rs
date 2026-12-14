@@ -22,6 +22,7 @@
 //! computes, at s, s+1 and s+2, on a miss, and in the loop after a match; Balanced the slots of
 //! both its hashes. SuperFast takes no entries, as in Go.
 
+use super::Sink;
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_copy_size, emit_literal, emit_literal_size_n,
     emit_repeat, emit_repeat_size,
@@ -196,6 +197,20 @@ fn class_a5(n: usize) -> usize {
     }
 }
 
+/// Returns the phrase tables that the type 5 encoder of Fastest or Balanced looks entries up in,
+/// in blocks of n bytes after c bytes of content, as [`dict5_run`] chooses its class: the bytes and
+/// bits of the hash of the long table, and the bits of the short table, or 0. The dictionary
+/// builder fits phrase books to them (Go's `phraseKeyOf`).
+pub(crate) fn phrase_keys(level: Level, n: usize, c: usize) -> (u8, u8, u8) {
+    let l = usize::from(level == Level::Balanced);
+    let cl = if setup_for(level, n) == Setup::B {
+        &CLASSES5[l][b_class_of(n)]
+    } else {
+        &CLASSES5[l][4 + class_a5(c + n)]
+    };
+    (cl.b.hash, cl.b.bits[0], cl.b.bits[1])
+}
+
 /// Calls enc with the tables of the type 5 encoder of Fastest or Balanced for buf, the class of
 /// [`CLASSES5`], and the content tables dt and dts of setup B, which are `None` with setup A. With
 /// setup B, the tables hold the block, else the content too. Go's `dict5Run`.
@@ -243,9 +258,8 @@ fn dict5_run(
 }
 
 /// Encodes the block after the content in buf at Fastest as a block of type 5, and reports whether
-/// it has entries. Go's `encodeBlockGo5`.
-// Sink: Go's encoders give the builder's sink their entries, and Balanced its copies too.
-pub(super) fn encode_block5(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
+/// it has entries, which S gets. Go's `encodeBlockGo5`.
+pub(super) fn encode_block5<S: Sink>(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
     let (s0, r0, p) = (
         d.content_size(),
         d.repeat(),
@@ -253,13 +267,13 @@ pub(super) fn encode_block5(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, boo
     );
     dict5_run(d, Level::Fastest, buf, |t, _, c, dt, _| {
         let pt = p.key_tab(c.b.hash, c.b.bits[0]);
-        encode_block_dict5(dst, buf, t, dt, c, s0, r0, pt)
+        encode_block_dict5::<S>(dst, buf, t, dt, c, s0, r0, pt)
     })
 }
 
 /// Encodes the block after the content in buf at Balanced as a block of type 5, and reports
-/// whether it has entries. Go's `encodeBetterGo5`.
-pub(super) fn encode_better5(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
+/// whether it has entries, which S gets with the copies. Go's `encodeBetterGo5`.
+pub(super) fn encode_better5<S: Sink>(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
     let (s0, r0, p) = (
         d.content_size(),
         d.repeat(),
@@ -267,7 +281,7 @@ pub(super) fn encode_better5(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bo
     );
     dict5_run(d, Level::Balanced, buf, |l, s, c, dt, dts| {
         let (pt_l, pt_s) = (p.key_tab(c.b.hash, c.b.bits[0]), p.key_tab(4, c.b.bits[1]));
-        encode_better_block_dict5(dst, buf, l, s, dt, dts, c, s0, r0, pt_l, pt_s)
+        encode_better_block_dict5::<S>(dst, buf, l, s, dt, dts, c, s0, r0, pt_l, pt_s)
     })
 }
 
@@ -283,7 +297,7 @@ const NONE: usize = usize::MAX;
 /// `encodeBlockDict5`.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn encode_block_dict5(
+fn encode_block_dict5<S: Sink>(
     dst: &mut [u8],
     src: &[u8],
     table: &mut [u32],
@@ -436,7 +450,9 @@ fn encode_block_dict5(
             d += emit_entry(&mut dst[d..], &src[next_emit..s], ent);
             s += e_len;
             ents = true;
-            // Sink: entry(ent).
+            if S::ON {
+                S::entry(ent);
+            }
         }
         next_emit = s;
 
@@ -473,7 +489,9 @@ fn encode_block_dict5(
                     d += emit_entry(&mut dst[d..], &[], e);
                     s = base + l;
                     ents = true;
-                    // Sink: entry(e).
+                    if S::ON {
+                        S::entry(e);
+                    }
                     next_emit = s;
                     continue;
                 }
@@ -489,7 +507,9 @@ fn encode_block_dict5(
                 d += emit_entry(&mut dst[d..], &[], e);
                 s = base + l;
                 ents = true;
-                // Sink: entry(e).
+                if S::ON {
+                    S::entry(e);
+                }
                 next_emit = s;
                 continue;
             }
@@ -517,7 +537,7 @@ fn encode_block_dict5(
 /// `encodeBetterBlockDict5`.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn encode_better_block_dict5(
+fn encode_better_block_dict5<S: Sink>(
     dst: &mut [u8],
     src: &[u8],
     l_table: &mut [u32],
@@ -592,7 +612,9 @@ fn encode_better_block_dict5(
                 // SAFETY: repeat ≥ 1, and s < s_limit + 5.
                 s += unsafe { match_at(src, s, s - repeat) };
                 d += emit_repeat_t5(&mut dst[d..], s - base);
-                // Sink: copy(base - s0, s - base, repeat, true).
+                if S::ON {
+                    S::copy(base - s0, s - base, repeat, true);
+                }
                 next_emit = s;
                 if s >= s_limit {
                     break 'outer;
@@ -720,7 +742,9 @@ fn encode_better_block_dict5(
                 } else {
                     d += emit_copy_lits2_t5(&mut dst[d..], lits, offset, length);
                 }
-                // Sink: copy(base - s0, length, offset, false).
+                if S::ON {
+                    S::copy(base - s0, length, offset, false);
+                }
             }
         }
         if e_len > 0 {
@@ -730,7 +754,9 @@ fn encode_better_block_dict5(
             d += emit_entry(&mut dst[d..], &src[next_emit..base], ent);
             s = base + e_len;
             ents = true;
-            // Sink: entry(ent).
+            if S::ON {
+                S::entry(ent);
+            }
         }
         next_emit = s;
         if s >= s_limit {

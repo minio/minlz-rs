@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The dictionary builder against Go's `BuildDicts` and `BuildStreamDicts`, without phrase books
-//! and tables. `tests/fixtures/dict_build.txt` holds what Go built for the cases below; with
-//! `MINLZ_DICTGO` set to a build of `_helpers/dictgo`, `go_builds` builds them with Go too and
+//! The dictionary builder against Go's `BuildDicts` and `BuildStreamDicts`.
+//! `tests/fixtures/dict_build.txt` holds what Go built for the cases below; with
+//! `MINLZ_DICTGO` set to a build of `_helpers/dictgo`, `go_builds_same` builds them with Go too and
 //! compares the dictionaries byte for byte, and the ignored `write_vectors` rewrites the file.
 
 use std::fmt::Write as _;
@@ -29,14 +29,6 @@ use minlz::dict::{DictBuild, DictBuilder};
 mod unzip;
 
 const VECTORS: &str = "tests/fixtures/dict_build.txt";
-
-/// Reports whether Go builds a dictionary at `level` and `effort` that the Rust builder can't yet:
-/// pass 2 of efforts 2 and 3 counts what the encoders of Smallest, Ultra and the SIMD levels copy
-/// from the content, and replaces content they read rarely, which needs the encoders to report
-/// their copies (Go's `dictSink`). The other levels count nothing without a phrase book.
-fn pending(level: Level, effort: usize) -> bool {
-    effort > 1 && !matches!(level, Level::SuperFast | Level::Fastest | Level::Balanced)
-}
 
 /// Returns the line of a build of the vector file without what Rust reports otherwise than Go: the
 /// size of the test samples without a dictionary at Fastest, where Rust's encoder takes a smaller
@@ -55,6 +47,17 @@ const ALL: [Level; 13] = [
     Level::Balanced,
     Level::Smallest,
     Level::Ultra,
+    Level::SuperFastSimd,
+    Level::FastestSimd,
+    Level::BalancedSimd,
+    Level::SmallestSimd,
+    Level::UltraSimd,
+    Level::SuperFastSimdDelta,
+    Level::FastestSimdDelta,
+    Level::BalancedSimdDelta,
+];
+
+const SIMD: [Level; 8] = [
     Level::SuperFastSimd,
     Level::FastestSimd,
     Level::BalancedSimd,
@@ -84,8 +87,38 @@ struct Case {
     input: Input,
     levels: &'static [Level],
     content: usize,
-    memory: Option<u64>,
+    efforts: &'static [usize],
+    opts: Opts,
 }
+
+/// The options of a case, unset for the defaults.
+#[derive(Clone, Copy, Default)]
+struct Opts {
+    memory: Option<u64>,
+    phrases: Option<usize>,
+    tables: Option<usize>,
+    share: Option<f64>,
+    phrase_size: Option<usize>,
+    any_level: bool,
+}
+
+/// Without phrase books and tables.
+const NONE: Opts = Opts {
+    memory: None,
+    phrases: Some(0),
+    tables: Some(0),
+    share: None,
+    phrase_size: None,
+    any_level: false,
+};
+
+const CLASSIC: [Level; 5] = [
+    Level::SuperFast,
+    Level::Fastest,
+    Level::Balanced,
+    Level::Smallest,
+    Level::Ultra,
+];
 
 /// xorshift64*, as `_helpers/dictgo` generates inputs.
 struct Rng(u64);
@@ -135,6 +168,7 @@ fn cases() -> Vec<Case> {
     let zip = unzip::unzip(&repo_file("tests/fixtures/dict.zip"));
     let records = zip.into_iter().find(|f| f.0 == "inputs/stream").unwrap().1;
     let lines: Vec<&[u8]> = records.split_inclusive(|&b| b == b'\n').collect();
+    let rec8 = || lines.chunks(8).map(|c| c.concat()).collect();
     let text = repo_file("../../testdata/Mark.Twain-Tom.Sawyer.txt");
     let mut uneven = binary_records(3, 3);
     uneven[0].resize(1 << 10, 1);
@@ -143,57 +177,201 @@ fn cases() -> Vec<Case> {
     vec![
         Case {
             name: "records",
-            input: Input::Samples(lines.chunks(8).map(|c| c.concat()).collect()),
+            input: Input::Samples(rec8()),
             levels: &ALL,
             content: 4 << 10,
-            memory: None,
+            efforts: &[1, 3],
+            opts: NONE,
         },
         Case {
             name: "records-stream",
             input: Input::Stream(records.clone(), (16 << 10) + (4 << 10)),
             levels: &ALL,
             content: 4 << 10,
-            memory: None,
+            efforts: &[1, 3],
+            opts: NONE,
         },
         Case {
             name: "text",
             input: Input::Samples(text.chunks(256).map(<[u8]>::to_vec).collect()),
             levels: &SOME,
             content: 1 << 10,
-            memory: Some(8 << 10),
+            efforts: &[1, 3],
+            opts: Opts {
+                memory: Some(8 << 10),
+                ..NONE
+            },
         },
         Case {
             name: "tiny-stream",
             input: Input::Stream(records.clone(), (1 << 10) + 40),
             levels: &SOME,
             content: 1 << 10,
-            memory: Some(64 << 10),
+            efforts: &[1, 3],
+            opts: Opts {
+                memory: Some(64 << 10),
+                ..NONE
+            },
         },
         Case {
             name: "binary",
             input: Input::Samples(binary_records(1, 300)),
             levels: &SOME,
             content: 2 << 10,
-            memory: None,
+            efforts: &[1, 3],
+            opts: NONE,
         },
         Case {
             name: "uneven",
             input: Input::Samples(uneven),
             levels: &SOME,
             content: 64,
-            memory: Some(2 << 10),
+            efforts: &[1, 3],
+            opts: Opts {
+                memory: Some(2 << 10),
+                ..NONE
+            },
         },
         Case {
             name: "min-content",
             input: Input::Samples(lines.chunks(4).take(64).map(|c| c.concat()).collect()),
             levels: &[Level::Fastest, Level::FastestSimd],
             content: 64,
-            memory: None,
+            efforts: &[1, 3],
+            opts: NONE,
+        },
+        // Phrase books at the classic levels, and pass 2 with them.
+        Case {
+            name: "phrases",
+            input: Input::Samples(rec8()),
+            levels: &CLASSIC,
+            content: 4 << 10,
+            efforts: &[1, 2, 3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "phrases-stream",
+            input: Input::Stream(records.clone(), (16 << 10) + (4 << 10)),
+            levels: &CLASSIC,
+            content: 4 << 10,
+            efforts: &[1, 3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "phrases-binary",
+            input: Input::Samples(binary_records(1, 300)),
+            levels: &CLASSIC,
+            content: 2 << 10,
+            efforts: &[3],
+            opts: Opts::default(),
+        },
+        // Pass 2 replaces content that Smallest and Ultra read rarely.
+        Case {
+            name: "refill",
+            input: Input::Samples(records.chunks(512).map(<[u8]>::to_vec).collect()),
+            levels: &[Level::Fastest, Level::Smallest, Level::Ultra],
+            content: 32 << 10,
+            efforts: &[1, 3],
+            opts: NONE,
+        },
+        Case {
+            name: "refill-stream",
+            input: Input::Stream(records.clone(), (8 << 10) + (32 << 10)),
+            levels: &[Level::Balanced, Level::Smallest, Level::Ultra],
+            content: 32 << 10,
+            efforts: &[1, 3],
+            opts: Opts::default(),
+        },
+        // The trimming options.
+        Case {
+            name: "share",
+            input: Input::Samples(rec8()),
+            levels: &[Level::Fastest, Level::Balanced, Level::Smallest],
+            content: 4 << 10,
+            efforts: &[1],
+            opts: Opts {
+                share: Some(0.001),
+                ..Opts::default()
+            },
+        },
+        Case {
+            name: "size",
+            input: Input::Samples(rec8()),
+            levels: &[Level::Fastest, Level::Balanced, Level::Smallest],
+            content: 4 << 10,
+            efforts: &[1],
+            opts: Opts {
+                phrase_size: Some(2000),
+                ..Opts::default()
+            },
+        },
+        Case {
+            name: "any-level",
+            input: Input::Samples(rec8()),
+            levels: &[Level::Fastest, Level::Balanced, Level::Smallest],
+            content: 4 << 10,
+            efforts: &[1],
+            opts: Opts {
+                any_level: true,
+                share: Some(0.0005),
+                ..Opts::default()
+            },
+        },
+        // Phrase books and tables at the SIMD levels.
+        Case {
+            name: "simd",
+            input: Input::Samples(rec8()),
+            levels: &SIMD,
+            content: 4 << 10,
+            efforts: &[1, 3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "simd-stream",
+            input: Input::Stream(records.clone(), (16 << 10) + (4 << 10)),
+            levels: &[
+                Level::SuperFastSimd,
+                Level::FastestSimd,
+                Level::SmallestSimd,
+                Level::UltraSimd,
+            ],
+            content: 4 << 10,
+            efforts: &[3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "simd-refill",
+            input: Input::Samples(records.chunks(512).map(<[u8]>::to_vec).collect()),
+            levels: &[Level::BalancedSimd, Level::SmallestSimd],
+            content: 32 << 10,
+            efforts: &[3],
+            opts: Opts::default(),
+        },
+        Case {
+            name: "tables",
+            input: Input::Samples(binary_records(1, 300)),
+            levels: &[Level::FastestSimd, Level::BalancedSimdDelta],
+            content: 2 << 10,
+            efforts: &[1],
+            opts: Opts {
+                phrases: Some(0),
+                tables: Some(2),
+                ..Opts::default()
+            },
+        },
+        Case {
+            name: "few-phrases",
+            input: Input::Samples(rec8()),
+            levels: &[Level::Balanced, Level::Ultra],
+            content: 4 << 10,
+            efforts: &[3],
+            opts: Opts {
+                phrases: Some(100),
+                ..Opts::default()
+            },
         },
     ]
 }
-
-const EFFORTS: [usize; 2] = [1, 3];
 
 /// The line of the vector file of a build: the case, the effort, Go's level, the ID, the size of
 /// the dictionary, and the fields of `DictBuild` from `without` on, as `dictgo` prints them.
@@ -218,13 +396,25 @@ fn line(case: &str, effort: usize, b: &DictBuild) -> String {
 }
 
 fn rust_builds(c: &Case, effort: usize) -> Vec<DictBuild> {
+    let o = c.opts;
     let mut b = DictBuilder::new(c.levels)
         .content_size(c.content)
         .effort(effort)
-        .phrases(0)
-        .tables(0);
-    if let Some(m) = c.memory {
+        .phrases_any_level(o.any_level);
+    if let Some(m) = o.memory {
         b = b.memory(m);
+    }
+    if let Some(n) = o.phrases {
+        b = b.phrases(n);
+    }
+    if let Some(n) = o.tables {
+        b = b.tables(n);
+    }
+    if let Some(s) = o.share {
+        b = b.phrase_min_share(s);
+    }
+    if let Some(n) = o.phrase_size {
+        b = b.phrase_max_size(n);
     }
     match &c.input {
         Input::Samples(s) => b.build(s),
@@ -259,22 +449,30 @@ fn go_builds(go: &Path, dir: &Path, c: &Case, effort: usize) -> Vec<(String, Vec
             cmd.args(["buildstream", "-bs", &bs.to_string()]);
         }
     }
-    cmd.args([
-        "-levels",
-        &levels.join(","),
-        "-phrases",
-        "0",
-        "-tables",
-        "0",
-    ])
-    .args([
+    cmd.args(["-levels", &levels.join(",")]).args([
         "-size",
         &c.content.to_string(),
         "-effort",
         &effort.to_string(),
     ]);
-    if let Some(m) = c.memory {
+    let o = c.opts;
+    if let Some(m) = o.memory {
         cmd.args(["-memory", &m.to_string()]);
+    }
+    if let Some(n) = o.phrases {
+        cmd.args(["-phrases", &n.to_string()]);
+    }
+    if let Some(n) = o.tables {
+        cmd.args(["-tables", &n.to_string()]);
+    }
+    if let Some(s) = o.share {
+        cmd.args(["-share", &s.to_string()]);
+    }
+    if let Some(n) = o.phrase_size {
+        cmd.args(["-phrasesize", &n.to_string()]);
+    }
+    if o.any_level {
+        cmd.arg("-anylevel");
     }
     let res = cmd.arg(&out).arg(&input).output().unwrap();
     assert!(
@@ -302,30 +500,36 @@ fn go_helper() -> Option<(PathBuf, PathBuf)> {
     Some((go, dir))
 }
 
-/// Rust builds what Go built for the vector file, but for the builds still pending.
+/// Rust builds what Go built for the vector file.
 #[test]
 fn vectors() {
     let want = String::from_utf8(repo_file(VECTORS)).unwrap();
-    let mut checked = 0;
-    for c in cases() {
-        for effort in EFFORTS {
-            for b in rust_builds(&c, effort) {
-                if pending(b.level, effort) {
-                    continue;
-                }
-                let got = masked(&line(c.name, effort, &b));
-                let key = format!("{} {effort} {} ", c.name, b.level as i32);
-                let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
-                assert_eq!(Some(got), w, "{VECTORS}");
-                checked += 1;
-            }
-        }
-    }
+    let cases = cases();
+    // The cases build at once, as the builds of small samples leave cores idle.
+    let checked: usize = std::thread::scope(|s| {
+        let runs: Vec<_> = cases
+            .iter()
+            .flat_map(|c| c.efforts.iter().map(move |&e| (c, e)))
+            .map(|(c, effort)| {
+                let want = &want;
+                s.spawn(move || {
+                    let builds = rust_builds(c, effort);
+                    for b in &builds {
+                        let got = masked(&line(c.name, effort, b));
+                        let key = format!("{} {effort} {} ", c.name, b.level as i32);
+                        let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
+                        assert_eq!(Some(got), w, "{VECTORS}");
+                    }
+                    builds.len()
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).sum()
+    });
     assert!(checked > 0);
 }
 
-/// Rust builds the dictionaries that Go builds, byte for byte, but for the builds still pending,
-/// which it reports.
+/// Rust builds the dictionaries that Go builds, byte for byte.
 #[test]
 fn go_builds_same() {
     let Some((go, dir)) = go_helper() else {
@@ -334,18 +538,14 @@ fn go_builds_same() {
     };
     let mut fails = String::new();
     for c in cases() {
-        for effort in EFFORTS {
+        for &effort in c.efforts {
             let rust = rust_builds(&c, effort);
             let gos = go_builds(&go, &dir, &c, effort);
             assert_eq!(rust.len(), gos.len());
             for (b, (want, dict)) in rust.iter().zip(&gos) {
                 let got = line(c.name, effort, b);
-                let same = masked(&got) == masked(want) && b.dict.as_bytes() == &dict[..];
-                match (same, pending(b.level, effort)) {
-                    (true, true) => eprintln!("pending, but the same: {got}"),
-                    (false, true) => eprintln!("pending: {got}\n    Go: {want}"),
-                    (false, false) => writeln!(fails, "{got}\n    Go: {want}").unwrap(),
-                    (true, false) => {}
+                if masked(&got) != masked(want) || b.dict.as_bytes() != &dict[..] {
+                    writeln!(fails, "{got}\n    Go: {want}").unwrap();
                 }
             }
         }
@@ -359,12 +559,12 @@ fn go_builds_same() {
 fn write_vectors() {
     let (go, dir) = go_helper().expect("MINLZ_DICTGO");
     let mut out = String::from(
-        "# Go's BuildDicts and BuildStreamDicts of the cases of tests/dict_build.rs, without phrase books and tables,\n\
+        "# Go's BuildDicts and BuildStreamDicts of the cases of tests/dict_build.rs,\n\
          # written by its write_vectors with _helpers/dictgo. Per build: the case, the effort, Go's level, the ID,\n\
          # the size of the dictionary, and the DictBuild fields from Without to TestBytes.\n",
     );
     for c in cases() {
-        for effort in EFFORTS {
+        for &effort in c.efforts {
             for (l, _) in go_builds(&go, &dir, &c, effort) {
                 out.push_str(&l);
                 out.push('\n');
