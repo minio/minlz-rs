@@ -433,6 +433,9 @@ fn rust_encodes_as_go_live() {
                                 .unwrap();
                             let name = format!("corpus {k}, content {cs}, {n} bytes, L{level}");
                             reference_check(d, &b, &src, &name);
+                            let mut out = Vec::new();
+                            d.decode(&mut out, &b).unwrap();
+                            assert!(out == src, "{name}: the block decodes to other bytes");
                             let want = go.encode(d, &src, level);
                             assert!(
                                 b == want,

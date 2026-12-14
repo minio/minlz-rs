@@ -78,7 +78,7 @@ fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
 }
 
 /// Checks that block, which d encoded from src, is of type 0, 1 or 3, no larger than a stored
-/// block, and decodes to src with the reference decoder. Go's `testDictCheck`.
+/// block, and decodes to src, also with the reference decoder. Go's `testDictCheck`.
 fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], name: &str) {
     assert!(
         block.len() <= max_encoded_len(src.len()).unwrap(),
@@ -90,6 +90,11 @@ fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], name: &str) {
         Ok(None) => {}
         Ok(Some(b)) if b.typ == MINLZ_DICT_BLOCK_TYPE => {}
         Ok(Some(b)) => panic!("{name}: block type {}", b.typ),
+        Err(e) => panic!("{name}: {e}"),
+    }
+    let mut out = Vec::new();
+    match d.decode(&mut out, block) {
+        Ok(()) => assert!(out == src, "{name}: the block decodes to other bytes"),
         Err(e) => panic!("{name}: {e}"),
     }
     match decode_block_dict(block, Some(rd)) {
