@@ -41,7 +41,7 @@ mod tests;
 
 #[cfg(fuzzing)]
 pub use fuzz::FuzzSections;
-pub(crate) use phrases::PhraseChains;
+pub(crate) use phrases::{PhraseChains, PhraseTab};
 pub(crate) use tables::DictTables;
 
 /// The largest content a dictionary can have: 128 KiB.

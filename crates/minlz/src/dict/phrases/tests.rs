@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go's `TestDictPhraseChains` (`dict_test.go`).
+//! Go's `TestDictPhraseChains` and `TestDictPhraseTab` (`dict_test.go`).
 
 use super::*;
 use crate::Dict;
@@ -121,4 +121,68 @@ fn phrase_chains() {
         longest_found += usize::from(want.1 > 8);
     }
     assert!(longest_found > 20, "{longest_found} entries over 8 bytes");
+}
+
+/// TestDictPhraseTab: the slot of each hash holds the entry of 6 bytes or more, and as many as
+/// the hash reads, of the lowest number with that hash, and `at` returns it where it is.
+#[test]
+#[cfg_attr(miri, ignore = "slow")]
+fn phrase_tab() {
+    const ALPHA: &[u8] = b"ab-\"0";
+    let mut rng = Rng(3);
+    for count in [40, 3000, 30000] {
+        let ents: Vec<Vec<u8>> = (0..count)
+            .map(|_| {
+                let (a, b) = (rng.intn(4), rng.intn(3) * rng.intn(28));
+                [rng.word(ALPHA, 4), rng.word(ALPHA, a), rng.word(ALPHA, b)].concat()
+            })
+            .collect();
+        let d = dict_of(&ents);
+        let p = d.phrases().unwrap();
+        let mut src = Vec::new();
+        while src.len() < 1 << 15 {
+            let mut e = ents[rng.intn(count)].clone();
+            match rng.intn(3) {
+                0 => {
+                    let n = rng.intn(10);
+                    src.extend(rng.word(ALPHA, n));
+                }
+                1 => {
+                    // All but one byte of an entry.
+                    let i = rng.intn(e.len());
+                    e[i] ^= 1;
+                    src.extend(e);
+                }
+                _ => src.extend(e),
+            }
+        }
+        let mut found = 0;
+        for hash in 4..=8 {
+            for bits in [8, 13] {
+                let (x, h) = (p.key_tab(hash, bits), Hasher::new(hash, bits));
+                // The entry of each slot.
+                let mut slot = vec![None; 1 << bits];
+                for (i, e) in ents.iter().enumerate() {
+                    let k = &mut slot[h.hash(load64(&[&e[..], &[0; 8]].concat(), 0))];
+                    if e.len() >= KEY_MIN.max(hash as usize) && k.is_none() {
+                        *k = Some(i);
+                    }
+                }
+                for pos in 0..=src.len() - 8 {
+                    let k = h.hash(load64(&src, pos));
+                    let want = match slot[k] {
+                        Some(i) if src[pos..].starts_with(&ents[i]) => (i, ents[i].len()),
+                        _ => (0, 0),
+                    };
+                    let got = x.at(&src, pos, load64(&src, pos), x.t[k]);
+                    assert_eq!(
+                        got, want,
+                        "{count} entries, hash {hash}, {bits} bits, position {pos}"
+                    );
+                    found += usize::from(want.1 > 0);
+                }
+            }
+        }
+        assert!(found > 1000, "{count} entries: {found} found");
+    }
 }

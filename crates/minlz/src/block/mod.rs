@@ -662,16 +662,20 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
 }
 
 /// Encodes the block after the content of d in buf at a classic level to dst, which has room for
-/// the block plus 2 + [`ENCODE_SLACK`] bytes, as a block of type 5 at Smallest and Ultra if d has
-/// a phrase book, else of type 3. It returns the size, or 0 if the encoder gives up, and whether
-/// the block has entries. The dictionary levels of Go's `encodeMinLZBlock`.
+/// the block plus 2 + [`ENCODE_SLACK`] bytes, as a block of type 5 if the level takes entries of
+/// the phrase book of d (`Dict::uses_phrases`), else of type 3. It returns the size, or 0 if the
+/// encoder gives up, and whether the block has entries. The dictionary levels of Go's
+/// `encodeMinLZBlock`.
 pub(crate) fn encode_dict_block(
     dst: &mut [u8],
     buf: &[u8],
     d: &Dict,
     level: Level,
 ) -> (usize, bool) {
+    let t5 = d.uses_phrases(level);
     match level {
+        Level::Fastest if t5 => encode_phrase::encode_block5(dst, buf, d),
+        Level::Balanced if t5 => encode_phrase::encode_better5(dst, buf, d),
         Level::SuperFast => (encode_l0::encode_dict(dst, buf, d), false),
         Level::Fastest => (encode_l1::encode_dict(dst, buf, d), false),
         Level::Balanced => (encode_l2::encode_dict(dst, buf, d), false),

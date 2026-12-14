@@ -364,9 +364,16 @@ fn class_tables() {
         sizes.push(2_500_000);
     }
     let mut seen = [false; CLASS_COUNT];
-    for cl in [100, 2 << 10, 100 << 10] {
+    for (cl, book) in [100, 2 << 10, 100 << 10]
+        .into_iter()
+        .flat_map(|c| [(c, false), (c, true)])
+    {
         let content = records(1, cl);
-        let d = new_dict(&content, None);
+        // With a phrase book, Fastest and Balanced take the classes of type 5.
+        let d = match book {
+            false => new_dict(&content, None),
+            true => Dict::with_phrases(&content, None, &[]),
+        };
         for &n in &sizes {
             let src = &recs[..n];
             let buf = [&content[..], src].concat();
@@ -381,8 +388,14 @@ fn class_tables() {
             }
         }
     }
-    // The tables of Smallest with setup C aren't the dictionary's.
-    assert_eq!(seen, [true, true, true, true, true, true, false]);
+    // The tables of Smallest with setup C aren't the dictionary's. Type 5 at Fastest and
+    // Balanced takes its largest classes for blocks over 2 MiB.
+    let mut want = [true; CLASS_COUNT];
+    want[BEST] = false;
+    if SLOW {
+        (want[BLOCK5_GO], want[BETTER5_GO]) = (false, false);
+    }
+    assert_eq!(seen, want);
 }
 
 /// Checks that the tables of setup F in the pools of d are as the masters, and the heads of the

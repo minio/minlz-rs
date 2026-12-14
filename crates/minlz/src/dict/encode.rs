@@ -116,6 +116,7 @@ pub(crate) fn setup_for(level: Level, n: usize) -> Setup {
 /// A size class of the tables of blocks with setup B, for blocks of up to 1, 4, 16 and 64 KiB.
 /// The levels have the tables and parameters of Go's assembly encoders of those classes, with
 /// 32 bit entries: positions in the buffer of the content and the block.
+#[derive(Clone, Copy)]
 pub(crate) struct BClass {
     /// The bits of the table, or of the long and the short table of the Balanced levels.
     pub(crate) bits: [u8; 2],
@@ -131,7 +132,7 @@ pub(crate) const B_SUPER_FAST: usize = 0;
 pub(crate) const B_FASTEST: usize = 1;
 pub(crate) const B_BALANCED: usize = 2;
 
-const fn bc(bits: [u8; 2], hash: u8, skip_log: u8, inc: u8) -> BClass {
+pub(crate) const fn bc(bits: [u8; 2], hash: u8, skip_log: u8, inc: u8) -> BClass {
     BClass {
         bits,
         hash,
@@ -295,7 +296,11 @@ pub(crate) const BLOCK_GO: usize = 3;
 pub(crate) const BETTER_GO_64K: usize = 4;
 pub(crate) const BETTER_GO: usize = 5;
 pub(crate) const BEST: usize = 6;
-const CLASS_COUNT: usize = 7;
+/// The encoders of blocks of type 5 at Fastest and Balanced with setup A: 4 classes each, for
+/// content and block of up to 8M, 2M, 512K and 64K.
+pub(crate) const BLOCK5_GO: usize = 7;
+pub(crate) const BETTER5_GO: usize = BLOCK5_GO + 4;
+const CLASS_COUNT: usize = BETTER5_GO + 4;
 
 /// The type of the entries of the tables of a class. [`Kind::U64`] entries hold the position in
 /// the low 32 bits, and the previous one in the high.
@@ -345,6 +350,16 @@ const CLASSES: [Class; CLASS_COUNT] = [
         replay_max: block::BEST_REHASH_MAX,
         ..class(Kind::U64, [(20, 8), (18, 4)])
     },
+    // The type 5 encoders have the tables of Go's assembly encoders without a dictionary, in 32
+    // bit entries.
+    class(Kind::U32, [(15, 6), (0, 0)]),
+    class(Kind::U32, [(15, 6), (0, 0)]),
+    class(Kind::U32, [(14, 6), (0, 0)]),
+    class(Kind::U32, [(13, 6), (0, 0)]),
+    class(Kind::U32, [(17, 7), (14, 4)]),
+    class(Kind::U32, [(17, 7), (14, 4)]),
+    class(Kind::U32, [(16, 7), (13, 4)]),
+    class(Kind::U32, [(15, 6), (12, 4)]),
 ];
 
 /// The hash tables of a size class, as typed tables of an encoder. Go's `dictWork`.
@@ -433,6 +448,12 @@ impl Work {
     ) -> (&mut [u16; L], &mut [u16; S]) {
         let [l, s] = &mut self.u16;
         (arr(l), arr(s))
+    }
+
+    /// The tables of a class of 32 bit entries; the second is empty for a class with one table.
+    pub(crate) fn u32s(&mut self) -> (&mut [u32], &mut [u32]) {
+        let [l, s] = &mut self.u32;
+        (l, s)
     }
 
     pub(crate) fn u32x2<const L: usize, const S: usize>(
