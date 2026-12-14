@@ -24,15 +24,18 @@
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::block::format::{get_uvarint, put_uvarint};
 use crate::block::{self, Level, MAX_BLOCK_SIZE};
 use crate::{Error, xxh3};
 
 mod build;
+mod tables;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use tables::DictTables;
 
 /// The largest content a dictionary can have: 128 KiB.
 pub const MAX_DICT_CONTENT_SIZE: usize = 128 << 10;
@@ -64,7 +67,6 @@ const FLAG_COMMENT: u8 = 1 << 3;
 
 /// Block types of blocks that use a dictionary (`SPEC_DICT.md` 2).
 pub(crate) const SIMD_DICT_BLOCK_TYPE: u8 = 2;
-#[allow(dead_code)] // The encoders write it.
 pub(crate) const MINLZ_DICT_BLOCK_TYPE: u8 = 3;
 pub(crate) const SIMD_PHRASE_BLOCK_TYPE: u8 = 4;
 pub(crate) const MINLZ_PHRASE_BLOCK_TYPE: u8 = 5;
@@ -88,8 +90,8 @@ struct Inner {
     content: Padded,
     /// The repeat offset that blocks start with, at least 1.
     repeat: usize,
-    /// The dictionary tables after their size, if any.
-    tables: Option<Box<[u8]>>,
+    /// The dictionary tables, if any.
+    tables: Option<DictTables>,
     phrases: Option<Phrases>,
 }
 
@@ -120,7 +122,7 @@ pub(crate) struct Phrases {
     count: usize,
 }
 
-#[allow(dead_code)] // The encoders and decoders of types 4 and 5 read it.
+#[allow(dead_code)] // The encoders of types 4 and 5 read count, the tests entry.
 impl Phrases {
     /// The number of entries.
     pub(crate) fn count(&self) -> usize {
@@ -167,7 +169,6 @@ pub struct DictInfo {
 }
 
 /// A block that uses a dictionary, from [`Dict::block_header`].
-#[allow(dead_code)] // The decoders of types 2-5 read it.
 pub(crate) struct DictBlock<'a> {
     /// The block type, 2-5.
     pub(crate) typ: u8,
@@ -300,12 +301,7 @@ impl Dict {
         // offset 1.
         let repeat_position =
             (d.stored[ID_SIZE] & FLAG_REPEAT != 0).then(|| d.content.len - d.repeat);
-        let mut tables = [0; 5];
-        if let Some(t) = d.tables.as_deref() {
-            for (n, &c) in tables.iter_mut().zip(t) {
-                *n = c as usize;
-            }
-        }
+        let tables = d.tables.as_ref().map_or([0; 5], DictTables::counts);
         DictInfo {
             content_size: d.content.len,
             repeat_position,
@@ -359,6 +355,9 @@ impl Dict {
             Some(b) if b.typ == MINLZ_DICT_BLOCK_TYPE || b.typ == MINLZ_PHRASE_BLOCK_TYPE => {
                 block::decode_dict_at(dst, start, self, &b)
             }
+            Some(b) if b.typ == SIMD_DICT_BLOCK_TYPE || b.typ == SIMD_PHRASE_BLOCK_TYPE => {
+                block::simd::decode_dict_at(dst, start, self, &b)
+            }
             Some(_) => {
                 dst.truncate(start);
                 Err(Error::Unsupported)
@@ -407,28 +406,38 @@ impl Dict {
     }
 
     /// The content, with [`PAD`] zero bytes after it.
-    #[allow(dead_code)] // The encoders and decoders of types 2-5 read it.
     pub(crate) fn content(&self) -> &Padded {
         &self.inner.content
     }
 
     /// The repeat offset that blocks start with, at least 1.
-    #[allow(dead_code)] // The encoders and decoders of types 2-5 read it.
     pub(crate) fn repeat(&self) -> usize {
         self.inner.repeat
     }
 
-    /// The dictionary tables after their size, if any.
-    #[allow(dead_code)] // The SIMD encoders and decoders read it.
-    pub(crate) fn tables(&self) -> Option<&[u8]> {
-        self.inner.tables.as_deref()
+    /// The dictionary tables, if any.
+    pub(crate) fn tables(&self) -> Option<&DictTables> {
+        self.inner.tables.as_ref()
     }
 
-    #[allow(dead_code)] // The encoders and decoders of types 4 and 5 read it.
     pub(crate) fn phrases(&self) -> Option<&Phrases> {
         self.inner.phrases.as_ref()
     }
+
+    /// Returns a tag that tells this dictionary from others without keeping it alive.
+    pub(crate) fn tag(&self) -> DictTag {
+        DictTag(Arc::downgrade(&self.inner))
+    }
+
+    /// Reports whether t is the tag of this dictionary, not merely of one with the same ID.
+    pub(crate) fn is(&self, t: &DictTag) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.inner), t.0.as_ptr())
+    }
 }
+
+/// Tells a dictionary from others (see [`Dict::tag`]). The weak reference keeps the address of
+/// the dictionary from being reused while the tag lives, but not its sections.
+pub(crate) struct DictTag(Weak<Inner>);
 
 fn corrupt() -> Error {
     Error::Corrupt("invalid dictionary")
@@ -486,6 +495,7 @@ fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
         Some(p) => content.len - p,
         None => 1,
     };
+    let tables = tables.map(DictTables::parse).transpose()?;
     let phrases = phrases.map(parse_phrases).transpose()?;
     let comment = match comment {
         Some(c) => {
@@ -501,7 +511,6 @@ fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
             .concat()
             .into_boxed_slice()
     });
-    let tables = tables.map(Box::from);
     let d = Inner {
         id,
         bare,

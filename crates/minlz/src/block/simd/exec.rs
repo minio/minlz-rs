@@ -59,6 +59,11 @@
 //! The loops set the flag for a match longer than [`MAX_LEN`] at an offset below `MAX_LEN`
 //! (after clamping, and raising for the no-overlap flag), which `SPEC_SIMD.md` 4.3 forbids;
 //! they still run such a match, within the rules above.
+//!
+//! In blocks with a dictionary (`SPEC_DICT.md` 2.1), positions count from the start of the
+//! content, which dst holds before the output, so the loops above run them unchanged. Only
+//! [`exec_ent`] runs entries and the content in place, outside dst; it also sets the flag for a
+//! match at position 0, as [`exec_exact`] does, and for an operation that ends past dst.
 
 use super::decode::Chunk;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -66,7 +71,8 @@ use super::exec_avx2::{
     exec_avx2, exec_delta_avx2, exec_flat_avx2, exec_flat_delta_avx2, ll_stats_avx2,
     off_stats_avx2, tok_stats_avx2,
 };
-use super::{MAX_LEN, OFF_TAB};
+use super::{MAX_LEN, MAX_LONG, OFF_TAB, SLACK};
+use crate::dict::Phrases;
 #[cfg(any(test, fuzzing))]
 use crate::pivco::kernel::Tier as PivcoTier;
 
@@ -947,12 +953,200 @@ pub(super) fn exec_exact(
                 st[3] = 1;
             }
         }
+        // A match at position 0, which blocks without content can have, is invalid
+        // (SPEC_DICT.md 2.1).
+        if r == 0 && ml > 0 {
+            st[3] = 1;
+        }
         if r >= ml {
             dst.copy_within(d - r..d - r + ml, d);
         } else {
             for j in 0..ml {
                 dst[d + j] = dst[d - r + j];
             }
+        }
+        d += ml;
+    }
+    st[..3].copy_from_slice(&[d, l, last]);
+}
+
+/// The output of a block (Go `simdWin`): position p is `dst[p - o]`. With the content in place,
+/// o is its size, and the positions before o are in cont. Otherwise cont is empty and o 0.
+struct Win<'a> {
+    dst: &'a mut [u8],
+    cont: &'a [u8],
+    o: usize,
+}
+
+impl Win<'_> {
+    /// Returns the byte at position p.
+    fn at(&self, p: usize) -> u8 {
+        if p < self.o {
+            self.cont[p]
+        } else {
+            self.dst[p - self.o]
+        }
+    }
+
+    /// Returns the 32 bytes from position p, which must be at least 32 bytes before the end of
+    /// dst.
+    fn load(&self, p: usize) -> [u8; 32] {
+        if p >= self.o {
+            return load256(self.dst, p - self.o);
+        }
+        if p + 32 <= self.o {
+            return load256(self.cont, p);
+        }
+        let mut v = [0u8; 32];
+        let n = self.o - p;
+        v[..n].copy_from_slice(&self.cont[p..]);
+        v[n..].copy_from_slice(&self.dst[..32 - n]);
+        v
+    }
+
+    /// Adds the delta references of literals at d to lv, for repeat offset r above 0.
+    fn delta_ref(&self, lv: &mut [u8; 32], d: usize, r: usize) {
+        if r >= 32 {
+            for (v, x) in lv.iter_mut().zip(self.load(d - r)) {
+                *v = v.wrapping_add(x);
+            }
+            return;
+        }
+        let mut k = 0;
+        for v in lv.iter_mut() {
+            *v = v.wrapping_add(self.at(d - r + k));
+            k += 1;
+            if k == r {
+                k = 0;
+            }
+        }
+    }
+}
+
+/// Runs the operations of c in a block of type 4, with the entries of book (`SPEC_DICT.md` 2.4),
+/// or in a block whose content cont stays in place: dst then holds the output from position
+/// `cont.len()` on (Go `simdExecEnt`). Otherwise cont is empty, and dst holds all positions.
+///
+/// The lengths of entries are only known as they run, so it flags an operation that would end
+/// past dst. Operations that start far enough from the end copy 32 bytes at a time, and entries
+/// 64, from `book.book()`, which has 64 readable bytes after each entry; the others copy exactly.
+/// It writes nothing past dst, and nothing before the position.
+///
+/// Without content, operations without output can start at position 0, and the 64-byte stores
+/// of an empty entry overwrite position 0. Those at position 0 need no 0 there: their delta
+/// references (r = 0) are 0, and a match there is an error.
+pub(super) fn exec_ent(
+    dst: &mut [u8],
+    cont: &[u8],
+    lits: &[u8],
+    c: &Chunk,
+    book: Option<&Phrases>,
+    st: &mut [usize; 4],
+) {
+    let o = cont.len();
+    let end = o + dst.len();
+    let w = Win { dst, cont, o };
+    let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
+    let (mut li, mut oi, mut gi, mut pos) = (0, 0, 0, 0);
+    for &t in &c.tok[..c.n_tok] {
+        // Literals and a match of up to MAX_LONG bytes each, rounded up to 32.
+        let fast = d + 2 * MAX_LONG + SLACK <= end;
+        let mut ll = 0;
+        if t & 2 != 0 {
+            ll = c.ll[li] as usize;
+            li += 1;
+            if ll > MAX_LEN {
+                ll += c.esc[gi] as usize;
+                gi += 1;
+            }
+        }
+        let r = if c.flat {
+            last.max(MAX_LEN).min(d)
+        } else {
+            last.min(d)
+        };
+        if fast {
+            let mut lv = load256(lits, l);
+            if c.delta && r > 0 {
+                w.delta_ref(&mut lv, d, r);
+            }
+            store256(w.dst, d - o, lv);
+            for j in (32..ll).step_by(32) {
+                store256(w.dst, d - o + j, load256(lits, l + j));
+            }
+        } else {
+            if d + ll > end {
+                st[3] = 1;
+                break;
+            }
+            w.dst[d - o..d - o + ll].copy_from_slice(&lits[l..l + ll]);
+            if c.delta && r > 0 {
+                for j in 0..ll.min(MAX_LEN) {
+                    let x = w.at(d - r + j % r);
+                    w.dst[d - o + j] = w.dst[d - o + j].wrapping_add(x);
+                }
+            }
+        }
+        d += ll;
+        l += ll;
+        let mut ml = (t >> 2) as usize;
+        if ml > MAX_LEN + 1 {
+            // An entry: the raw bits of its number, and no offset or escape. The repeat offset
+            // stays.
+            let book = book.expect("only the stats of type 4 blocks pass entry tokens");
+            let nb = ml - 34;
+            let e = book.dir()[(1 << nb) - 1 + raw_bits(c.raw, pos, nb)] as usize;
+            pos += nb;
+            let (from, m, buf) = (e & 0xffffff, e >> 24, book.book());
+            if fast {
+                store256(w.dst, d - o, load256(buf, from));
+                store256(w.dst, d - o + 32, load256(buf, from + 32));
+            } else {
+                if d + m > end {
+                    st[3] = 1;
+                    break;
+                }
+                w.dst[d - o..d - o + m].copy_from_slice(&buf[from..from + m]);
+            }
+            d += m;
+            continue;
+        }
+        if t & 1 == 0 {
+            let ot = OFF_TAB[c.offc[oi] as usize];
+            oi += 1;
+            let nb = (ot >> 24) as usize;
+            last = (ot & 0xffffff) as usize + raw_bits(c.raw, pos, nb);
+            pos += nb;
+        }
+        let r = if c.flat {
+            last.max(ml.min(MAX_LEN)).min(d)
+        } else {
+            last.min(d)
+        };
+        if ml > MAX_LEN {
+            ml += c.esc[gi] as usize;
+            gi += 1;
+            if r < MAX_LEN {
+                st[3] = 1;
+            }
+        }
+        if r == 0 && ml > 0 {
+            st[3] = 1;
+        }
+        if fast && r >= ml.min(MAX_LEN) {
+            for j in (0..ml).step_by(32) {
+                let v = w.load(d - r + j);
+                store256(w.dst, d - o + j, v);
+            }
+        } else if d + ml > end {
+            st[3] = 1;
+        } else {
+            for j in 0..ml {
+                w.dst[d - o + j] = w.at(d - r + j);
+            }
+        }
+        if st[3] != 0 {
+            break;
         }
         d += ml;
     }

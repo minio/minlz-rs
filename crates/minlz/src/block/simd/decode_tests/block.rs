@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::Error;
 use crate::block::format::get_uvarint;
-use crate::block::simd::decode::{Decoder, Tables, ll_stats, off_stats, tok_stats};
+use crate::block::simd::decode::{Ctx, Decoder, Tables, ll_stats, off_stats, tok_stats};
 use crate::block::simd::exec::{Tier, simd_tiers};
 use crate::block::simd::{MAX_CHUNK, MAX_CHUNKS, MAX_LIT_BLOCKS, OFF_TAB, PAD, rvarint};
 use crate::guard::Buffer;
@@ -124,7 +124,7 @@ fn simd_offset_bits_example() {
     assert_eq!(e.chunks[0].vals[OFFC], [33, 24], "offset symbols");
     assert_eq!(e.chunks[0].vals[4], [0x0e], "offset bits");
     // Reading the first bit as the most significant would give offsets 75 and 34.
-    let msb = test_run(&[op(80, 4, 75), op(0, 4, 34)], &lits, 2, 0);
+    let msb = test_run(None, &[op(80, 4, 75), op(0, 4, 34)], &lits, 2, 0);
     assert_ne!(
         want[..88],
         msb,
@@ -490,7 +490,7 @@ fn chunk0(e: &mut TestEnc, k: usize) -> &mut TestStream {
 }
 
 /// Codes stream k of the first chunk with lens, in an entry of mode and table.
-fn recode(
+pub(super) fn recode(
     b: &mut TestBuilder,
     e: &mut TestEnc,
     k: usize,
@@ -2024,7 +2024,7 @@ fn test_lit_decode(tier: Tier, block: &[u8]) -> Result<Vec<u8>, Error> {
     s.tier = tier;
     s.lits.buf = (0..size + PAD).map(|i| i as u8 | 0x80).collect();
     let mut dst = vec![0xfe; size + 64];
-    let ok = s.decode(&mut dst[..size], body, false);
+    let ok = s.decode(&mut dst[..size], body, false, &Ctx::NONE);
     assert!(dst[size..].iter().all(|&v| v == 0xfe), "wrote past dst");
     ok.map(|()| dst[..size].to_vec()).ok_or(Error::Corrupt(""))
 }
@@ -2190,7 +2190,7 @@ fn simd_chunk_lits() {
         let (_, n) = rvarint(body).unwrap();
         let sec = body[..body.len() - n].to_vec();
         let mut s = Decoder::new();
-        let mut r = s.literals(&sec, lits.len()).expect("literal section");
+        let mut r = s.literals(&sec, lits.len(), None).expect("literal section");
         s.lits
             .fill(&mut s.t, &mut r, 0, lits.len(), lits.len())
             .expect("no literals");
@@ -2265,7 +2265,7 @@ fn simd_lit_fill() {
     let mut s = Decoder::new();
     s.lits.buf = vec![0xa5; lits.len() + PAD];
     let sec = &body[..body.len() - n];
-    let mut r = s.literals(sec, lits.len()).expect("literal section");
+    let mut r = s.literals(sec, lits.len(), None).expect("literal section");
     let mut l = 0;
     while !r.recs.is_empty() {
         let need = rng.intn(6000);

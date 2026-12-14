@@ -28,7 +28,7 @@ use minlz::{Dict, Level};
 mod unzip;
 
 /// Block types the Rust decoders don't decode yet. The dictionary decoders remove theirs.
-const DECODE_PENDING: &[u8] = &[2, 4];
+const DECODE_PENDING: &[u8] = &[];
 
 /// Go levels at which the Rust dictionary encoders write Go's blocks byte for byte. The encoders
 /// add theirs.

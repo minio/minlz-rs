@@ -16,15 +16,19 @@
 //! independently of the encoder, and the decoder tests (`block.rs`, `exec.rs`, `fuzz.rs`).
 
 mod block;
+mod dict;
 mod exec;
 mod fuzz;
+
+use std::rc::Rc;
 
 use super::decode::{decode_simd, decode_simd_hash};
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
-    LL, MAX_CHUNK, MAX_LEN, MIN_SAVING, OFFC, STORED, TOK, simd_header,
+    LL, MAX_CHUNK, MAX_LEN, MIN_SAVING, OFFC, STORED, TOK, TOK4_LAYOUT, simd_header,
 };
 use crate::block::format::put_uvarint;
+use crate::dict::{SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 use crate::pivco;
 
 /// SplitMix64. Go's tests use math/rand; the exact values don't matter.
@@ -60,25 +64,71 @@ impl Rng {
 }
 
 /// Copies ll literals, then ml bytes from offset off back. off 0 repeats the offset.
+/// With ent, it copies entry ent-1 of a phrase book instead of a match, in a block of type 4
+/// (SPEC_DICT.md 2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct TestOp {
     pub(super) ll: usize,
     pub(super) ml: usize,
     pub(super) off: usize,
+    pub(super) ent: usize,
 }
 
 pub(super) const fn op(ll: usize, ml: usize, off: usize) -> TestOp {
-    TestOp { ll, ml, off }
+    TestOp {
+        ll,
+        ml,
+        off,
+        ent: 0,
+    }
 }
 
-/// Executes ops as specified, and appends the literals left. The operations are in chunks of
-/// chunk, and chunk i has the no-overlap flag if bit i%64 of flat is set.
-pub(super) fn test_run(ops: &[TestOp], lits: &[u8], chunk: usize, flat: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut l, mut last) = (0, 1);
+/// An operation of ll literals and entry ent-1.
+pub(super) const fn ent(ll: usize, ent: usize) -> TestOp {
+    TestOp {
+        ll,
+        ml: 0,
+        off: 0,
+        ent,
+    }
+}
+
+/// What blocks with a dictionary (SPEC_DICT.md 2) decode with: the content before the output, the
+/// initial repeat offset, the entries of the phrase book, and the dictionary tables of each
+/// stream (Go `simdTestDict`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct TestDict {
+    pub(super) content: Vec<u8>,
+    pub(super) rep: usize,
+    pub(super) entries: Vec<Vec<u8>>,
+    pub(super) tabs: [Vec<pivco::Table>; LITS + 1],
+}
+
+/// Executes ops as specified after the content of dict, if any, and appends the literals left.
+/// The operations are in chunks of chunk, and chunk i has the no-overlap flag if bit i%64 of
+/// flat is set.
+pub(super) fn test_run(
+    dict: Option<&TestDict>,
+    ops: &[TestOp],
+    lits: &[u8],
+    chunk: usize,
+    flat: u64,
+) -> Vec<u8> {
+    let (mut out, mut last, entries) = match dict {
+        Some(d) => (d.content.clone(), d.rep, &d.entries[..]),
+        None => (Vec::new(), 1, &[][..]),
+    };
+    let base = out.len();
+    let mut l = 0;
     for (i, o) in ops.iter().enumerate() {
         out.extend_from_slice(&lits[l..l + o.ll]);
         l += o.ll;
+        if o.ent > 0 {
+            if let Some(e) = entries.get(o.ent - 1) {
+                out.extend_from_slice(e);
+            }
+            continue;
+        }
         if o.off != 0 {
             last = o.off;
         }
@@ -92,7 +142,7 @@ pub(super) fn test_run(ops: &[TestOp], lits: &[u8], chunk: usize, flat: u64) -> 
         }
     }
     out.extend_from_slice(&lits[l..]);
-    out
+    out.split_off(base)
 }
 
 /// Appends the reverse varint of v to b.
@@ -204,15 +254,21 @@ pub(super) struct TestBlock {
     pub(super) flat: u64,
     /// Literals per literal block.
     pub(super) lit_block: usize,
-    /// Entry modes, cycled.
+    /// Entry modes, cycled. With dict, they include the modes that select its tables.
     pub(super) modes: Vec<usize>,
     pub(super) lit_modes: Vec<usize>,
+    pub(super) dict: Option<Rc<TestDict>>,
+    /// The block type, if not 1, or 2 with dict.
+    pub(super) typ: u64,
 }
 
 #[derive(Default)]
 pub(super) struct TestBuilder {
     enc: pivco::Encoder,
     cur: [Option<pivco::Table>; LITS + 1],
+    dict: Option<Rc<TestDict>>,
+    /// Tokens have the range of blocks of type 4 (SPEC_DICT.md 2.4).
+    tok4: bool,
 }
 
 impl TestBuilder {
@@ -240,12 +296,24 @@ impl TestBuilder {
     }
 
     /// Codes the values of stream k with mode, or stores them if that isn't possible.
+    /// Modes of dictionary tables (SPEC_DICT.md 2.3) take the table of the block's dictionary,
+    /// if it has it.
     pub(super) fn stream(&mut self, k: usize, mode: usize, v: &[u8]) -> TestStream {
         let mut s = TestStream {
             mode,
             ..Default::default()
         };
-        if v.is_empty() || mode == STORED || mode == DELTA_LENS && k != LITS {
+        let di = (mode + 1).checked_sub(5 + usize::from(k == LITS));
+        if let (Some(d), Some(di)) = (self.dict.clone(), di)
+            && let Some(t) = d.tabs[k].get(di)
+            && !v.is_empty()
+            && v.len() <= pivco::MAX_BLOCK_SIZE
+            && let Ok(data) = self.code(k, v, t)
+        {
+            s.data = data;
+            return s;
+        }
+        if v.is_empty() || mode == STORED || mode == DELTA_LENS && k != LITS || mode > DELTA_LENS {
             (s.mode, s.data) = (STORED, v.to_vec());
             return s;
         }
@@ -257,7 +325,12 @@ impl TestBuilder {
             return s;
         }
         let mut lens = [0u8; 256];
-        if mode == CLASS_LENS || mode == DELTA_LENS {
+        let tok4 = self.tok4 && k == TOK;
+        if mode == CLASS_LENS && tok4 {
+            let cl;
+            (cl, lens) = test_tok4_class_lens();
+            s.table = test_nibbles(&cl);
+        } else if mode == CLASS_LENS || mode == DELTA_LENS {
             let cl;
             (cl, lens) = test_class_lens(k, mode);
             s.table = test_nibbles(&cl);
@@ -268,7 +341,8 @@ impl TestBuilder {
                 h[c as usize] += 1;
             }
             assert!(pivco::build_lengths(&h, &mut lens), "no values");
-            s.table = test_nibbles(&lens[..2 * CODE_BYTES[k]]);
+            let n = if tok4 { 200 } else { 2 * CODE_BYTES[k] };
+            s.table = test_nibbles(&lens[..n]);
         }
         let mut t = pivco::Table::default();
         t.set_lengths(&lens).unwrap();
@@ -285,7 +359,7 @@ impl TestBuilder {
         } else {
             tb.chunk
         };
-        let out = test_run(&tb.ops, &tb.lits, chunk, tb.flat);
+        let out = test_run(tb.dict.as_deref(), &tb.ops, &tb.lits, chunk, tb.flat);
         let lit_block = if tb.lit_block == 0 {
             pivco::MAX_BLOCK_SIZE
         } else {
@@ -299,14 +373,27 @@ impl TestBuilder {
             }
         };
         let (modes, lit_modes) = (or_stored(&tb.modes), or_stored(&tb.lit_modes));
+        let (mut typ, mut last, full) = match &tb.dict {
+            Some(d) => (
+                SIMD_DICT_BLOCK_TYPE as u64,
+                d.rep,
+                [&d.content[..], &out].concat(),
+            ),
+            None => (BLOCK_TYPE, 1, out.clone()),
+        };
+        if tb.typ != 0 {
+            typ = tb.typ;
+        }
+        (self.dict, self.tok4) = (tb.dict.clone(), typ == SIMD_PHRASE_BLOCK_TYPE as u64);
         let mut e = TestEnc {
-            typ: BLOCK_TYPE,
+            typ,
             size: out.len(),
             flags: tb.limit as u8,
             stored: tb.lits.clone(),
             ..Default::default()
         };
-        let (mut p, mut l, mut last) = (0, 0, 1);
+        // Positions count from the start of the content.
+        let (mut p, mut l) = (full.len() - out.len(), 0);
         for (i, o) in tb.ops.iter().enumerate() {
             let ci = i / chunk;
             if tb.delta >> (ci & 63) & 1 != 0 {
@@ -317,15 +404,21 @@ impl TestBuilder {
                 };
                 for j in 0..o.ll.min(32) {
                     if r > 0 {
-                        e.stored[l + j] = e.stored[l + j].wrapping_sub(out[p - r + j % r]);
+                        e.stored[l + j] = e.stored[l + j].wrapping_sub(full[p - r + j % r]);
                     }
                 }
             }
-            p += o.ll + o.ml;
+            p += o.ll;
             l += o.ll;
+            if o.ent > 0 {
+                let d = tb.dict.as_ref().expect("entries need a dictionary");
+                p += d.entries.get(o.ent - 1).map_or(0, Vec::len);
+                continue;
+            }
             if o.off != 0 {
                 last = o.off;
             }
+            p += o.ml;
         }
         for i in (0..e.stored.len()).step_by(lit_block) {
             let v = e.stored[i..(i + lit_block).min(e.stored.len())].to_vec();
@@ -381,6 +474,63 @@ pub(super) fn test_class_lens(k: usize, mode: usize) -> (Vec<u8>, [u8; 256]) {
     (cl, lens)
 }
 
+/// Returns token class lengths of blocks of type 4 (SPEC_DICT.md 2.4) that give every token a
+/// code, but entry tokens with bit 0 set, which can't have one.
+pub(super) fn test_tok4_class_lens() -> (Vec<u8>, [u8; 256]) {
+    // 18 groups of 4 or 5 bits.
+    let mut cl = vec![4; 14];
+    cl.extend_from_slice(&[5, 5, 5, 5, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 1, 0]);
+    let lens = TestDictTab {
+        mode: CLASS_LENS,
+        l: cl.clone(),
+    }
+    .lens(TOK);
+    (cl, lens)
+}
+
+/// A dictionary table (SPEC_DICT.md 1.3): its mode, and its code or class lengths (Go
+/// `testDictTab`).
+#[derive(Clone, Debug)]
+pub(super) struct TestDictTab {
+    pub(super) mode: usize,
+    pub(super) l: Vec<u8>,
+}
+
+impl TestDictTab {
+    /// Returns the code lengths of the table, a table of stream k. Token tables have the layout
+    /// of type 4 blocks (2.4).
+    pub(super) fn lens(&self, k: usize) -> [u8; 256] {
+        let mut lens = [0u8; 256];
+        if self.mode == CODE_LENS {
+            lens[..self.l.len()].copy_from_slice(&self.l);
+        } else if k == TOK {
+            let lay = &TOK4_LAYOUT;
+            for (v, len) in lens[..200].iter_mut().enumerate() {
+                let ml = v >> 2;
+                let flags = if ml > 33 {
+                    26
+                } else if ml > 31 {
+                    22
+                } else {
+                    18
+                };
+                let (g, f) = (self.l[lay.class[ml] as usize], self.l[flags + (v & 3)]);
+                if g != 0 && f != 0 {
+                    *len = g + lay.inlen[ml] + f;
+                }
+            }
+        } else {
+            let lay = &LAYOUTS[if self.mode == DELTA_LENS { DELTA } else { k }];
+            for (v, &c) in lay.class.iter().enumerate() {
+                if c != 0xff && self.l[c as usize] != 0 {
+                    lens[v] = self.l[c as usize] + lay.inlen[v];
+                }
+            }
+        }
+        lens
+    }
+}
+
 /// Returns the offset symbol of off, its raw bits and their number.
 pub(super) fn test_offset(off: usize) -> (u8, u64, usize) {
     if off < 16 {
@@ -415,23 +565,33 @@ pub(super) fn test_values(ops: &[TestOp]) -> [Vec<u8>; 5] {
             }
             s[LL].push(ll as u8);
         }
-        if ml > MAX_LEN {
-            s[ESC].push((ml - MAX_LEN - 1) as u8);
-            ml = MAX_LEN + 1;
-        }
-        t |= (ml << 2) as u8;
-        if o.off == 0 {
-            t |= 1;
+        let (mut raw, mut n) = (0, 0);
+        if o.ent > 0 {
+            // Entry code 34+n: the entry number is 2^n-1 plus n raw bits, with no offset symbol
+            // or escape.
+            n = o.ent.ilog2() as usize;
+            raw = (o.ent - (1 << n)) as u64;
+            t |= ((34 + n) << 2) as u8;
         } else {
-            let (sym, raw, n) = test_offset(o.off);
-            s[OFFC].push(sym);
-            acc |= raw << nacc;
-            nacc += n;
-            while nacc >= 8 {
-                s[4].push(acc as u8);
-                acc >>= 8;
-                nacc -= 8;
+            if ml > MAX_LEN {
+                s[ESC].push((ml - MAX_LEN - 1) as u8);
+                ml = MAX_LEN + 1;
             }
+            t |= (ml << 2) as u8;
+            if o.off == 0 {
+                t |= 1;
+            } else {
+                let sym;
+                (sym, raw, n) = test_offset(o.off);
+                s[OFFC].push(sym);
+            }
+        }
+        acc |= raw << nacc;
+        nacc += n;
+        while nacc >= 8 {
+            s[4].push(acc as u8);
+            acc >>= 8;
+            nacc -= 8;
         }
         s[TOK].push(t);
     }

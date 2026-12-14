@@ -12,19 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The SIMD block decoder, port of Go's `decode-simd.go` from `simdDecoder` on.
+//! The SIMD block decoder, port of Go's `decode-simd.go` from `simdDecoder` on, with the blocks
+//! of types 2 and 4 that use a dictionary (`SPEC_DICT.md` 2).
 //! The operation loops are in [`super::exec`].
 
 use core::cell::Cell;
 
-use super::exec::{Tier, exec_exact, load64};
+use super::exec::{Tier, exec_ent, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
-    rvarint,
+    TOK4_LAYOUT, rvarint, simd_header_of,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
+use crate::dict::{Dict, DictBlock, DictTables, DictTag, Phrases, SIMD_PHRASE_BLOCK_TYPE};
 use crate::pivco;
 use crate::xxh3::Hasher;
 
@@ -34,6 +36,38 @@ pub(super) struct Tables {
     pv: pivco::Decoder,
     pub(super) tab: [pivco::Table; LITS + 1],
     have: [bool; LITS + 1],
+    /// Token tables of the block have the range of blocks of type 4 (`SPEC_DICT.md` 2.4).
+    pub(super) tok4: bool,
+}
+
+/// What a block decodes with besides itself (Go's `dict`, `ent` and `cont` of `simdDecoder`):
+/// the dictionary of a block of type 2 or 4 (`SPEC_DICT.md` 2.1).
+#[derive(Clone, Copy)]
+pub(super) struct Ctx<'a> {
+    /// The block uses a dictionary, which relaxes the rules of its first operation and of its
+    /// literal section.
+    pub(super) dict: bool,
+    /// The size of the content: the position of the first byte of the output.
+    pub(super) base: usize,
+    /// The repeat offset the block starts with.
+    pub(super) rep: usize,
+    /// The content if it stays in place, so dst holds only the output; empty otherwise.
+    pub(super) cont: &'a [u8],
+    pub(super) tabs: Option<&'a DictTables>,
+    /// The phrase book of a block of type 4.
+    pub(super) book: Option<&'a Phrases>,
+}
+
+impl Ctx<'static> {
+    /// A block of type 1.
+    pub(super) const NONE: Self = Ctx {
+        dict: false,
+        base: 0,
+        rep: 1,
+        cont: &[],
+        tabs: None,
+        book: None,
+    };
 }
 
 /// The literals of a block decoded so far, `buf[..n]`. `buf` holds every literal of the block
@@ -100,10 +134,33 @@ pub(super) struct Reader<'a> {
     body: &'a [u8],
     pub(super) pos: usize,
     pub(super) end: usize,
+    /// The dictionary tables that entries may select (`SPEC_DICT.md` 2.3).
+    tabs: Option<&'a DictTables>,
 }
 
 thread_local! {
     static DECODERS: Cell<Option<Box<Decoder>>> = const { Cell::new(None) };
+    static SCRATCH: Cell<Scratch> = const {
+        Cell::new(Scratch {
+            buf: Vec::new(),
+            dict: None,
+        })
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`decode_dict_at`] decode in place (true) or after the content (false), as Go's
+    /// `dictDecodePlace` does for tests.
+    pub(super) static FORCE_PLACE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The buffer of a thread that [`decode_dict_at`] decodes blocks into after the content: the
+/// content of dict, which blocks never write, and the output of the last block.
+#[derive(Default)]
+struct Scratch {
+    buf: Vec<u8>,
+    dict: Option<DictTag>,
 }
 
 /// Decodes a SIMD block, from its flags byte, into dst, which must have the decoded size
@@ -119,6 +176,110 @@ pub(crate) fn decode_simd(dst: &mut [u8], block: &[u8]) -> Result<(), Error> {
 /// On error, dst may hold literals of earlier blocks, which the cached decoder keeps, so callers
 /// must not expose it.
 pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Result<u64, Error> {
+    decode_with(dst, block, hash, &Ctx::NONE)
+}
+
+/// Decodes a SIMD block that uses the dictionary d (Go `decodeSIMDDict`): of type 2, or of type 4
+/// if phrases. block is the block from its flags byte, as
+/// [`simd_header_of`](super::simd_header_of) returns it with dict set, which checks the header
+/// rules of `SPEC_DICT.md` 2.2 but for the content plus the decoded size, which callers check.
+///
+/// Positions count from the start of the content (`SPEC_DICT.md` 2.1):
+/// - Contiguous (not `in_place`), as stream readers decode: dst is `[content | output]`.
+///   `dst[..cl]` must hold the content of d, and the decoded size is `dst.len() - cl`.
+/// - In place: dst is the output, and copies that reach before it read the content in d.
+///
+/// It never writes the content. With hash, it returns the XXH3 hash of the output alone, else 0.
+/// It returns [`Error::Corrupt`] for an invalid block, or one of type 4 when d has no phrase book.
+/// On error, the output may hold literals of earlier blocks, so callers must not expose it.
+pub(crate) fn decode_simd_dict(
+    dst: &mut [u8],
+    block: &[u8],
+    d: &Dict,
+    phrases: bool,
+    in_place: bool,
+    hash: bool,
+) -> Result<u64, Error> {
+    let cont = d.content().bytes();
+    let book = match (phrases, d.phrases()) {
+        (false, _) => None,
+        (true, Some(p)) => Some(p),
+        (true, None) => {
+            return Err(Error::Corrupt(
+                "block uses a phrase book the dictionary lacks",
+            ));
+        }
+    };
+    let cx = Ctx {
+        dict: true,
+        base: cont.len(),
+        rep: d.repeat(),
+        cont: if in_place { cont } else { &[] },
+        tabs: d.tables(),
+        book,
+    };
+    decode_with(dst, block, hash, &cx)
+}
+
+/// Decodes blk, a SIMD block of type 2 or 4 of d, into dst from start, keeping `dst[..start]`,
+/// all dst keeps on error (Go `(*Dict).decodeSIMD`).
+///
+/// Small blocks decode in place, the others after the content in the thread's scratch buffer,
+/// from which their output is copied: see [`in_place`].
+pub(crate) fn decode_dict_at(
+    dst: &mut Vec<u8>,
+    start: usize,
+    d: &Dict,
+    blk: &DictBlock,
+) -> Result<(), Error> {
+    let (size, typ, block) =
+        simd_header_of(blk.header, true).inspect_err(|_| dst.truncate(start))?;
+    let phrases = typ == SIMD_PHRASE_BLOCK_TYPE;
+    let cl = d.content_size();
+    let mut s = SCRATCH.try_with(Cell::take).unwrap_or_default();
+    let cached = s.dict.as_ref().is_some_and(|t| d.is(t));
+    let res = if in_place(size, cl, cached) {
+        decode_simd_dict(
+            super::output(dst, start, size),
+            block,
+            d,
+            phrases,
+            true,
+            false,
+        )
+    } else {
+        if !cached {
+            s.buf.clear();
+            s.buf.extend_from_slice(d.content().bytes());
+            s.dict = Some(d.tag());
+        }
+        s.buf.resize(cl + size, 0);
+        decode_simd_dict(&mut s.buf, block, d, phrases, false, false).inspect(|_| {
+            dst.truncate(start);
+            dst.extend_from_slice(&s.buf[cl..]);
+        })
+    };
+    let _ = SCRATCH.try_with(|c| c.set(s));
+    res.map(|_| ()).inspect_err(|_| dst.truncate(start))
+}
+
+/// Reports whether [`decode_dict_at`] decodes a block of size bytes with a content of cl bytes in
+/// place, with cached set if the scratch buffer holds the content. Copies cost more in place, and
+/// only the Go loops run them yet, so blocks from half the content up decode after the content,
+/// as Go's do with AVX2 (Go: below cl/2, or cl/4 with AVX-512, which has no loops for the content
+/// in place). Then they cost a copy of the output, and of the content when the scratch buffer
+/// holds another. To be timed. Without content, both are the same, and in place saves the copy.
+fn in_place(size: usize, cl: usize, cached: bool) -> bool {
+    #[cfg(test)]
+    if let Some(p) = FORCE_PLACE.get() {
+        return p;
+    }
+    cl == 0 || !cached && size < cl / 2
+}
+
+/// Decodes block into dst with what cx gives, with the decoder of this thread, which keeps its
+/// buffers between blocks.
+fn decode_with(dst: &mut [u8], block: &[u8], hash: bool, cx: &Ctx) -> Result<u64, Error> {
     let mut s = DECODERS
         .try_with(Cell::take)
         .ok()
@@ -128,7 +289,7 @@ pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Resu
     if hash {
         s.h.reset();
     }
-    let ok = s.decode(dst, block, hash).is_some();
+    let ok = s.decode(dst, block, hash, cx).is_some();
     let sum = if hash { s.h.sum64() } else { 0 };
     let _ = DECODERS.try_with(|c| c.set(Some(s)));
     if !ok {
@@ -152,8 +313,16 @@ impl Decoder {
         }
     }
 
-    /// Decodes block into dst, and adds dst to the hasher if hash.
-    pub(super) fn decode(&mut self, dst: &mut [u8], block: &[u8], hash: bool) -> Option<()> {
+    /// Decodes block into dst with what cx gives, and adds the output to the hasher if hash.
+    /// Position p is `dst[p - cx.cont.len()]`: with the content in place, dst starts at the
+    /// output, otherwise at the content.
+    pub(super) fn decode(
+        &mut self,
+        dst: &mut [u8],
+        block: &[u8],
+        hash: bool,
+        cx: &Ctx,
+    ) -> Option<()> {
         #[cfg(any(test, fuzzing))]
         if let Some(t) = super::exec::forced_pivco() {
             self.t.pv.set_tier(t);
@@ -165,34 +334,44 @@ impl Decoder {
             return None;
         }
         let lz = lz as usize;
-        let mut lr = self.literals(&body[lz..body.len() - n], dst.len())?;
-        // The first operation has literals, so offset 0 only occurs as a delta reference at
-        // position 0.
-        dst[0] = 0;
-        let mut st = [0, 0, 1, 0];
+        let o = cx.cont.len();
+        let size = (dst.len() + o).checked_sub(cx.base).filter(|&s| s > 0)?;
+        self.t.tok4 = cx.book.is_some();
+        let mut lr = self.literals(&body[lz..body.len() - n], size, cx.tabs)?;
+        // Offset 0 only occurs at position 0, as the delta reference of literals, which is 0.
+        // With a content, no operation starts there, and dst[0] is the content's.
+        if cx.base == 0 {
+            dst[0] = 0;
+        }
+        let mut st = [cx.base, 0, cx.rep, 0];
         if lz > 0 {
-            self.ops(dst, body, lz, limit, &mut st, &mut lr, hash)?;
+            self.ops(dst, body, lz, limit, size, &mut st, &mut lr, hash, cx)?;
         }
         if !lr.recs.is_empty() {
-            self.lits
-                .fill(&mut self.t, &mut lr, 0, usize::MAX, dst.len())?;
+            self.lits.fill(&mut self.t, &mut lr, 0, usize::MAX, size)?;
         }
         let (d, l, n_lits) = (st[0], st[1], self.lits.n);
-        if n_lits == 0 || lr.pos != lr.end || d + n_lits - l != dst.len() {
+        // Blocks with a dictionary may have no literal blocks (SPEC_DICT.md 2.1).
+        if n_lits == 0 && !cx.dict || lr.pos != lr.end || d + n_lits - l != o + dst.len() {
             return None;
         }
         self.lits.copy_stored(lr.body, l, n_lits);
-        dst[d..].copy_from_slice(&self.lits.buf[l..n_lits]);
+        dst[d - o..].copy_from_slice(&self.lits.buf[l..n_lits]);
         if hash {
-            // ops added dst[..d].
-            self.h.write(&dst[d..]);
+            // ops added the output before d.
+            self.h.write(&dst[d - o..]);
         }
         Some(())
     }
 
-    /// Starts the literal section sec of a block of size bytes, and returns the reader of its
-    /// literal blocks.
-    pub(super) fn literals<'a>(&mut self, sec: &'a [u8], size: usize) -> Option<Reader<'a>> {
+    /// Starts the literal section sec of a block of size bytes, whose entries may select the
+    /// dictionary tables tabs, and returns the reader of its literal blocks.
+    pub(super) fn literals<'a>(
+        &mut self,
+        sec: &'a [u8],
+        size: usize,
+        tabs: Option<&'a DictTables>,
+    ) -> Option<Reader<'a>> {
         self.t.have = Default::default();
         let (t, n) = rvarint(sec)?;
         if t > (sec.len() - n) as u64 {
@@ -209,11 +388,12 @@ impl Decoder {
             body: sec,
             pos: 0,
             end,
+            tabs,
         })
     }
 
-    /// Runs the chunks of the LZ section `body[..end]`, with the literal blocks of lr.
-    /// It adds the output of each chunk to the hasher if hash.
+    /// Runs the chunks of the LZ section `body[..end]` of a block of size bytes, with the literal
+    /// blocks of lr and what cx gives. It adds the output of each chunk to the hasher if hash.
     #[allow(clippy::too_many_arguments)]
     fn ops(
         &mut self,
@@ -221,9 +401,11 @@ impl Decoder {
         body: &[u8],
         end: usize,
         limit: usize,
+        size: usize,
         st: &mut [usize; 4],
         lr: &mut Reader,
         hash: bool,
+        cx: &Ctx,
     ) -> Option<()> {
         let (t, n) = rvarint(&body[..end])?;
         if t > (end - n) as u64 {
@@ -235,8 +417,11 @@ impl Decoder {
             body,
             pos: 0,
             end: end - n - t,
+            tabs: cx.tabs,
         };
         let tier = self.tier;
+        // Position p is dst[p - o].
+        let o = cx.cont.len();
         let mut i = 0;
         while let Some((&flags, recs)) = r.recs.split_first() {
             r.recs = recs;
@@ -245,8 +430,19 @@ impl Decoder {
             }
             let (n_tok, v) = self.t.stream(&mut r, TOK, 1, limit, &mut self.tok)?;
             let tok = v.unwrap_or(&self.tok[..]);
-            let (mut out, n_lit, n_off, mut n_esc, ok) = tok_stats(tier, &tok[..n_tok]);
-            if !ok || i == 0 && tok[0] & 2 == 0 {
+            // Tokens above 135 copy entries, which only blocks of type 4 have.
+            let (mut out, n_lit, n_off, mut n_esc, n_ent, ent_bits, ok) = if cx.book.is_some() {
+                ent_stats(&tok[..n_tok])
+            } else {
+                let (out, n_lit, n_off, n_esc, ok) = tok_stats(tier, &tok[..n_tok]);
+                (out, n_lit, n_off, n_esc, 0, 0, ok)
+            };
+            // Only blocks with a dictionary may start with an operation without literals
+            // (SPEC_DICT.md 2.1). Without content, the fast loops' stores past such operations at
+            // position 0 could overwrite the 0 there that the delta references of a later
+            // operation at position 0 read, so the chunk runs exactly.
+            let exact = st[0] == 0 && tok[0] & 2 == 0;
+            if !ok || exact && !cx.dict {
                 return None;
             }
             let (n_ll, v) = self.t.stream(&mut r, LL, n_lit, n_lit, &mut self.ll)?;
@@ -268,8 +464,13 @@ impl Decoder {
             let (sum_esc, _, _) = ll_stats(tier, &esc[..n_esc]);
             out += sum_ll + sum_esc;
             let (e, m) = get_uvarint(r.recs)?;
-            let nb = bits.div_ceil(8);
-            if e != (nb as u64) << 3 || nb > r.end - r.pos || st[0] + out > dst.len() || out < n_tok
+            // Entry numbers are raw bits too. Entries only add output, so out is exact without
+            // them (SPEC_DICT.md 2.4).
+            let nb = (bits + ent_bits).div_ceil(8);
+            if e != (nb as u64) << 3
+                || nb > r.end - r.pos
+                || st[0] + out > o + dst.len()
+                || out < n_tok && n_ent == 0
             {
                 return None;
             }
@@ -289,27 +490,35 @@ impl Decoder {
                 flat: flags & 2 != 0,
             };
             r.pos += nb;
-            debug_assert!(c.readable() && self.lits.buf.len() >= dst.len() + PAD);
+            debug_assert!(c.readable() && self.lits.buf.len() >= size + PAD);
             // Each literal escape adds at most 255; the escapes of long matches can add far more.
             let need = sum_ll + sum_esc.min(255 * n_ll_esc);
             if st[1] + need > self.lits.n {
-                self.lits.fill(&mut self.t, lr, st[1], need, dst.len())?;
+                self.lits.fill(&mut self.t, lr, st[1], need, size)?;
             }
             let (lits, at) = self.lits.chunk_lits(lr.body, st[1], st[1] + need);
             let d = st[0];
             st[1] -= at;
-            // SAFETY: the tier comes from Tier::current, the stats above counted c's streams and
-            // out, and lits is readable PAD bytes past the literals used: they never pass need
-            // literals, nor the output position.
-            unsafe { c.run(tier, dst, lits, out, st) };
+            if n_ent > 0 || o > 0 {
+                // Only the Go loops run entries and the content in place yet.
+                exec_ent(dst, cx.cont, lits, &c, cx.book, st);
+            } else if exact {
+                exec_exact(dst, lits, &c, 0, n_tok, [0; 4], st);
+            } else {
+                // SAFETY: the tier comes from Tier::current, the stats above counted c's streams
+                // and out, and lits is readable PAD bytes past the literals used: they never pass
+                // need literals, nor the output position.
+                unsafe { c.run(tier, dst, lits, out, st) };
+            }
             st[1] += at;
             // Chunks only use more literals than are decoded once the literal blocks run out.
-            if st[3] != 0 || st[1] > self.lits.n {
+            // Only now is the output of a chunk with entries known.
+            if st[3] != 0 || st[1] > self.lits.n || st[0] - d < n_tok {
                 return None;
             }
             if hash {
                 // The output before st[0] is final: the loops only write past it.
-                self.h.write(&dst[d..st[0]]);
+                self.h.write(&dst[d - o..st[0] - o]);
             }
             i += 1;
         }
@@ -416,19 +625,19 @@ impl Tables {
         let (size, mode) = ((e >> 3) as usize, (e & 7) as usize);
         let data = &r.body[r.pos..];
         r.pos += size;
-        match mode {
+        let dt = match mode {
             STORED => return (size >= lo && size <= hi).then_some((size, Some(data))),
             CURRENT if !self.have[k] => return None,
-            CURRENT => {}
-            CODE_LENS | CLASS_LENS | DELTA_LENS => {
-                if mode == DELTA_LENS && k != LITS {
-                    return None;
-                }
+            CURRENT => None,
+            CODE_LENS | CLASS_LENS | DELTA_LENS if mode != DELTA_LENS || k == LITS => {
                 let t = self.set_table(k, mode, r.recs)?;
                 r.recs = &r.recs[t..];
+                None
             }
-            _ => return None,
-        }
+            // The other modes select a dictionary table, which doesn't become current
+            // (SPEC_DICT.md 2.3).
+            _ => Some(r.tabs?.select(k, mode)?),
+        };
         // Only tokens and literal blocks store their number of values; lo == hi for the others.
         let (mut n, mut data) = (lo, &data[..size]);
         if k == TOK || k == LITS {
@@ -441,68 +650,115 @@ impl Tables {
                 return None;
             }
         }
-        self.pv.decode(&mut buf[..n], data, &self.tab[k]).ok()?;
+        let t = dt.unwrap_or(&self.tab[k]);
+        self.pv.decode(&mut buf[..n], data, t).ok()?;
         Some((n, None))
     }
 
     /// Reads a new table for stream k from b and returns its size.
     pub(super) fn set_table(&mut self, k: usize, mode: usize, b: &[u8]) -> Option<usize> {
         let mut lens = [0u8; 256];
-        let n = if mode == CODE_LENS {
-            let n = CODE_BYTES[k];
-            unpack(&mut lens, b.get(..n)?);
-            if (k == LL || k == OFFC) && lens[0] != 0 {
-                return None;
-            }
-            n
-        } else if k == TOK {
-            let mut g = [0u8; 22];
-            let n = g.len() / 2;
-            unpack(&mut g, b.get(..n)?);
-            if !complete(&g[..14]) || !complete(&g[14..18]) || !complete(&g[18..]) {
-                return None;
-            }
-            let grp = &LAYOUTS[TOK];
-            for (v, l) in lens[..136].iter_mut().enumerate() {
-                let ml = v >> 2;
-                let (gl, f) = (g[grp.class[ml] as usize], g[14 + 4 * (v >> 7) + (v & 3)]);
-                *l = (gl + grp.inlen[ml] + f)
-                    & ((gl + 15) >> 4).wrapping_neg()
-                    & ((f + 15) >> 4).wrapping_neg();
-            }
-            n
-        } else {
-            let lay = &LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }];
-            // Class 0xff, outside the stream's range, has length 0.
-            let mut cl = [0u8; 256];
-            let n = lay.n.div_ceil(2);
-            if b.len() < n || lay.n & 1 != 0 && b[n - 1] >> 4 != 0 {
-                return None;
-            }
-            unpack(&mut cl, &b[..n]);
-            // Branch-free: which classes have codes is data. x+15 has bit 4 set unless x is 0.
-            for (v, &c) in lay.class[..2 * CODE_BYTES[k.min(LITS)]].iter().enumerate() {
-                let x = cl[c as usize];
-                lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
-            }
-            n
-        };
-        // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
-        // adding 15 to a byte doesn't carry out of it, and the sum of 8 lengths fits a byte.
-        // used misses lengths above 16, but set_lengths rejects any length above 11.
-        let (mut used, mut sum) = (0, 0);
-        for i in (0..2 * CODE_BYTES[k.min(LITS)]).step_by(8) {
-            let x = load64(&lens, i);
-            used += ((x + 0x0f0f0f0f0f0f0f0f) & 0x1010101010101010).count_ones();
-            sum += x.wrapping_mul(0x0101010101010101) >> 56;
-        }
-        // pivco accepts any length for a lone value.
-        if used == 1 && sum != 1 || self.tab[k].set_lengths(&lens).is_err() {
-            return None;
-        }
+        let n = table_lens(k, mode, b, k == TOK && self.tok4, &mut lens)?;
+        self.tab[k].set_lengths(&lens).ok()?;
         self.have[k] = true;
         Some(n)
     }
+}
+
+/// Reads a table of stream k in mode (2-4) from b to lens, which must be zero, and returns its
+/// size (Go `simdTableLens`). With tok4, tokens have the range of blocks of type 4, 0-199
+/// (`SPEC_DICT.md` 2.4). [`pivco::Table::set_lengths`] makes the remaining checks: lengths up to
+/// 11 that form a complete code.
+pub(crate) fn table_lens(
+    k: usize,
+    mode: usize,
+    b: &[u8],
+    tok4: bool,
+    lens: &mut [u8; 256],
+) -> Option<usize> {
+    let vals = if tok4 {
+        200
+    } else {
+        2 * CODE_BYTES[k.min(LITS)]
+    };
+    let n = if mode == CODE_LENS {
+        let n = vals / 2;
+        unpack(lens, b.get(..n)?);
+        if (k == LL || k == OFFC) && lens[0] != 0 {
+            return None;
+        }
+        // Entry tokens with bit 0 set have no code.
+        if tok4 && lens[137..200].iter().step_by(2).any(|&l| l != 0) {
+            return None;
+        }
+        n
+    } else if tok4 {
+        // 18 groups, then the flag codes of match length codes 0-31, 32-33 and of entries.
+        let mut g = [0u8; 30];
+        let n = g.len() / 2;
+        unpack(&mut g, b.get(..n)?);
+        if !complete(&g[..18])
+            || !complete(&g[18..22])
+            || !complete(&g[22..26])
+            || !complete(&g[26..])
+            || g[27] | g[29] != 0
+        {
+            return None;
+        }
+        let grp = &TOK4_LAYOUT;
+        for (v, l) in lens[..vals].iter_mut().enumerate() {
+            let ml = v >> 2;
+            // The flag code of codes 0-31, 32-33 and 34-49.
+            let f = g[18 + 4 * ((ml >> 5) + ((ml + 30) >> 6)) + (v & 3)];
+            let gl = g[grp.class[ml] as usize];
+            *l = (gl + grp.inlen[ml] + f)
+                & ((gl + 15) >> 4).wrapping_neg()
+                & ((f + 15) >> 4).wrapping_neg();
+        }
+        n
+    } else if k == TOK {
+        let mut g = [0u8; 22];
+        let n = g.len() / 2;
+        unpack(&mut g, b.get(..n)?);
+        if !complete(&g[..14]) || !complete(&g[14..18]) || !complete(&g[18..]) {
+            return None;
+        }
+        let grp = &LAYOUTS[TOK];
+        for (v, l) in lens[..136].iter_mut().enumerate() {
+            let ml = v >> 2;
+            let (gl, f) = (g[grp.class[ml] as usize], g[14 + 4 * (v >> 7) + (v & 3)]);
+            *l = (gl + grp.inlen[ml] + f)
+                & ((gl + 15) >> 4).wrapping_neg()
+                & ((f + 15) >> 4).wrapping_neg();
+        }
+        n
+    } else {
+        let lay = &LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }];
+        // Class 0xff, outside the stream's range, has length 0.
+        let mut cl = [0u8; 256];
+        let n = lay.n.div_ceil(2);
+        if b.len() < n || lay.n & 1 != 0 && b[n - 1] >> 4 != 0 {
+            return None;
+        }
+        unpack(&mut cl, &b[..n]);
+        // Branch-free: which classes have codes is data. x+15 has bit 4 set unless x is 0.
+        for (v, &c) in lay.class[..vals].iter().enumerate() {
+            let x = cl[c as usize];
+            lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
+        }
+        n
+    };
+    // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
+    // adding 15 to a byte doesn't carry out of it, and the sum of 8 lengths fits a byte.
+    // used misses lengths above 16, but set_lengths rejects any length above 11.
+    let (mut used, mut sum) = (0, 0);
+    for i in (0..vals).step_by(8) {
+        let x = load64(lens, i);
+        used += ((x + 0x0f0f0f0f0f0f0f0f) & 0x1010101010101010).count_ones();
+        sum += x.wrapping_mul(0x0101010101010101) >> 56;
+    }
+    // pivco accepts any length for a lone value.
+    (used != 1 || sum == 1).then_some(n)
 }
 
 /// Splits each byte of b into two nibbles of l, low nibble first.
@@ -550,6 +806,52 @@ pub(super) fn tok_stats(tier: Tier, tok: &[u8]) -> (usize, usize, usize, usize, 
     }
     (out, n_lit, tok.len() - n_rep, n_esc, bad & HI == 0)
 }
+
+/// Is `tok_stats` for the tokens of a block of type 4, 0-199, whose match length codes 34-49
+/// copy entries (`SPEC_DICT.md` 2.4, Go `simdEntStats`). It also returns the number of entries,
+/// and the raw bits of their numbers. out doesn't count the entries. ok is false for tokens above
+/// 199, and for entries with bit 0 set.
+pub(super) fn ent_stats(tok: &[u8]) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let (mut out, mut n_lit, mut n_off, mut n_esc, mut n_ent, mut bits, mut bad) =
+        (0, 0, 0, 0, 0, 0, 0);
+    for c in tok.chunks(64) {
+        // The fields of 64 tokens don't carry into each other.
+        let acc: u64 = c.iter().map(|&t| ENT_TAB[t as usize]).sum();
+        out += (acc & 0xfff) as usize;
+        n_lit += (acc >> 12 & 0x7f) as usize;
+        n_off += (acc >> 19 & 0x7f) as usize;
+        n_esc += (acc >> 26 & 0x7f) as usize;
+        n_ent += (acc >> 33 & 0x7f) as usize;
+        bits += (acc >> 40 & 0x3ff) as usize;
+        bad += (acc >> 50 & 0x7f) as usize;
+    }
+    (out, n_lit, n_off, n_esc, n_ent, bits, bad == 0)
+}
+
+/// What each token adds to the results of [`ent_stats`] (Go `simdEntTab`), in fields of 12 bits
+/// for out, 7 bits for the operations with literals, new offsets, escapes and entries, 10 bits
+/// for the raw bits of entries and 7 bits for bad tokens.
+static ENT_TAB: [u64; 256] = {
+    let mut tab = [0u64; 256];
+    let mut t = 0;
+    while t < 256 {
+        let ml = t >> 2;
+        let mut v = ((t >> 1 & 1) as u64) << 12;
+        if t > 199 || ml > 33 && t & 1 != 0 {
+            v |= 1 << 50;
+        } else if ml > 33 {
+            v |= 1 << 33 | ((ml - 34) as u64) << 40;
+        } else {
+            v |= ml as u64 | ((t & 1 ^ 1) as u64) << 19;
+            if ml == MAX_LEN + 1 {
+                v |= 1 << 26;
+            }
+        }
+        tab[t] = v;
+        t += 1;
+    }
+    tab
+};
 
 /// Returns the sum of the literal lengths ll, and the number of escapes.
 /// ok is false for lengths outside 1-33 (Go `simdLLStats`).
