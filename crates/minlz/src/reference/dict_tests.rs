@@ -2982,12 +2982,26 @@ impl<'a> Vectors<'a> {
         self.take(n)
     }
 
-    /// Reads a result: Ok with a summary of the output, or the error.
-    fn result(&mut self, summary: impl FnOnce(&mut Self) -> Vec<u64>) -> Result<Vec<u64>, String> {
-        match self.byte().unwrap() {
-            0 => Ok(summary(self)),
-            _ => Err(String::from_utf8(self.bytes().to_vec()).unwrap()),
+    /// Reads the result of a record with `tag`: Ok with a summary of the output, or the error.
+    fn result(&mut self, tag: u8) -> Result<Vec<u64>, String> {
+        if self.byte().unwrap() != 0 {
+            return Err(String::from_utf8(self.bytes().to_vec()).unwrap());
         }
+        if matches!(tag, b'B' | b'M') {
+            return Ok(vec![self.uv() as u64, self.u64()]);
+        }
+        let mut s = vec![
+            self.u64(),
+            self.uv() as u64,
+            self.u64(),
+            self.uv() as u64,
+            self.uv() as u64,
+        ];
+        s.extend([self.uv() as u64, self.u64()]);
+        s.extend((0..5).map(|_| self.byte().unwrap() as u64));
+        let (t, c) = (self.u64(), self.bytes());
+        s.extend([t, crate::xxh3::hash(c)]);
+        Ok(s)
     }
 }
 
@@ -3092,23 +3106,7 @@ fn go_reference_vectors() {
             }
             t => panic!("record {t}"),
         };
-        let want = match tag {
-            b'B' | b'M' => r.result(|r| vec![r.uv() as u64, r.u64()]),
-            _ => r.result(|r| {
-                let mut s = vec![
-                    r.u64(),
-                    r.uv() as u64,
-                    r.u64(),
-                    r.uv() as u64,
-                    r.uv() as u64,
-                ];
-                s.extend([r.uv() as u64, r.u64()]);
-                s.extend((0..5).map(|_| r.byte().unwrap() as u64));
-                let (t, c) = (r.u64(), r.bytes());
-                s.extend([t, crate::xxh3::hash(c)]);
-                s
-            }),
-        };
+        let want = r.result(tag);
         n += 1;
         errs += usize::from(want.is_err());
         if got != want {
@@ -3122,4 +3120,98 @@ fn go_reference_vectors() {
         diffs[..diffs.len().min(10)].join("\n")
     );
     assert!(n > 4500 && errs > 2000, "{n} vectors, {errs} errors");
+}
+
+/// Seeds of `dict_parse` and `dict_decode` from the vectors: their dictionaries, unchanged and
+/// changed, and their unchanged blocks that use a dictionary, with it in the input.
+fn vector_seeds() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let z = crate::unzip::unzip(include_bytes!("testdata/dict_vectors.zip"));
+    let mut r = Vectors(&z[0].1);
+    let (mut dicts, mut blocks, mut used, mut pdict) =
+        (Vec::new(), Vec::new(), Vec::new(), &[][..]);
+    while let Some(tag) = r.byte() {
+        match tag {
+            b'D' => {
+                used.push(pdict);
+                continue;
+            }
+            b'P' => {
+                pdict = r.bytes();
+                dicts.push(pdict.to_vec());
+            }
+            b'Q' => {
+                let pos = r.uv();
+                dicts.push(with_id(&[&changed(&pdict[8..], pos, r.byte().unwrap())]));
+            }
+            b'B' => {
+                let d = r.uv().checked_sub(1);
+                let block = r.bytes();
+                if let Some(i) = d {
+                    let n = (used[i].len() as u32).to_le_bytes();
+                    blocks.push([&[0x80][..], &n[..3], used[i], block].concat());
+                }
+            }
+            // The fuzzers change blocks themselves.
+            b'M' => {
+                r.uv();
+                r.byte();
+            }
+            t => panic!("record {t}"),
+        }
+        let _ = r.result(tag);
+    }
+    (dicts, blocks)
+}
+
+/// Seeds of the fuzz targets `dict_parse` and `dict_decode`, in their input formats (see
+/// `fuzz/fuzz_targets/dict_*.rs`): the dictionaries Go's `FuzzParseDict` adds, those of
+/// `tests/fixtures/dict.zip` with its blocks, and those of the vectors, unchanged and changed,
+/// with their blocks.
+#[test]
+#[ignore = "writes fuzz/corpus, see fuzz/RUNBOOK.md §1"]
+fn write_fuzz_seeds() {
+    let content = b"dictionary content ".repeat(50);
+    let compressed = encode_level(&content, Level::Balanced, 0);
+    let book = sized(&stored(&phrase_book(&["one", "", "three"])));
+    let comment = encode_level("a comment, é\n".repeat(20).as_bytes(), Level::Balanced, 0);
+    let mut dicts = vec![
+        with_id(&[&[0, 0]]),
+        with_id(&[&[1, 3], &stored(&content)]),
+        with_id(&[&[5, 9], &book, &compressed]),
+        with_id(&[&[4], &book, &[0]]),
+        with_id(&[&[8], &sized(&[0]), &[0]]),
+        // 00 00 is not the empty block, which is 00 alone (SPEC.md 1.1).
+        with_id(&[&[8], &sized(&[0, 0]), &[0]]),
+        // A content block whose size varint overflows 64 bits in its 10th byte.
+        with_id(&[&[0, 0], &[0x80; 9], &[0x30, 0x30]]),
+        with_id(&[&[9], &sized(&stored(b"comment")), &[3], &stored(&content)]),
+        with_id(&[&[13], &sized(&comment), &[9], &book, &compressed]),
+    ];
+
+    // dict_decode numbers the dictionaries of the fixtures in the order of the zip.
+    let files = crate::unzip::dict_fixtures();
+    let fixed: Vec<(&str, &[u8])> = files
+        .iter()
+        .filter_map(|(n, b)| Some((n.strip_prefix("dicts/")?.strip_suffix(".mzd")?, &b[..])))
+        .collect();
+    assert!(fixed.len() <= 0x80, "{} dictionaries", fixed.len());
+    let file = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
+    let manifest = std::str::from_utf8(file("manifest.txt")).unwrap();
+    let mut blocks: Vec<Vec<u8>> = manifest
+        .lines()
+        .filter_map(|l| {
+            let &["block", dict, _, _, _, f] = &l.split_whitespace().collect::<Vec<_>>()[..] else {
+                return None;
+            };
+            let i = fixed.iter().position(|&(n, _)| n == dict).unwrap();
+            Some([&[i as u8][..], file(f)].concat())
+        })
+        .collect();
+    dicts.extend(fixed.iter().map(|&(_, d)| d.to_vec()));
+
+    let (vdicts, vblocks) = vector_seeds();
+    dicts.extend(vdicts);
+    blocks.extend(vblocks);
+    crate::fuzz_seeds::save("dict_parse", dicts);
+    crate::fuzz_seeds::save("dict_decode", blocks);
 }

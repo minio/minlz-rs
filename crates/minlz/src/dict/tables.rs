@@ -62,6 +62,14 @@ impl DictTables {
         self.tab.each_ref().map(Vec::len)
     }
 
+    /// The code lengths of the tables of each stream.
+    #[cfg(fuzzing)]
+    pub(crate) fn lens(&self) -> [Vec<[u8; 256]>; LITS + 1] {
+        self.tab
+            .each_ref()
+            .map(|ts| ts.iter().map(|t| *t.lens()).collect())
+    }
+
     /// Returns the table that the entry mode, 4-7, selects for stream k, if the dictionary has it
     /// (`SPEC_DICT.md` 2.3): table mode-4 of chunk streams, and mode-5 of the literals, whose
     /// mode 4 is the delta layout.

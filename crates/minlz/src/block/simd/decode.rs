@@ -148,11 +148,11 @@ thread_local! {
     };
 }
 
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 thread_local! {
     /// Makes [`decode_dict_at`] decode in place (true) or after the content (false), as Go's
     /// `dictDecodePlace` does for tests.
-    pub(super) static FORCE_PLACE: Cell<Option<bool>> = const { Cell::new(None) };
+    pub(crate) static FORCE_PLACE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// The buffer of a thread that [`decode_dict_at`] decodes blocks into after the content: the
@@ -270,7 +270,7 @@ pub(crate) fn decode_dict_at(
 /// in place). Then they cost a copy of the output, and of the content when the scratch buffer
 /// holds another. To be timed. Without content, both are the same, and in place saves the copy.
 fn in_place(size: usize, cl: usize, cached: bool) -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     if let Some(p) = FORCE_PLACE.get() {
         return p;
     }

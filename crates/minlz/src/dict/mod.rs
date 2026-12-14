@@ -31,10 +31,14 @@ use crate::block::{self, Level, MAX_BLOCK_SIZE};
 use crate::{Error, xxh3};
 
 mod build;
+#[cfg(fuzzing)]
+mod fuzz;
 mod tables;
 #[cfg(test)]
 mod tests;
 
+#[cfg(fuzzing)]
+pub use fuzz::FuzzSections;
 pub(crate) use tables::DictTables;
 
 /// The largest content a dictionary can have: 128 KiB.
