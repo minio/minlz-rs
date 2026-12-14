@@ -91,45 +91,15 @@ impl Xorshift64 {
     }
 }
 
-/// Go's `math/rand/v2` PCG source with the `Rand` methods the tests use, so that inputs
-/// match Go's for the same seeds.
-pub struct Pcg {
-    hi: u64,
-    lo: u64,
-}
+/// Go's `math/rand/v2` PCG source, which the dictionary builder shares. The crate loads it too, but
+/// the benchmarks and fuzz targets that include this file don't.
+#[allow(clippy::duplicate_mod)]
+#[path = "../pcg.rs"]
+mod pcg;
+pub use pcg::Pcg;
 
+/// The `Rand` methods the tests use, so that inputs match Go's for the same seeds.
 impl Pcg {
-    pub fn new(seed1: u64, seed2: u64) -> Self {
-        Pcg {
-            hi: seed1,
-            lo: seed2,
-        }
-    }
-
-    fn step(&mut self) -> (u64, u64) {
-        const MUL_HI: u64 = 2549297995355413924;
-        const MUL_LO: u64 = 4865540595714422341;
-        const INC_HI: u64 = 6364136223846793005;
-        const INC_LO: u64 = 1442695040888963407;
-        let m = u128::from(self.lo) * u128::from(MUL_LO);
-        let hi = ((m >> 64) as u64)
-            .wrapping_add(self.hi.wrapping_mul(MUL_LO))
-            .wrapping_add(self.lo.wrapping_mul(MUL_HI));
-        let (lo, c) = (m as u64).overflowing_add(INC_LO);
-        let hi = hi.wrapping_add(INC_HI).wrapping_add(u64::from(c));
-        (self.hi, self.lo) = (hi, lo);
-        (hi, lo)
-    }
-
-    pub fn uint64(&mut self) -> u64 {
-        const CHEAP_MUL: u64 = 0xda942042e4dd58b5;
-        let (mut hi, lo) = self.step();
-        hi ^= hi >> 32;
-        hi = hi.wrapping_mul(CHEAP_MUL);
-        hi ^= hi >> 48;
-        hi.wrapping_mul(lo | 1)
-    }
-
     pub fn uint32(&mut self) -> u32 {
         (self.uint64() >> 32) as u32
     }
