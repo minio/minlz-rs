@@ -107,8 +107,8 @@ pub(super) unsafe fn minlz_decode_after(
     // SAFETY: the caller's contract.
     unsafe {
         match book {
-            None => decode::<false, false>(dst_ptr, d0, dlen, src, offset, &[], None),
-            Some(_) => decode::<false, true>(dst_ptr, d0, dlen, src, offset, &[], book),
+            None => decode_dict::<false, false>(dst_ptr, d0, dlen, src, offset, &[], None),
+            Some(_) => decode_dict::<false, true>(dst_ptr, d0, dlen, src, offset, &[], book),
         }
     }
 }
@@ -136,10 +136,31 @@ pub(super) unsafe fn minlz_decode_reloc(
     // SAFETY: the caller's contract.
     unsafe {
         match book {
-            None => decode::<true, false>(dst_ptr, 0, dlen, src, offset, cont, None),
-            Some(_) => decode::<true, true>(dst_ptr, 0, dlen, src, offset, cont, book),
+            None => decode_dict::<true, false>(dst_ptr, 0, dlen, src, offset, cont, None),
+            Some(_) => decode_dict::<true, true>(dst_ptr, 0, dlen, src, offset, cont, book),
         }
     }
+}
+
+/// Is [`decode`] in a function of its own for each layout and type, aligned as [`minlz_decode`]:
+/// the blocks of types 3 and 5 sped up or slowed down by as much as those of type 0 with where
+/// the linker put their decoders.
+///
+/// # Safety
+/// The contract of [`decode`].
+#[inline(never)]
+unsafe fn decode_dict<const RELOC: bool, const BOOK: bool>(
+    dst_ptr: *mut u8,
+    d0: usize,
+    dlen: usize,
+    src: &[u8],
+    offset: usize,
+    cont: &[u8],
+    book: Option<Book<'_>>,
+) -> Result<(), Error> {
+    page_align();
+    // SAFETY: the caller's contract.
+    unsafe { decode::<RELOC, BOOK>(dst_ptr, d0, dlen, src, offset, cont, book) }
 }
 
 /// Decodes `src` to `dst_ptr[d0..dlen]` from the repeat offset `offset`. Positions count from

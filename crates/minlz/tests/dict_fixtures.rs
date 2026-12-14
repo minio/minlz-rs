@@ -154,6 +154,8 @@ fn dicts_parse() {
     assert!(n >= 20, "only {n} dictionaries");
 }
 
+/// Every Go block decodes with `Dict::decode` and with a `DictDecoder` of its dictionary, which
+/// decodes the blocks of the dictionary in turn.
 #[test]
 fn blocks_decode() {
     let fx = Fixtures::load();
@@ -164,16 +166,22 @@ fn blocks_decode() {
             pending += 1;
             continue;
         }
-        let d = dicts.entry(b.dict).or_insert_with(|| fx.dict(b.dict));
+        let (d, dec) = dicts.entry(b.dict).or_insert_with(|| {
+            let d = fx.dict(b.dict);
+            let dec = d.decoder();
+            (d, dec)
+        });
+        let what = format!("{} {} L{}", b.dict, b.input, b.level);
         let mut out = Vec::new();
         d.decode(&mut out, b.block)
-            .unwrap_or_else(|e| panic!("{} {} L{}: {e}", b.dict, b.input, b.level));
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(out == fx.input(b.input), "{what}: output differs");
+        let out = dec
+            .decode(b.block)
+            .unwrap_or_else(|e| panic!("{what}: DictDecoder: {e}"));
         assert!(
             out == fx.input(b.input),
-            "{} {} L{}: output differs",
-            b.dict,
-            b.input,
-            b.level
+            "{what}: DictDecoder: output differs"
         );
         done += 1;
     }

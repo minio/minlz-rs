@@ -28,14 +28,9 @@ mod exec_avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod exec_neon;
 
-#[cfg(fuzzing)]
-pub(crate) use decode::FORCE_PLACE;
-#[allow(
-    unused_imports,
-    reason = "the stream reader decodes blocks of types 2 and 4 with it"
-)]
-pub(crate) use decode::decode_simd_dict;
-pub(crate) use decode::{decode_dict_at, decode_simd, decode_simd_hash, table_lens};
+pub(crate) use decode::{
+    decode_dict_at, decode_simd, decode_simd_dict, decode_simd_hash, in_place_class, table_lens,
+};
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
 
