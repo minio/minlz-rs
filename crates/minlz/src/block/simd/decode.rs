@@ -18,7 +18,7 @@
 
 use core::cell::Cell;
 
-use super::exec::{Tier, exec_ent, exec_exact, load64};
+use super::exec::{Book, Tier, UNLIMITED, exec_ent, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
-use crate::dict::{Dict, DictBlock, DictTables, DictTag, Phrases, SIMD_PHRASE_BLOCK_TYPE};
+use crate::dict::{Dict, DictBlock, DictTables, DictTag, MAX_ENTRY, SIMD_PHRASE_BLOCK_TYPE};
 use crate::pivco;
 use crate::xxh3::Hasher;
 
@@ -51,11 +51,12 @@ pub(super) struct Ctx<'a> {
     pub(super) base: usize,
     /// The repeat offset the block starts with.
     pub(super) rep: usize,
-    /// The content if it stays in place, so dst holds only the output; empty otherwise.
-    pub(super) cont: &'a [u8],
+    /// The content and [`PAD`](crate::dict::PAD) readable bytes after it, if it is not empty
+    /// and stays in place: dst then holds only the output, which starts at position base.
+    pub(super) cont: Option<&'a [u8]>,
     pub(super) tabs: Option<&'a DictTables>,
     /// The phrase book of a block of type 4.
-    pub(super) book: Option<&'a Phrases>,
+    pub(super) book: Option<Book<'a>>,
 }
 
 impl Ctx<'static> {
@@ -64,10 +65,17 @@ impl Ctx<'static> {
         dict: false,
         base: 0,
         rep: 1,
-        cont: &[],
+        cont: None,
         tabs: None,
         book: None,
     };
+}
+
+impl Ctx<'_> {
+    /// The position of `dst[0]`: the size of the content if it stays in place, else 0.
+    pub(super) fn o(&self) -> usize {
+        if self.cont.is_some() { self.base } else { 0 }
+    }
 }
 
 /// The literals of a block decoded so far, `buf[..n]`. `buf` holds every literal of the block
@@ -120,6 +128,8 @@ pub(super) struct Chunk<'a> {
     pub(super) n_ll: usize,
     pub(super) n_off: usize,
     pub(super) n_esc: usize,
+    /// The raw bits of the offsets and, in blocks of type 4, of the entry numbers. Only chunks
+    /// without entries split by them ([`Chunk::split`]).
     pub(super) bits: usize,
     pub(super) delta: bool,
     /// flat is set for chunks with the no-overlap flag. Their offsets are raised to the match
@@ -200,21 +210,66 @@ pub(crate) fn decode_simd_dict(
     in_place: bool,
     hash: bool,
 ) -> Result<u64, Error> {
-    let cont = d.content().bytes();
-    let book = match (phrases, d.phrases()) {
-        (false, _) => None,
-        (true, Some(p)) => Some(p),
-        (true, None) => {
+    let book = d.phrases().map(|p| p.book());
+    decode_simd_dict_from(
+        dst,
+        block,
+        d,
+        phrases,
+        in_place,
+        hash,
+        d.content().padded(),
+        book,
+    )
+}
+
+/// Is [`decode_simd_dict`] with the content of d, and [`PAD`](crate::dict::PAD) bytes after it,
+/// read from cont, and the phrase book from book, copies of those of d that tests place against
+/// guard pages (Go `testDictAt`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_simd_dict_at(
+    dst: &mut [u8],
+    block: &[u8],
+    d: &Dict,
+    phrases: bool,
+    in_place: bool,
+    hash: bool,
+    cont: &[u8],
+    book: Option<&[u8]>,
+) -> Result<u64, Error> {
+    assert!(cont.len() == d.content().padded().len());
+    decode_simd_dict_from(dst, block, d, phrases, in_place, hash, cont, book)
+}
+
+/// Is [`decode_simd_dict`] with the content of d, and the bytes after it, read from cont, and
+/// the phrase book from book: those of d or copies of them.
+#[allow(clippy::too_many_arguments)]
+fn decode_simd_dict_from(
+    dst: &mut [u8],
+    block: &[u8],
+    d: &Dict,
+    phrases: bool,
+    in_place: bool,
+    hash: bool,
+    cont: &[u8],
+    book: Option<&[u8]>,
+) -> Result<u64, Error> {
+    let book = match (phrases, d.phrases(), book) {
+        (false, ..) => None,
+        (true, Some(p), Some(b)) => Some(Book::at(p, b)),
+        _ => {
             return Err(Error::Corrupt(
                 "block uses a phrase book the dictionary lacks",
             ));
         }
     };
+    let cl = d.content_size();
     let cx = Ctx {
         dict: true,
-        base: cont.len(),
+        base: cl,
         rep: d.repeat(),
-        cont: if in_place { cont } else { &[] },
+        cont: (in_place && cl > 0).then_some(cont),
         tabs: d.tables(),
         book,
     };
@@ -264,17 +319,22 @@ pub(crate) fn decode_dict_at(
 }
 
 /// Reports whether [`decode_dict_at`] decodes a block of size bytes with a content of cl bytes in
-/// place, with cached set if the scratch buffer holds the content. Copies cost more in place, and
-/// only the Go loops run them yet, so blocks from half the content up decode after the content,
-/// as Go's do with AVX2 (Go: below cl/2, or cl/4 with AVX-512, which has no loops for the content
-/// in place). Then they cost a copy of the output, and of the content when the scratch buffer
-/// holds another. To be timed. Without content, both are the same, and in place saves the copy.
+/// place, with cached set if the scratch buffer holds the content. Copies cost more in place, so
+/// larger blocks decode after the content, from Go's thresholds (`(*Dict).decodeSIMD`): from
+/// cl/4 on with AVX-512, which has no relocating loops and runs the AVX2 ones in place, and from
+/// cl/2 on otherwise. After the content they cost a copy of the output, and of the content when
+/// the scratch buffer holds another, so with the content cached they always decode there. To be
+/// timed. Without content, both are the same, and in place saves the copy.
 fn in_place(size: usize, cl: usize, cached: bool) -> bool {
     #[cfg(any(test, fuzzing))]
     if let Some(p) = FORCE_PLACE.get() {
         return p;
     }
-    cl == 0 || !cached && size < cl / 2
+    let lim = match Tier::current() {
+        Tier::Avx512 | Tier::Avx512Esc => cl / 4,
+        _ => cl / 2,
+    };
+    cl == 0 || !cached && size < lim
 }
 
 /// Decodes block into dst with what cx gives, with the decoder of this thread, which keeps its
@@ -334,8 +394,13 @@ impl Decoder {
             return None;
         }
         let lz = lz as usize;
-        let o = cx.cont.len();
+        let o = cx.o();
         let size = (dst.len() + o).checked_sub(cx.base).filter(|&s| s > 0)?;
+        // The entry loops read up to PAD bytes past the content in place.
+        assert!(
+            cx.cont
+                .is_none_or(|c| o > 0 && c.len() >= o + crate::dict::PAD)
+        );
         self.t.tok4 = cx.book.is_some();
         let mut lr = self.literals(&body[lz..body.len() - n], size, cx.tabs)?;
         // Offset 0 only occurs at position 0, as the delta reference of literals, which is 0.
@@ -421,7 +486,7 @@ impl Decoder {
         };
         let tier = self.tier;
         // Position p is dst[p - o].
-        let o = cx.cont.len();
+        let o = cx.o();
         let mut i = 0;
         while let Some((&flags, recs)) = r.recs.split_first() {
             r.recs = recs;
@@ -432,7 +497,7 @@ impl Decoder {
             let tok = v.unwrap_or(&self.tok[..]);
             // Tokens above 135 copy entries, which only blocks of type 4 have.
             let (mut out, n_lit, n_off, mut n_esc, n_ent, ent_bits, ok) = if cx.book.is_some() {
-                ent_stats(&tok[..n_tok])
+                ent_stats(tier, &tok[..n_tok])
             } else {
                 let (out, n_lit, n_off, n_esc, ok) = tok_stats(tier, &tok[..n_tok]);
                 (out, n_lit, n_off, n_esc, 0, 0, ok)
@@ -485,7 +550,7 @@ impl Decoder {
                 n_ll,
                 n_off,
                 n_esc,
-                bits,
+                bits: bits + ent_bits,
                 delta: flags & 1 != 0,
                 flat: flags & 2 != 0,
             };
@@ -500,8 +565,8 @@ impl Decoder {
             let d = st[0];
             st[1] -= at;
             if n_ent > 0 || o > 0 {
-                // Only the Go loops run entries and the content in place yet.
-                exec_ent(dst, cx.cont, lits, &c, cx.book, st);
+                // SAFETY: as for c.run below; run_ent checks the output against dst itself.
+                unsafe { c.run_ent(tier, dst, cx, lits, out, n_ent, st) };
             } else if exact {
                 exec_exact(dst, lits, &c, 0, n_tok, [0; 4], st);
             } else {
@@ -810,11 +875,15 @@ pub(super) fn tok_stats(tier: Tier, tok: &[u8]) -> (usize, usize, usize, usize, 
 /// Is `tok_stats` for the tokens of a block of type 4, 0-199, whose match length codes 34-49
 /// copy entries (`SPEC_DICT.md` 2.4, Go `simdEntStats`). It also returns the number of entries,
 /// and the raw bits of their numbers. out doesn't count the entries. ok is false for tokens above
-/// 199, and for entries with bit 0 set.
-pub(super) fn ent_stats(tok: &[u8]) -> (usize, usize, usize, usize, usize, usize, bool) {
-    let (mut out, mut n_lit, mut n_off, mut n_esc, mut n_ent, mut bits, mut bad) =
-        (0, 0, 0, 0, 0, 0, 0);
-    for c in tok.chunks(64) {
+/// 199, and for entries with bit 0 set; the counts are only meaningful if ok.
+pub(super) fn ent_stats(
+    tier: Tier,
+    tok: &[u8],
+) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let (mut out, mut n_lit, mut n_off, mut n_esc, mut n_ent, mut bits, i, ok) =
+        tier.ent_stats_asm(tok);
+    let mut bad = usize::from(!ok);
+    for c in tok[i..].chunks(64) {
         // The fields of 64 tokens don't carry into each other.
         let acc: u64 = c.iter().map(|&t| ENT_TAB[t as usize]).sum();
         out += (acc & 0xfff) as usize;
@@ -946,6 +1015,86 @@ impl Chunk<'_> {
         if k < self.n_tok {
             exec_exact(dst, lits, self, k, self.n_tok, cur, st);
         }
+    }
+
+    /// Runs the operations of c, which output out bytes besides its n_ent entries, in a block of
+    /// type 4, or in a block whose content stays in place (Go `runEnt`): the entry loops of
+    /// tier run the operations that end far enough before the end of the output, and
+    /// [`exec_ent`] the others. Returns how many the entry loops ran.
+    ///
+    /// # Safety
+    ///
+    /// tier comes from [`Tier::best`] or [`Tier::tiers`], c's counts, out and n_ent are what its
+    /// tokens read and output (as `ent_stats` or `tok_stats`, `ll_stats` and `off_stats` count
+    /// them for chunks they pass), and lits is readable [`SLACK`] bytes past the literals they
+    /// use. The output may end anywhere: entries make it known only as they run.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn run_ent(
+        &self,
+        tier: Tier,
+        dst: &mut [u8],
+        cx: &Ctx,
+        lits: &[u8],
+        out: usize,
+        n_ent: usize,
+        st: &mut [usize; 4],
+    ) -> usize {
+        let n = self.n_tok;
+        let (mut k, mut cur, mut asm) = (0, [0; 4], 0);
+        let (end, chunk_end) = (cx.o() + dst.len(), st[0] + out);
+        // Before position MAX_LEN, clamping can still make a match overlap in chunks with the
+        // no-overlap flag. Without content, the 0 at position 0 that delta references read must
+        // stay until an operation outputs it, while the loops store past operations without
+        // output.
+        let head = if self.flat { MAX_LEN } else { 1 };
+        if st[0] < head {
+            (k, cur) = exec_ent(dst, cx, lits, self, 0, n, cur, head, st);
+        }
+        if k < n && st[3] == 0 {
+            if n_ent == 0 {
+                // The output of each operation is known, so the loops run all but the last few,
+                // which end SLACK bytes before dst.
+                let (kk, curk) = self.split(chunk_end, end);
+                // SAFETY: the caller's (see # Safety), and operations k to kk end SLACK bytes
+                // before dst.
+                if kk > k
+                    && unsafe { tier.exec_ent_asm(dst, cx, lits, self, k, kk, cur, UNLIMITED, st) }
+                        == kk
+                {
+                    (asm, k, cur) = (kk - k, kk, curk);
+                }
+            } else {
+                // Entries add up to 64 bytes each.
+                let lim = if chunk_end + SLACK + MAX_ENTRY * n_ent <= end {
+                    UNLIMITED
+                } else {
+                    end
+                };
+                // SAFETY: the caller's; the loops stop before writing at end, or the chunk's
+                // output ends SLACK bytes before it.
+                let kk = unsafe { tier.exec_ent_asm(dst, cx, lits, self, k, n, cur, lim, st) };
+                if kk > k {
+                    if kk < n {
+                        cur = self.advance(tier, k, kk, cur);
+                    }
+                    (asm, k) = (kk - k, kk);
+                }
+            }
+        }
+        if k < n && st[3] == 0 {
+            exec_ent(dst, cx, lits, self, k, n, cur, usize::MAX, st);
+        }
+        asm
+    }
+
+    /// Returns the stream positions after operations k to kk of c, from the positions cur
+    /// before them (Go `advance`).
+    fn advance(&self, tier: Tier, k: usize, kk: usize, cur: [usize; 4]) -> [usize; 4] {
+        let (_, n_lit, n_off, n_esc, _, bits, _) = ent_stats(tier, &self.tok[k..kk]);
+        let (li, oi) = (cur[0] + n_lit, cur[1] + n_off);
+        let (_, ll_esc, _) = ll_stats(tier, &self.ll[cur[0]..li]);
+        let (ob, _) = off_stats(tier, &self.offc[cur[1]..oi]);
+        [li, oi, cur[2] + n_esc + ll_esc, cur[3] + ob + bits]
     }
 
     /// Returns how many of the first k operations start before position [`MAX_LEN`], with the
