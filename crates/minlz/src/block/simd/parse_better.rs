@@ -44,7 +44,7 @@ impl<'a> Encoder<'a> {
     pub(super) fn encode_block_better(&mut self, src: &'a [u8]) {
         let mut l_table = table_pool::get(&U32_17);
         let mut s_table = table_pool::get(&U32_14);
-        self.parse_better(src, &mut l_table, &mut s_table);
+        self.parse_better::<_, _, _, false>(src, &mut l_table, &mut s_table);
         table_pool::put(&U32_14, s_table);
         table_pool::put(&U32_17, l_table);
     }
@@ -54,22 +54,24 @@ impl<'a> Encoder<'a> {
     pub(super) fn encode_block_better_64k(&mut self, src: &'a [u8]) {
         let mut l_table = table_pool::get(&U16_16);
         let mut s_table = table_pool::get(&U16_13);
-        self.parse_better(src, &mut l_table, &mut s_table);
+        self.parse_better::<_, _, _, false>(src, &mut l_table, &mut s_table);
         table_pool::put(&U16_13, s_table);
         table_pool::put(&U16_16, l_table);
     }
 
     /// The body of encode_block_better and encode_block_better_64k, which differ only in their
-    /// tables. A block after the content of a dictionary starts at self.pos, and the tables hold
-    /// the content.
+    /// tables. With AT, a block after the content of a dictionary starts at self.pos with
+    /// repeat offset self.rep, and the tables hold the content. Without, it starts at 0 with
+    /// repeat offset 1, as every block without content does.
     ///
     /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
     /// s and the entries of the tables stay at most s_limit, and the candidates read from the
     /// tables and repeat sources are below s: the tables hold 0, positions of the content or
     /// positions they stored.
-    // Not inlined, see parse_fast.
+    // Not inlined, see parse_fast. The start is a constant without AT: LevelBalancedSIMD parses
+    // 2-3% faster for it.
     #[inline(never)]
-    pub(super) fn parse_better<E: Entry, const L: usize, const S: usize>(
+    pub(super) fn parse_better<E: Entry, const L: usize, const S: usize, const AT: bool>(
         &mut self,
         src: &'a [u8],
         l_table: &mut [E; L],
@@ -80,11 +82,13 @@ impl<'a> Encoder<'a> {
         const REPEAT_MASK: u64 = ((1 << (WANT_REPEAT_BYTES * 8)) - 1) << (8 * CHECK_REP);
         let (l_bits, s_bits) = (L.trailing_zeros(), S.trailing_zeros());
         let s_limit = src.len() - INPUT_MARGIN;
-        let (mut next_emit, mut s, mut repeat) = (self.pos, self.pos.max(1), self.rep);
+        debug_assert!(AT || self.pos == 0 && self.rep == 1);
+        let s0 = if AT { self.pos } else { 0 };
+        let (mut next_emit, mut s, mut repeat) = (s0, s0.max(1), if AT { self.rep } else { 1 });
         // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
 
-        let max_off = better_max_off(src.len() - self.pos);
+        let max_off = better_max_off(src.len() - s0);
         'outer: loop {
             let mut candidate_l;
             let mut next_s;

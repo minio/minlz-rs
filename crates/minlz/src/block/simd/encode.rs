@@ -584,11 +584,11 @@ impl<'a> Encoder<'a> {
                 (Parser::Block, false) => self.parse_block(src, w.u32::<{ 1 << 15 }>()),
                 (Parser::Better, true) => {
                     let (l, s) = w.u16x2::<{ 1 << 16 }, { 1 << 13 }>();
-                    self.parse_better(src, l, s);
+                    self.parse_better::<_, _, _, true>(src, l, s);
                 }
                 (Parser::Better, false) => {
                     let (l, s) = w.u32x2::<{ 1 << 17 }, { 1 << 14 }>();
-                    self.parse_better(src, l, s);
+                    self.parse_better::<_, _, _, true>(src, l, s);
                 }
             }
             0
@@ -1595,7 +1595,11 @@ impl Table {
         let mut cl = [0u8; 2 * ENT_CLASS_BYTES];
         let n;
         if k == TOK {
-            n = tok_class_lens(h, syms, &mut cl, &mut self.lens);
+            n = if syms > 136 {
+                tok_class_lens::<ENT_TOKS>(h, &mut cl, &mut self.lens)
+            } else {
+                tok_class_lens::<136>(h, &mut cl, &mut self.lens)
+            };
         } else {
             let lay = &LAYOUTS[k];
             let (mut w, mut lim) = ([0u64; 24], [0u8; 24]);
@@ -1631,21 +1635,23 @@ impl Table {
 }
 
 /// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. The
-/// tokens are below syms: 136, or ENT_TOKS in a block with entries, whose class lengths add the
+/// tokens are below SYMS: 136, or ENT_TOKS in a block with entries, whose class lengths add the
 /// groups of entry codes and their flag code (`SPEC_DICT.md` 2.4). It returns the number of class
 /// lengths. Go's `simdTokClassLens`.
-fn tok_class_lens(
+// SYMS is a constant so that the loops of the 136 tokens of blocks without entries are as fast as
+// before entries: every token table of Balanced and Smallest builds class lengths.
+fn tok_class_lens<const SYMS: usize>(
     h: &[u64; 256],
-    syms: usize,
     cl: &mut [u8; 2 * ENT_CLASS_BYTES],
     lens: &mut [u8; 256],
 ) -> usize {
     const MAX: u8 = pivco::MAX_CODE_LEN as u8;
+    let syms = SYMS;
     // The layout of entry codes adds 4 groups, and has those of SPEC_SIMD.md A.4 for codes 0-33.
     let grp = &TOK4_LAYOUT;
     let groups = if syms > 136 { 18 } else { 14 };
     // The flag code of match length code ml: of codes 0-31, 32-33 or entry codes.
-    let fset = |ml: usize| (ml >> 5) + ml / ENT_CODE;
+    let fset = |ml: usize| (ml >> 5) + usize::from(ml >= ENT_CODE);
     let mut w = [0u64; 18];
     let mut fw = [[0u64; 4]; 2];
     for v in 0..syms {

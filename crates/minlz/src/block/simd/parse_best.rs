@@ -303,7 +303,24 @@ impl<'a> Encoder<'a> {
     }
 
     /// The body of encode_block_best. A block after the content of a dictionary starts at
-    /// self.pos, and the tables hold the content.
+    /// self.pos, and the tables hold the content. With self.chains, it also takes entries of the
+    /// phrase book.
+    pub(super) fn parse_best(
+        &mut self,
+        src: &'a [u8],
+        l_table: &mut [u64; 1 << L_TABLE_BITS],
+        s_table: &mut [u64; 1 << S_TABLE_BITS],
+    ) {
+        // Blocks without a phrase book parse without the checks for entries, which cost
+        // LevelSmallestSIMD 2-3% on small blocks.
+        if self.chains.is_some() {
+            self.parse_best_with::<true>(src, l_table, s_table);
+        } else {
+            self.parse_best_with::<false>(src, l_table, s_table);
+        }
+    }
+
+    /// parse_best, with the entries of self.chains if PH.
     ///
     /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
     /// s stays below s_limit, the tables hold 0, positions of the content or positions below s,
@@ -311,7 +328,7 @@ impl<'a> Encoder<'a> {
     /// they match.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    pub(super) fn parse_best(
+    fn parse_best_with<const PH: bool>(
         &mut self,
         src: &'a [u8],
         l_table: &mut [u64; 1 << L_TABLE_BITS],
@@ -343,7 +360,7 @@ impl<'a> Encoder<'a> {
             ll_bits,
             split_cost: self.knobs.split_cost && self.no_overlap,
             best: Match::default(),
-            ph: self.chains,
+            ph: if PH { self.chains } else { None },
         };
         let (mut s, mut repeat) = (self.pos.max(1), self.rep);
         // SAFETY: the block from s has more than MIN_SAVING bytes.
@@ -376,13 +393,13 @@ impl<'a> Encoder<'a> {
                     m.match_at(get_prev(candidate_s), s, cv as u32);
                     m.match_at_repeat(s - repeat, s, cv as u32);
                     m.match_at_repeat(s - repeat + 1, s + 1, (cv >> 8) as u32);
-                    if let Some(ph) = m.ph {
+                    if PH && let Some(ph) = m.ph {
                         m.ent_at(ph, s);
                     }
                 }
 
                 if m.best.length > 0 {
-                    if let Some(ph) = m.ph {
+                    if PH && let Some(ph) = m.ph {
                         // SAFETY: as above.
                         unsafe {
                             m.ent_at(ph, s + 1);
@@ -458,7 +475,8 @@ impl<'a> Encoder<'a> {
                 cv = unsafe { load64(src, next_s) };
                 s = next_s;
             }
-            if let Some(ph) = m.ph
+            if PH
+                && let Some(ph) = m.ph
                 && m.best.ent == 0
                 && !m.best.rep
             {
@@ -474,7 +492,7 @@ impl<'a> Encoder<'a> {
             if offset < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
-            if best.ent > 0 {
+            if PH && best.ent > 0 {
                 self.emit_entry_lits(&src[m.next_emit..base], best.ent - 1, n);
             } else if best.rep {
                 self.emit_repeat_lits(&src[m.next_emit..base], n);
