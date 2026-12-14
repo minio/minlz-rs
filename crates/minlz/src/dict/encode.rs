@@ -732,6 +732,30 @@ pub(crate) fn encode_minlz(
     Ok(())
 }
 
+/// Encodes the block after the content of d in buf at a classic level as the body of a stream
+/// chunk at `dst[start..]`, its header varint and a block of type 3, as stream writers keep the
+/// content in front of their blocks. It returns the size, 0 if that isn't smaller than the block,
+/// or None for blocks that the plain encoders write: without content or entries, and below
+/// [`MIN_NON_LITERAL_BLOCK_SIZE`]. `dst` grows as needed and keeps its length.
+pub(crate) fn encode_minlz_chunk(
+    d: &Dict,
+    dst: &mut Vec<u8>,
+    start: usize,
+    buf: &[u8],
+    level: Level,
+) -> Option<usize> {
+    let (s0, n) = (d.content_size(), buf.len() - d.content_size());
+    if s0 == 0 && !d.uses_phrases(level) || n < MIN_NON_LITERAL_BLOCK_SIZE {
+        return None;
+    }
+    let end = start + 4 + n + 2 + ENCODE_SLACK;
+    if dst.len() < end {
+        dst.resize(end, 0);
+    }
+    let m = encode_minlz_block(d, &mut dst[start..end], buf, level);
+    Some(if m < n { m } else { 0 })
+}
+
 /// Encodes buf, the content of d followed by a block, at a classic level to dst as a block from
 /// its header varint, and returns its size, or 0 if the encoder gives up. Go's
 /// `encodeMinLZBlock`.

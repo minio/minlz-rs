@@ -338,7 +338,6 @@ impl Index {
 
     /// Lists the stream `s`, after those listed, so the index is stored in chunk 0x41. The writer
     /// lists the stream it writes when it has a dictionary (`SPEC_DICT.md` 3.4).
-    #[allow(dead_code)] // The writer of streams with a dictionary calls it.
     pub(crate) fn list_stream(&mut self, s: StreamInfo) {
         debug_assert!(self.streams.last().is_none_or(|l| l.offset < s.offset));
         self.streams.push(s);

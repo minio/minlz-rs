@@ -24,16 +24,41 @@
 //!
 //! Bounded to keep memory steady; one pool is sized to
 //! `concurrency + 1` per the MT plan ("one extra in-flight block").
+//!
+//! The pool also holds other buffers, such as the decode buffers of the
+//! parallel decoder, which keep the content of a dictionary.
 
 use std::sync::Mutex;
 
-pub(super) struct BufferPool {
-    inner: Mutex<Vec<Vec<u8>>>,
+/// A buffer a [`BufferPool`] holds.
+pub(super) trait Pooled {
+    /// A new buffer of at least `n` bytes capacity.
+    fn with_capacity(n: usize) -> Self;
+}
+
+impl Pooled for Vec<u8> {
+    fn with_capacity(n: usize) -> Self {
+        Vec::with_capacity(n)
+    }
+}
+
+pub(super) struct BufferPool<T = Vec<u8>> {
+    inner: Mutex<Vec<T>>,
     max_items: usize,
     cap_hint: usize,
 }
 
 impl BufferPool {
+    /// Pop a recycled buffer or allocate a fresh one of at least
+    /// `cap_hint` bytes capacity.  Returns an empty `Vec`.
+    pub(super) fn acquire(&self) -> Vec<u8> {
+        let mut buf = self.reuse();
+        buf.clear();
+        buf
+    }
+}
+
+impl<T: Pooled> BufferPool<T> {
     pub(super) fn new(max_items: usize, cap_hint: usize) -> Self {
         Self {
             inner: Mutex::new(Vec::with_capacity(max_items)),
@@ -42,29 +67,21 @@ impl BufferPool {
         }
     }
 
-    /// Pop a recycled buffer or allocate a fresh one of at least
-    /// `cap_hint` bytes capacity.  Returns an empty `Vec`.
-    pub(super) fn acquire(&self) -> Vec<u8> {
-        let mut buf = self.reuse();
-        buf.clear();
-        buf
-    }
-
     /// [`acquire`](Self::acquire), but a recycled buffer keeps the length and
     /// bytes it was released with.
-    pub(super) fn reuse(&self) -> Vec<u8> {
+    pub(super) fn reuse(&self) -> T {
         // `lock().unwrap()` only panics if another thread panicked while
         // holding this lock; that propagates a pre-existing worker panic
         // rather than introducing a new failure mode.
         if let Some(buf) = self.inner.lock().unwrap().pop() {
             return buf;
         }
-        Vec::with_capacity(self.cap_hint)
+        T::with_capacity(self.cap_hint)
     }
 
     /// Return a buffer to the pool.  If the pool is full, the buffer is
     /// dropped.
-    pub(super) fn release(&self, buf: Vec<u8>) {
+    pub(super) fn release(&self, buf: T) {
         // Lock poison only propagates a prior worker panic (see `acquire`).
         let mut guard = self.inner.lock().unwrap();
         if guard.len() < self.max_items {

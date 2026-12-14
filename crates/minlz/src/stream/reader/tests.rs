@@ -889,7 +889,7 @@ fn find_chunk(b: &[u8], nth: usize, pick: impl Fn(u8) -> bool) -> usize {
 /// Ports `TestReaderEmptyStream` (`minlz_test.go`): an EOF chunk directly
 /// after an EOF chunk is an empty stream, so if it has a size, the size must
 /// be 0 (SPEC.md 4.6), also after a `ReadSeeker` jump. The writer writes only
-/// an EOF chunk (and the index) for empty input.
+/// an EOF chunk for empty input, without an index, as Go (`TestIndexEmptyStream`).
 #[test]
 #[cfg_attr(miri, ignore = "200 KB streams too slow for miri")]
 fn reader_empty_stream() {
@@ -899,10 +899,7 @@ fn reader_empty_stream() {
         WriterBuilder::new().block_size(64 << 10).append_index(),
     );
     let empty = write_stream(b"", WriterBuilder::new().append_index());
-    assert!(
-        empty.starts_with(&[CHUNK_TYPE_EOF, 1, 0, 0, 0]),
-        "empty: {empty:x?}"
-    );
+    assert_eq!(empty, [CHUNK_TYPE_EOF, 1, 0, 0, 0], "empty");
     let mt = MtWriterBuilder::new()
         .concurrency(2)
         .append_index()
@@ -911,9 +908,14 @@ fn reader_empty_stream() {
         .finish()
         .unwrap();
     assert!(mt == empty, "MtWriter: {mt:x?}");
-    let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&empty))).unwrap();
-    assert_eq!(rs.seek(SeekFrom::End(0)).unwrap(), 0, "ReadSeeker: Seek");
-    assert_eq!(rs.read_at(&mut [0; 8], 0).unwrap(), 0, "ReadSeeker: ReadAt");
+    let (_, idx) = WriterBuilder::new()
+        .padding(64)
+        .build(Vec::new())
+        .unwrap()
+        .close_index()
+        .unwrap();
+    assert!(idx.is_empty(), "close_index of an empty stream: {idx:x?}");
+    assert!(ReadSeeker::new(Reader::new(Cursor::new(&empty))).is_err());
     let cases = [
         ("a+empty", [&a[..], &empty].concat(), Some(data.clone())),
         ("empty+a", [&empty[..], &a].concat(), Some(data.clone())),
