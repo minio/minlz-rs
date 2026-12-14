@@ -381,8 +381,11 @@ fn class_tables() {
             }
         }
     }
-    // The tables of Smallest with setup C aren't the dictionary's.
-    assert_eq!(seen, [true, true, true, true, true, true, false]);
+    // The tables of Smallest with setup C aren't the dictionary's, nor are the SIMD classes.
+    assert_eq!(
+        seen[..BEST + 1],
+        [true, true, true, true, true, true, false]
+    );
 }
 
 /// Checks that the tables of setup F in the pools of d are as the masters, and the heads of the

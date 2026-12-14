@@ -50,7 +50,7 @@ mod parse_block;
 mod parse_fast;
 mod parse_ultra;
 
-pub(crate) use encode::{MAX_LONG, encode_block_simd, match_at};
+pub(crate) use encode::{MAX_LONG, encode_block_simd, encode_block_simd_dict, match_at};
 
 /// Decodes block, a SIMD block from its flags byte that decodes to size bytes, into dst from
 /// start, keeping `dst[..start]`, which is all dst keeps on error.

@@ -1504,7 +1504,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, short);
+            parse_simd(&mut u, b, 0, 1, (None, false), short);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1548,7 +1548,7 @@ fn ultra_simd_ops() {
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
     let mut u = Parser::new();
-    parse_simd(&mut u, src, false);
+    parse_simd(&mut u, src, 0, 1, (None, false), false);
     let mut first = Stats::new();
     first.init(src);
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
@@ -1602,7 +1602,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), short);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1619,7 +1619,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), true);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,

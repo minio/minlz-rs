@@ -19,9 +19,11 @@ use std::cell::Cell;
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table};
+use crate::block::UltraSnap;
 use crate::block::encode_ultra::{
     self, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
 };
+use crate::{Dict, Level};
 
 /// The largest SIMD block that is parsed twice, to find the streams that are stored.
 const TWO_PASS_MAX: usize = 16 << 10;
@@ -39,37 +41,47 @@ thread_local! {
     static BUFS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Encodes src to dst at LevelUltraSIMD with the state s, the part of Go's `encodeBlockSIMD` for
-/// it, and returns s and the size of the block, or 0.
-pub(super) fn encode(dst: &mut [u8], src: &[u8], s: Box<Scratch>) -> (Box<Scratch>, usize) {
-    // Smaller blocks gain less from short matches than their operations cost to decode.
-    let (s, long) = if src.len() > SAMPLED {
-        let (s, short) = sample_short(s, src);
+/// Encodes src to dst at LevelUltraSIMD with the state s, the part of Go's
+/// `encodeBlockSIMDDict` for it, and returns s and the size of the block, or 0. With d, src is the
+/// content of d followed by the block.
+pub(super) fn encode(
+    dst: &mut [u8],
+    src: &[u8],
+    d: Option<&Dict>,
+    s: Box<Scratch>,
+) -> (Box<Scratch>, usize) {
+    let block = &src[d.map_or(0, Dict::content_size)..];
+    // Smaller blocks gain less from short matches than their operations cost to decode. The
+    // samples are parsed without the content.
+    let (s, long) = if block.len() > SAMPLED {
+        let (s, short) = sample_short(s, block);
         (s, !short)
     } else {
         (s, true)
     };
-    let (mut s, mut n) = run(dst, src, LEVEL_ULTRA, long, s);
-    if try_fallback(&mut s.c, src, n) {
-        (s, n) = fallback(dst, src, n, s);
+    let (mut s, mut n) = run(dst, src, d, LEVEL_ULTRA, long, s);
+    if try_fallback(&mut s.c, block, n) {
+        (s, n) = fallback(dst, src, d, n, s);
     }
-    if src.len() > KEEP_MAX {
+    if block.len() > KEEP_MAX {
         drop(BUFS.take());
     }
     (s, n)
 }
 
-/// Encodes src to out at level with the state s and LevelUltraSIMD's free tables, without short
-/// matches if long, and returns s and the size of the block.
+/// Encodes src, after the content of d if set, to out at level with the state s and
+/// LevelUltraSIMD's free tables, without short matches if long, and returns s and the size of
+/// the block.
 fn run(
     out: &mut [u8],
     src: &[u8],
+    d: Option<&Dict>,
     level: i32,
     long: bool,
     s: Box<Scratch>,
 ) -> (Box<Scratch>, usize) {
     let mut e = Encoder::with_scratch(out, s);
-    (e.free_tables, e.ultra_long) = (true, long);
+    (e.free_tables, e.ultra_long, e.dict) = (true, long, d);
     e.parse(src, level);
     let n = e.finish();
     (e.s, n)
@@ -94,7 +106,7 @@ pub(super) fn sample_short(mut s: Box<Scratch>, src: &[u8]) -> (Box<Scratch>, bo
         let smp = &src[at..at + SAMPLE_SIZE];
         for (size, long) in sizes.iter_mut().zip([false, true]) {
             let m;
-            (s, m) = run(&mut b[..n], smp, LEVEL_ULTRA, long, s);
+            (s, m) = run(&mut b[..n], smp, None, LEVEL_ULTRA, long, s);
             *size += if m == 0 { smp.len() } else { m };
         }
     }
@@ -121,18 +133,24 @@ pub(super) fn try_fallback(c: &mut Coder, src: &[u8], n: usize) -> bool {
     (8 * n) as f64 > 0.9 * h0
 }
 
-/// Encodes src with the parse of LevelSmallestSIMD and the free tables of LevelUltraSIMD, and
-/// moves it to dst when it is smaller than the n bytes there. On data of few symbols without long
-/// matches, such as hex or DNA, the adaptive prices can settle on many short matches: at the
-/// prices they make, each is cheaper than its literals, but fewer matches would cost less in
-/// total. Go's `ultraFallback`.
-fn fallback(dst: &mut [u8], src: &[u8], n: usize, s: Box<Scratch>) -> (Box<Scratch>, usize) {
+/// Encodes src, after the content of d if set, with the parse of LevelSmallestSIMD and the free
+/// tables of LevelUltraSIMD, and moves it to dst when it is smaller than the n bytes there. On
+/// data of few symbols without long matches, such as hex or DNA, the adaptive prices can settle
+/// on many short matches: at the prices they make, each is cheaper than its literals, but fewer
+/// matches would cost less in total. Go's `ultraFallback`.
+fn fallback(
+    dst: &mut [u8],
+    src: &[u8],
+    d: Option<&Dict>,
+    n: usize,
+    s: Box<Scratch>,
+) -> (Box<Scratch>, usize) {
     let mut b = BUFS.take();
     if b.len() < dst.len() {
         b.resize(dst.len(), 0);
     }
     // The block may take the room of dst, no more.
-    let (s, m) = run(&mut b[..dst.len()], src, LEVEL_SMALLEST, false, s);
+    let (s, m) = run(&mut b[..dst.len()], src, d, LEVEL_SMALLEST, false, s);
     let n = if m > 0 && (n == 0 || m < n) {
         dst[..m].copy_from_slice(&b[..m]);
         m
@@ -195,17 +213,23 @@ fn frexp(x: f64) -> (f64, i64) {
 }
 
 impl<'a> Encoder<'a> {
-    /// Parses src for LevelUltraSIMD.
+    /// Parses src for LevelUltraSIMD, from self.pos after the content of a dictionary, whose tree
+    /// the parse copies.
+    // Type 4: with a phrase book, Go's parse also takes its entries.
     pub(super) fn encode_block_ultra(&mut self, src: &'a [u8]) {
         let mut u = encode_ultra::get();
-        parse_simd(&mut u, src, !self.ultra_long);
+        let snap = match self.dict {
+            Some(d) if self.pos > 0 => d.ultra_snap(Level::UltraSimd, src),
+            _ => (None, false),
+        };
+        parse_simd(&mut u, src, self.pos, self.rep, snap, !self.ultra_long);
         self.emit_ultra(src, &u.seqs);
         encode_ultra::put(u, src.len());
     }
 
-    /// Adds seqs and the literals after them. Go's `ultraEmitSIMD`.
+    /// Adds seqs, which start at self.pos, and the literals after them. Go's `ultraEmitSIMD`.
     pub(super) fn emit_ultra(&mut self, src: &'a [u8], seqs: &[Seq]) {
-        let mut anchor = 0;
+        let mut anchor = self.pos;
         for q in seqs {
             let (ml, off) = (q.ml as usize, q.off as usize);
             let lits = &src[anchor..anchor + q.ll as usize];
@@ -234,26 +258,35 @@ impl<'a> Encoder<'a> {
     }
 }
 
-/// Sets u.seqs to the sequences of src for a SIMD block. With short, the parse also takes repeats
-/// of 1 byte and new offsets of 3, which pay on binary data: a byte at the repeat offset or 3
-/// nearby bytes cost less than their literals. Each operation then costs OP_COST more, so only
-/// those that save more than that are taken. Go's `parseSIMD`.
-pub(super) fn parse_simd(u: &mut Parser, src: &[u8], short: bool) {
+/// Sets u.seqs to the sequences of src for a SIMD block, which starts at s0 with repeat offset r0,
+/// after the content of a dictionary whose tree snap has, if set (see `Parser::parse`). With
+/// short, the parse also takes repeats of 1 byte and new offsets of 3, which pay on binary data: a
+/// byte at the repeat offset or 3 nearby bytes cost less than their literals. Each operation then
+/// costs OP_COST more, so only those that save more than that are taken. Go's `parseSIMD`.
+pub(super) fn parse_simd(
+    u: &mut Parser,
+    src: &[u8],
+    s0: usize,
+    r0: usize,
+    snap: (Option<&UltraSnap>, bool),
+    short: bool,
+) {
     (u.simd, u.min_rep, u.max_off) = (true, 2, src.len() - 1);
     (u.short, u.op_cost) = (short, 0);
     if short {
         (u.min_rep, u.op_cost) = (1, OP_COST);
     }
-    u.st.init(src);
-    if src.len() > STORED_MAX && src.len() <= TWO_PASS_MAX {
+    u.st.init(&src[s0..]);
+    let n = src.len() - s0;
+    if n > STORED_MAX && n <= TWO_PASS_MAX {
         // Streams of few values are stored, which the statistics don't know. A first parse finds
         // them, and its statistics start the second, as zstd's first block.
         let first = u.st;
-        u.parse(src, 0, 1, (None, false));
+        u.parse(src, s0, r0, snap);
         u.st.stored = stored_streams(&u.st, &first);
         u.st.rescale();
     }
-    u.parse(src, 0, 1, (None, false));
+    u.parse(src, s0, r0, snap);
 }
 
 /// Returns the stored bits of the operation streams whose values from first to cur put stores:
