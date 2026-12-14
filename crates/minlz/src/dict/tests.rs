@@ -65,6 +65,7 @@ fn book(entries: &[&[u8]]) -> Vec<u8> {
 /// "comment ✓ " plus `len % 7` x's. Content is Tom Sawyer repeated 10 times; small ones are
 /// literal.
 #[test]
+#[cfg_attr(miri, ignore = "reads testdata")]
 fn from_content_matches_go() {
     let text = twain10();
     let cases: &[(&[u8], Option<usize>, u64, &str)] = &[
@@ -327,6 +328,7 @@ fn id_display() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "reads testdata")]
 fn plain_blocks_roundtrip() {
     let text = twain10();
     let d = Dict::from_content(&text[..1000], None).unwrap();

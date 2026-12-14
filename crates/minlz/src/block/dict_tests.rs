@@ -357,6 +357,14 @@ fn decode_guarded(
 fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     let got = d.decode(&mut out, block).map(|()| out);
+    let want = reference_decode(d, block);
+    assert_eq!(
+        got.as_ref().ok(),
+        want.as_ref().ok(),
+        "reference: {:?} vs {:?}",
+        got.as_ref().err(),
+        want.as_ref().err()
+    );
     let Ok(Some(blk)) = d.block_header(block) else {
         return got;
     };
@@ -387,6 +395,25 @@ fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> 
         assert_eq!(first, got, "entry points");
     }
     got
+}
+
+/// Decodes `block` with the reference decoder and `d` parsed by the reference.
+fn reference_decode(d: &Dict, block: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::reference::{RefDict, decode_block_dict, parse_dict};
+    thread_local! {
+        static DICTS: std::cell::RefCell<Vec<(u64, std::rc::Rc<RefDict>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rd = DICTS.with_borrow_mut(|ds| {
+        if let Some((_, r)) = ds.iter().find(|(id, _)| *id == d.id()) {
+            return r.clone();
+        }
+        let r = std::rc::Rc::new(
+            parse_dict(d.as_bytes()).expect("the reference parses the dictionary"),
+        );
+        ds.push((d.id(), r.clone()));
+        r
+    });
+    decode_block_dict(block, Some(&rd))
 }
 
 /// `decode_all` must give `want`.

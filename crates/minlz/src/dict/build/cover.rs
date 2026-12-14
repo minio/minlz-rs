@@ -27,7 +27,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-#[cfg(test)]
+// The tests read files, and fastCover has no unsafe code for Miri to check.
+#[cfg(all(test, not(miri)))]
 mod tests;
 
 /// The fastCover parameters, named as in zstd.
