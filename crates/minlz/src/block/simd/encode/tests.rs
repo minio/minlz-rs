@@ -1634,7 +1634,7 @@ fn ultra_short_repeats() {
     }
     u.ms = vec![Match { off: REP, len: 3 }];
     let r0 = u.rep_for(REP, 0);
-    u.relax(0, 3, r0, false);
+    u.relax::<false>(0, 3, r0);
     assert_eq!(
         u.opt[3].mlen, 0,
         "priced a repeat of {} bytes without literals",
