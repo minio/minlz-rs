@@ -25,6 +25,7 @@
 use std::cell::Cell;
 use std::sync::Mutex;
 
+use super::Sink;
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_literal, emit_literal_size_n, emit_repeat,
     encode_copy2,
@@ -182,18 +183,20 @@ pub(super) fn put(u: Box<Parser>, n: usize) {
 /// Encodes src as `encode_l3::encode_block` does, and shares its assumptions, except that src
 /// may be short: the encoders of streams get the last block of any size. Go's `encodeBlockUltra`.
 pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
-    classic(dst, src, None).0
+    classic::<()>(dst, src, None).0
 }
 
 /// Encodes the block after the content in buf, as a block of type 5 if d has a phrase book, and
-/// reports whether it has entries. Go's `(d *Dict) encodeBlockUltra`.
-pub(super) fn encode_dict(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
-    classic(dst, buf, Some(d))
+/// reports whether it has entries, which S gets with the copies. Go's `(d *Dict)
+/// encodeBlockUltra`.
+pub(super) fn encode_dict<S: Sink>(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
+    classic::<S>(dst, buf, Some(d))
 }
 
 /// Encodes src, or with a dictionary d the block after its content in src, as a block of type 5
-/// if d has a phrase book, and reports whether it has entries. Go's `ultraClassic`.
-fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> (usize, bool) {
+/// if d has a phrase book, and reports whether it has entries, which S gets with the copies.
+/// Go's `ultraClassic`.
+fn classic<S: Sink>(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> (usize, bool) {
     let mut u = get();
     // Offsets are below src.len(), which sizes the tree.
     (u.simd, u.min_rep) = (false, 3);
@@ -206,7 +209,7 @@ fn classic(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> (usize, bool) {
         ph = d.phrases().map(|p| p.chains());
     }
     u.parse(src, s0, r0, snap, ph);
-    let r = emit_classic(dst, src, &u.seqs, s0, r0, ph.is_some());
+    let r = emit_classic::<S>(dst, src, &u.seqs, s0, r0, ph.is_some());
     put(u, src.len());
     r
 }
@@ -1179,9 +1182,8 @@ fn classic_copy(off: usize, ml: usize, litlen: usize) -> usize {
 
 /// Writes seqs and the literals after them to dst, and returns the size, or 0 if src doesn't
 /// compress. seqs start at s0 with repeat offset r0. With t5, the block is of type 5, and it
-/// reports whether it has entries. Go's `ultraEmitClassic`.
-// Sink: Go's emitter gives the builder's sink the entries and copies.
-fn emit_classic(
+/// reports whether it has entries, which S gets with the copies. Go's `ultraEmitClassic`.
+fn emit_classic<S: Sink>(
     dst: &mut [u8],
     src: &[u8],
     seqs: &[Seq],
@@ -1208,11 +1210,15 @@ fn emit_classic(
             d += emit_op(&mut dst[d..], lits, off, ml, rep, t5);
         }
         if q.off & ENTRY == 0 {
-            // Sink: copy(anchor + nl - s0, ml, off, off == rep).
+            if S::ON {
+                S::copy(anchor + nl - s0, ml, off, off == rep);
+            }
             rep = off;
         } else {
             ents = true;
-            // Sink: entry(off & !ENTRY).
+            if S::ON {
+                S::entry(off & !(ENTRY as usize));
+            }
         }
         anchor += nl + ml;
         if d as isize > limit {
