@@ -10,11 +10,14 @@
 //	dictgo buildstream -levels L,L -bs N [-size N] [-effort N] [-concurrency N] OUTDIR FILE
 //	                                                    minlz.BuildStreamDicts
 //	dictgo fixtures [-text FILE] ZIP
+//	dictgo strip DICT OUT                               DICT without its phrase book and comment (a new ID)
 //
 // See _DICT_PORT.md and crates/minlz/tests/dict_fixtures.rs.
 package main
 
 import (
+	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -119,6 +122,14 @@ func main() {
 		builds, err := minlz.BuildStreamDicts(f, st.Size(), *bs, levels(*lvls), opts...)
 		check(err)
 		writeBuilds(fs.Arg(0), builds)
+	case cmd == "strip" && n == 2:
+		b, err := os.ReadFile(fs.Arg(0))
+		check(err)
+		out, err := stripPhrases(b)
+		check(err)
+		_, err = minlz.ParseDict(out)
+		check(err)
+		check(os.WriteFile(fs.Arg(1), out, 0o644))
 	case cmd == "fixtures" && n == 1:
 		t, err := os.ReadFile(*text)
 		check(err)
@@ -134,4 +145,53 @@ func writeBuilds(dir string, builds []minlz.DictBuild) {
 		check(os.WriteFile(filepath.Join(dir, fmt.Sprintf("L%d.mzd", b.Level)), b.Dict.Bytes(), 0o644))
 		fmt.Printf("L%d %016x %d bytes, test samples %d -> %d\n", b.Level, b.Dict.ID(), len(b.Dict.Bytes()), b.Without, b.Size)
 	}
+}
+
+// stripPhrases returns the dictionary b (SPEC_DICT.md 1) without its phrase book and comment, with the ID of that.
+// The Rust tests compare blocks of type 2 that select dictionary tables with it: with a phrase book, the SIMD levels
+// take entries.
+func stripPhrases(b []byte) ([]byte, error) {
+	const (
+		flagRepeat, flagTables, flagPhrases, flagComment = 1, 2, 4, 8
+	)
+	if len(b) < 10 {
+		return nil, errors.New("too short")
+	}
+	flags, rest := b[8], b[9:]
+	section := func() ([]byte, error) {
+		v, n := binary.Uvarint(rest)
+		if n <= 0 || v > uint64(len(rest)-n) {
+			return nil, errors.New("bad section")
+		}
+		sec := rest[:n+int(v)]
+		rest = rest[n+int(v):]
+		return sec, nil
+	}
+	out := []byte{flags &^ (flagPhrases | flagComment)}
+	if flags&flagComment != 0 {
+		if _, err := section(); err != nil {
+			return nil, err
+		}
+	}
+	if flags&flagRepeat != 0 {
+		_, n := binary.Uvarint(rest)
+		if n <= 0 {
+			return nil, errors.New("bad repeat")
+		}
+		out, rest = append(out, rest[:n]...), rest[n:]
+	}
+	if flags&flagTables != 0 {
+		sec, err := section()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sec...)
+	}
+	if flags&flagPhrases != 0 {
+		if _, err := section(); err != nil {
+			return nil, err
+		}
+	}
+	out = append(out, rest...)
+	return append(binary.LittleEndian.AppendUint64(nil, xxh3Hash(out)), out...), nil
 }
