@@ -398,7 +398,6 @@ pub(crate) fn decode_dict_at(
 ///
 /// # Panics
 /// If `dst` is shorter than the content.
-#[allow(dead_code)] // The stream reader calls it.
 pub(crate) fn append_decoded_dict_after_content(
     dst: &mut Vec<u8>,
     dict: &Dict,
@@ -662,11 +661,6 @@ pub(crate) fn append_decoded_chunk_body(dst: &mut Vec<u8>, body: &[u8]) -> Resul
         dst.set_len(start + dlen);
     }
     Ok(())
-}
-
-/// Return the uncompressed length of a MinLZ stream-chunk body.
-pub(crate) fn decoded_len_chunk_body(body: &[u8]) -> Result<usize, Error> {
-    split_chunk_body(body).map(|(dlen, _)| dlen)
 }
 
 /// Split a chunk body into `dlen` and the compressed bytes.  Unlike a

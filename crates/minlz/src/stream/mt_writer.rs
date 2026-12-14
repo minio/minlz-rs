@@ -39,14 +39,15 @@ use crate::dict::Dict;
 use crate::index::Index;
 
 use super::format::{
-    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_PADDING, DEFAULT_BLOCK_SIZE,
-    MAX_BLOCK_SIZE, MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
-    MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, put_uvarint,
+    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, DEFAULT_BLOCK_SIZE, MAX_USER_CHUNK_SIZE,
+    MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE,
+    put_uvarint,
 };
 use super::mt_pool::BufferPool;
 use super::writer::{
-    StreamDict, Written, check_config, dict_index_unsupported, encode_block, put_chunk_header,
-    put_uncompressed_header, simd_stream, stream_start,
+    StreamDict, Written, check_config, encode_block, index_with_padding, pad_size,
+    put_chunk_header, put_uncompressed_header, reset_index, simd_stream, stream_start,
+    write_padding,
 };
 
 /// One item in the per-stream order queue.  The writer thread drains
@@ -377,12 +378,7 @@ impl MtWriterBuilder {
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`](super::Error::Config) as
     /// [`WriterBuilder::build`](super::WriterBuilder::build).
     pub fn build<W: Write + Send + 'static>(self, w: W) -> io::Result<MtWriter<W>> {
-        check_config(
-            self.block_size,
-            self.padding,
-            self.dict.as_ref(),
-            self.append_index,
-        )?;
+        check_config(self.block_size, self.padding, self.dict.as_ref())?;
         let concurrency = super::worker_count(self.concurrency);
         Ok(MtWriter::with_builder(w, self, concurrency))
     }
@@ -477,11 +473,11 @@ impl<W: Write + Send + 'static> MtWriter<W> {
             .clone()
             .unwrap_or_else(|| engine.input_pool.clone());
         let obuf_pool_w = engine.obuf_pool.clone();
-        // Indexes of streams with a dictionary list them (0x41), which this writer can't yet.
-        let has_index = (b.generate_index || b.append_index) && b.dict.is_none();
+        let has_index = b.generate_index || b.append_index;
         let writer_index = if has_index {
             let mut idx = Index::default();
-            idx.reset(b.block_size);
+            let simd = simd_stream(b.level, b.uncompressed);
+            reset_index(&mut idx, b.block_size, simd, b.dict.as_ref());
             // Totals stay unknown (None) until `append_to` records them at close.
             Some(idx)
         } else {
@@ -604,11 +600,8 @@ impl<W: Write + Send + 'static> MtWriter<W> {
 
     /// Like [`Self::finish`] but also returns the encoded index, as
     /// [`Writer::close_index`](super::Writer::close_index) does.
-    /// Requires `generate_index` (the default) to have been left enabled, and no dictionary.
+    /// Requires `generate_index` (the default) to have been left enabled.
     pub fn close_index(mut self) -> io::Result<(W, Vec<u8>)> {
-        if self.dict.is_some() {
-            return Err(dict_index_unsupported());
-        }
         if !self.has_index {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -989,31 +982,27 @@ fn writer_loop<W: Write + Send + 'static>(
             }
         };
         // Wire order from here matches Go's `writer.go:closeIndex`:
-        // data → EOF → padding → index.  Padding is emitted *before*
-        // the index but its size includes the index length, so the
-        // total compressed size is aligned to `padding`.
+        // data → EOF → padding → index.  The index counts the padding in
+        // its compressed size, and with `append_index` the padding aligns
+        // the end of the index.
         let mut idx_bytes = Vec::new();
+        let mut pad = pad_size(comp_written, padding);
+        // An empty stream has nothing to seek to.
         if (build_index || append_index)
+            && uncomp_written > 0
             && let Some(idx) = index.as_mut()
         {
-            // `total_compressed` is bytes-before-index; if padding will
-            // be added, store -1 (unknown) so seekers don't rely on it.
-            let comp_total = if padding <= 1 {
-                Some(comp_written)
-            } else {
-                None
-            };
-            idx.append_to(&mut idx_bytes, Some(uncomp_written), comp_total)
-                .map_err(|e| record(&err_slot, e))?;
-            if append_index {
-                comp_written += idx_bytes.len() as u64;
-            }
+            pad = index_with_padding(
+                idx,
+                &mut idx_bytes,
+                uncomp_written,
+                comp_written,
+                padding,
+                append_index,
+            )
+            .map_err(|e| record(&err_slot, e))?;
         }
-
-        if padding > 1 {
-            emit_mt_padding(&mut w, &mut comp_written, padding, &err_slot)?;
-        }
-
+        write_padding(&mut w, pad).map_err(|e| record(&err_slot, e))?;
         if append_index {
             w.write_all(&idx_bytes).map_err(|e| record(&err_slot, e))?;
         }
@@ -1022,44 +1011,6 @@ fn writer_loop<W: Write + Send + 'static>(
     })();
     let payload = res.map(|idx_bytes| (w, idx_bytes));
     let _ = finish_tx.send(payload);
-}
-
-/// Emit a single padding (`0xfe`) chunk so that the total bytes
-/// written (`*comp_written`, including the upcoming index chunk for
-/// `append_index = true`) is aligned to `multiple`.  Zero body — the
-/// decoder skips the chunk regardless of payload.  Mirrors the ST
-/// writer's `emit_padding` (`stream/writer.rs`).
-fn emit_mt_padding<W: Write>(
-    w: &mut W,
-    comp_written: &mut u64,
-    multiple: u32,
-    err_slot: &Arc<Mutex<Option<io::Error>>>,
-) -> io::Result<()> {
-    let multiple = multiple as u64;
-    let leftover = *comp_written % multiple;
-    if leftover == 0 {
-        return Ok(());
-    }
-    let mut to_add = multiple - leftover;
-    while to_add < CHUNK_HEADER_SIZE as u64 {
-        to_add += multiple;
-    }
-    if to_add as usize > MAX_BLOCK_SIZE + CHUNK_HEADER_SIZE {
-        return Ok(());
-    }
-    let body_len = (to_add as usize) - CHUNK_HEADER_SIZE;
-    let mut hdr = [0u8; CHUNK_HEADER_SIZE];
-    put_chunk_header(&mut hdr, CHUNK_TYPE_PADDING, body_len);
-    w.write_all(&hdr).map_err(|e| record(err_slot, e))?;
-    let zeros = [0u8; 4096];
-    let mut remaining = body_len;
-    while remaining > 0 {
-        let n = remaining.min(zeros.len());
-        w.write_all(&zeros[..n]).map_err(|e| record(err_slot, e))?;
-        remaining -= n;
-    }
-    *comp_written += to_add;
-    Ok(())
 }
 
 fn record(slot: &Arc<Mutex<Option<io::Error>>>, e: io::Error) -> io::Error {

@@ -511,20 +511,22 @@ fn mt_padding_plus_index_aligns_and_reads() {
         .build(Vec::<u8>::new())
         .unwrap();
     w.write_all(&payload).unwrap();
-    let buf = w.finish().unwrap();
+    let stream = w.finish().unwrap();
     assert_eq!(
-        buf.len() % multiple as usize,
+        stream.len() % multiple as usize,
         0,
         "stream len {} not a multiple of {}",
-        buf.len(),
+        stream.len(),
         multiple
     );
     // ReadSeeker still finds the index at the tail.
-    let reader = Reader::new(Cursor::new(buf));
+    let reader = Reader::new(Cursor::new(&stream));
     let mut rs = ReadSeeker::new(reader).expect("ReadSeeker::new");
     assert_eq!(rs.index().total_uncompressed(), Some(payload.len() as u64));
-    // total_compressed must be unknown (None) when padding is in play.
-    assert_eq!(rs.index().total_compressed(), None);
+    // The compressed size counts the padding: the index chunk follows it (SPEC.md 4.12.1).
+    let at = rs.index().total_compressed().unwrap() as usize;
+    let chunk_len = crate::stream::format::read_chunk_len(&stream[at + 1..]);
+    assert_eq!(at + 4 + chunk_len, stream.len());
     // Random read still works.
     let mut buf = [0u8; 512];
     let off = (payload.len() / 2) as u64;

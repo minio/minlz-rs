@@ -1057,15 +1057,6 @@ pub(super) fn decode_minlz_block(
     res.map_err(|e| Error::Block(e).into())
 }
 
-/// Returns the decoded size and the SIMD block of the payload of a SIMD chunk
-/// (Go `simdChunkHeader`), whose block doesn't use a dictionary.
-pub(crate) fn simd_chunk_header(payload: &[u8], max_block: usize) -> Result<(usize, &[u8])> {
-    match simd_chunk_block(payload, max_block)? {
-        (n, 1, block) => Ok((n, block)),
-        _ => Err(Error::Corrupt.into()),
-    }
-}
-
 /// Returns the decoded size, the type and the SIMD block of the payload of a SIMD chunk
 /// (Go `simdChunkBlock`). As for [`minlz_chunk_header`], types other than 1, 2 and 4 are corrupt.
 pub(super) fn simd_chunk_block(payload: &[u8], max_block: usize) -> Result<(usize, u8, &[u8])> {

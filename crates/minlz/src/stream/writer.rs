@@ -23,7 +23,7 @@ use std::io::{self, Write};
 
 use crate::block::{self, ChunkBlock};
 use crate::dict::Dict;
-use crate::index::Index;
+use crate::index::{Index, StreamInfo};
 use crate::xxh3;
 
 use super::crc::masked_crc32c;
@@ -31,7 +31,7 @@ use super::error::Error;
 use super::format::{
     CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_EOF,
     CHUNK_TYPE_MINLZ_COMPRESSED_DATA, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_PADDING,
-    CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE, DICT_ID_SIZE, MAX_BLOCK_SIZE,
+    CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE, DICT_ID_SIZE, MAGIC_BODY, MAX_BLOCK_SIZE,
     MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_BLOCK_SIZE,
     MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, make_dict_stream_header, make_stream_header,
     put_uvarint,
@@ -104,8 +104,7 @@ impl WriterBuilder {
     /// smaller, as described at [`block_size`](Self::block_size). Equivalent to Go's `WriterDict`.
     ///
     /// Streams with a dictionary need a decoder for MinLZ format specification v1.2 or later.
-    /// Their indexes are not written yet: [`append_index`](Self::append_index) makes
-    /// [`build`](Self::build) fail, and [`Writer::close_index`] fails.
+    /// Their indexes list the stream, in chunk 0x41 (`SPEC_DICT.md` 3.4).
     pub fn dict(mut self, d: Dict) -> Self {
         self.dict = Some(StreamDict {
             dict: d,
@@ -180,15 +179,10 @@ impl WriterBuilder {
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`] if `block_size` is outside
-    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or not larger than the content of the dictionary,
-    /// `padding` exceeds `MAX_BLOCK_SIZE`, or `append_index` is set with a dictionary.
+    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or not larger than the content of the dictionary, or
+    /// `padding` exceeds `MAX_BLOCK_SIZE`.
     pub fn build<W: Write>(self, w: W) -> io::Result<Writer<W>> {
-        check_config(
-            self.block_size,
-            self.padding,
-            self.dict.as_ref(),
-            self.append_index,
-        )?;
+        check_config(self.block_size, self.padding, self.dict.as_ref())?;
         Ok(Writer::with_builder(w, self))
     }
 }
@@ -241,10 +235,10 @@ impl<W: Write> Writer<W> {
         if let Some(sd) = &b.dict {
             ibuf.extend_from_slice(sd.dict.content().bytes());
         }
-        // Indexes of streams with a dictionary list them (0x41), which this writer can't yet.
-        let index = if (b.generate_index || b.append_index) && b.dict.is_none() {
+        let index = if b.generate_index || b.append_index {
             let mut idx = Index::default();
-            idx.reset(b.block_size);
+            let simd = simd_stream(b.level, b.uncompressed);
+            reset_index(&mut idx, b.block_size, simd, b.dict.as_ref());
             Some(idx)
         } else {
             None
@@ -280,7 +274,8 @@ impl<W: Write> Writer<W> {
         self.comp_written = 0;
         self.err = None;
         if let Some(idx) = self.index.as_mut() {
-            idx.reset(self.max_block);
+            let simd = simd_stream(self.level, self.uncompressed);
+            reset_index(idx, self.max_block, simd, self.dict.as_ref());
         }
     }
 
@@ -350,14 +345,11 @@ impl<W: Write> Writer<W> {
     }
 
     /// Like [`Self::finish`] but also returns the encoded index bytes.
-    /// Requires `generate_index` (the default) to have been left enabled, and no dictionary:
-    /// indexes of streams with a dictionary are not written yet.
+    /// Requires `generate_index` (the default) to have been left enabled. An empty stream has
+    /// nothing to seek to, so its index is empty, as Go's `CloseIndex` returns none.
     pub fn close_index(mut self) -> io::Result<(W, Vec<u8>)> {
         if let Some(e) = self.err.take() {
             return Err(e);
-        }
-        if self.dict.is_some() {
-            return Err(dict_index_unsupported());
         }
         if self.index.is_none() {
             return Err(io::Error::new(
@@ -379,37 +371,29 @@ impl<W: Write> Writer<W> {
         self.emit_eof()?;
 
         let mut index_bytes = Vec::new();
-        if build_index {
-            // SAFETY: `build_index` implies `generate_index` (set true
+        let mut padding = pad_size(self.comp_written, self.padding);
+        // An empty stream has nothing to seek to.
+        if build_index && self.uncomp_written > 0 {
+            // `build_index` implies `generate_index` (set true
             // for finish() only via `append_index = true` and for
             // close_index() only after the `is_none()` guard above).
             let idx = self
                 .index
                 .as_mut()
                 .expect("build_index implies generate_index");
-            let comp_total = if self.padding <= 1 {
-                Some(self.comp_written)
-            } else {
-                None
-            };
-            idx.append_to(&mut index_bytes, Some(self.uncomp_written), comp_total)?;
-            if self.append_index {
-                // Count the index toward written bytes so the padding
-                // size calc below sees the right total.
-                self.comp_written += index_bytes.len() as u64;
-            }
+            padding = index_with_padding(
+                idx,
+                &mut index_bytes,
+                self.uncomp_written,
+                self.comp_written,
+                self.padding,
+                self.append_index,
+            )?;
         }
-
-        self.emit_padding()?;
-
+        let res = write_padding(&mut self.w, padding);
+        self.track(res, padding)?;
         if self.append_index && !index_bytes.is_empty() {
-            // The +len() bump happened above; write the bytes here
-            // without re-counting them.
-            self.w.write_all(&index_bytes).map_err(|e| {
-                let cloned = clone_io_err(&e);
-                self.err = Some(e);
-                cloned
-            })?;
+            self.write_all_tracked(&index_bytes)?;
         }
 
         self.w.flush()?;
@@ -498,45 +482,16 @@ impl<W: Write> Writer<W> {
         self.write_all_tracked(&tmp[..CHUNK_HEADER_SIZE + n])
     }
 
-    fn emit_padding(&mut self) -> io::Result<()> {
-        if self.padding < 2 {
-            return Ok(());
-        }
-        let multiple = self.padding as u64;
-        let leftover = self.comp_written % multiple;
-        if leftover == 0 {
-            return Ok(());
-        }
-        let mut to_add = multiple - leftover;
-        // Padding chunk has a 4-byte header; pad-target must accommodate it.
-        while to_add < CHUNK_HEADER_SIZE as u64 {
-            to_add += multiple;
-        }
-        if to_add as usize > MAX_BLOCK_SIZE + CHUNK_HEADER_SIZE {
-            // Should never happen — `padding ≤ MAX_BLOCK_SIZE` by the
-            // builder check.
-            return Ok(());
-        }
-        let body_len = (to_add as usize) - CHUNK_HEADER_SIZE;
-        let mut hdr = [0u8; CHUNK_HEADER_SIZE];
-        put_chunk_header(&mut hdr, CHUNK_TYPE_PADDING, body_len);
-        self.write_all_tracked(&hdr)?;
-        // Stream zero bytes in fixed-size chunks rather than allocating a
-        // body_len-sized Vec (body_len can be up to MAX_BLOCK_SIZE).
-        let zeros = [0u8; 4096];
-        let mut remaining = body_len;
-        while remaining > 0 {
-            let n = remaining.min(zeros.len());
-            self.write_all_tracked(&zeros[..n])?;
-            remaining -= n;
-        }
-        Ok(())
+    fn write_all_tracked(&mut self, p: &[u8]) -> io::Result<()> {
+        let res = self.w.write_all(p);
+        self.track(res, p.len() as u64)
     }
 
-    fn write_all_tracked(&mut self, p: &[u8]) -> io::Result<()> {
-        match self.w.write_all(p) {
+    /// Counts `n` bytes written if `res` is ok, and else keeps the error.
+    fn track(&mut self, res: io::Result<()>, n: u64) -> io::Result<()> {
+        match res {
             Ok(()) => {
-                self.comp_written += p.len() as u64;
+                self.comp_written += n;
                 Ok(())
             }
             Err(e) => {
@@ -605,12 +560,11 @@ pub(super) fn simd_stream(level: block::Level, uncompressed: bool) -> bool {
     !uncompressed && level.is_simd()
 }
 
-/// Checks the options that both writers take (`block_size`, `padding`, `dict`, `append_index`).
+/// Checks the options that both writers take (`block_size`, `padding`, `dict`).
 pub(super) fn check_config(
     block_size: usize,
     padding: u32,
     dict: Option<&StreamDict>,
-    append_index: bool,
 ) -> io::Result<()> {
     if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
         return Err(Error::Config("block_size must be in [MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]").into());
@@ -625,23 +579,105 @@ pub(super) fn check_config(
                 Error::Config("block_size must be larger than the dictionary content").into(),
             );
         }
-        if append_index {
-            return Err(Error::Config(
-                "indexes of streams with a dictionary are not supported yet",
-            )
-            .into());
-        }
     }
     Ok(())
 }
 
-/// The error of `close_index` for streams with a dictionary, whose index would have to list them
-/// (chunk 0x41, `SPEC_DICT.md` 3.4): a 0x40 index of them would be wrong.
-pub(super) fn dict_index_unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "minlz: indexes of streams with a dictionary are not supported yet",
-    )
+/// Resets `idx` for a stream of a writer, with the maximum block size `max_block`. With a
+/// dictionary the index lists the stream, at offset 0, so it is written as a 0x41 chunk
+/// (`SPEC_DICT.md` 3.4, Go `Writer.Reset`): every entry is in the stream, after its dictionary
+/// chunk.
+pub(super) fn reset_index(
+    idx: &mut Index,
+    max_block: usize,
+    simd: bool,
+    dict: Option<&StreamDict>,
+) {
+    idx.reset(max_block);
+    if let Some(sd) = dict {
+        let id = make_dict_stream_header(max_block, simd);
+        let mut s = StreamInfo::new(0, &id[CHUNK_HEADER_SIZE + MAGIC_BODY.len()..])
+            .expect("the writer's stream identifier is valid");
+        let size = if sd.by_id {
+            0
+        } else {
+            CHUNK_HEADER_SIZE + sd.dict.bare().len()
+        };
+        s.set_dict(sd.dict.id(), size);
+        idx.list_stream(s);
+    }
+}
+
+/// Returns the size of the padding after `written` bytes that makes them a multiple of `pad`, 0
+/// or at least a chunk header (Go `calcSkippableFrame`). A `pad` below 2 pads nothing.
+pub(super) fn pad_size(written: u64, pad: u32) -> u64 {
+    let pad = pad as u64;
+    if pad < 2 || written % pad == 0 {
+        return 0;
+    }
+    let mut n = pad - written % pad;
+    while n < CHUNK_HEADER_SIZE as u64 {
+        n += pad;
+    }
+    n
+}
+
+/// Writes the index `idx` of a stream of `uncomp` bytes, which is `written` bytes compressed, to
+/// `dst`, and returns the size of the padding that goes before the index (Go `closeIndex`). The
+/// compressed size in the index counts the padding (`SPEC.md` 4.12.1); padding that makes that
+/// size, and so the index, longer is then for the longer index. With `appended`, the stream ends
+/// with the index, which the padding then aligns.
+pub(super) fn index_with_padding(
+    idx: &mut Index,
+    dst: &mut Vec<u8>,
+    uncomp: u64,
+    written: u64,
+    pad: u32,
+    appended: bool,
+) -> io::Result<u64> {
+    let mut comp = written;
+    idx.append_to(dst, Some(uncomp), Some(comp))?;
+    let mut n = 0;
+    while pad > 1 && dst.len() != n {
+        n = dst.len();
+        let end = written + if appended { n as u64 } else { 0 };
+        comp = written + pad_size(end, pad);
+        dst.clear();
+        idx.append_to(dst, Some(uncomp), Some(comp))?;
+        while dst.len() < n {
+            // Whole units keep the alignment, and at least 4 bytes leave room for a chunk header.
+            let pad = pad as u64;
+            comp += pad * (CHUNK_HEADER_SIZE as u64).div_ceil(pad);
+            dst.clear();
+            idx.append_to(dst, Some(uncomp), Some(comp))?;
+        }
+    }
+    Ok(comp - written)
+}
+
+/// Writes `n` bytes of padding chunks to `w`, in two chunks where one can't hold them (Go
+/// `closeIndex`). `n` is 0 or at least a chunk header.
+pub(super) fn write_padding<W: Write>(w: &mut W, mut n: u64) -> io::Result<()> {
+    let zeros = [0u8; 4096];
+    while n > 0 {
+        let mut add = n;
+        if add >= (MAX_BLOCK_SIZE + CHUNK_HEADER_SIZE) as u64 {
+            add /= 2;
+        }
+        let body = add as usize - CHUNK_HEADER_SIZE;
+        let mut hdr = [0u8; CHUNK_HEADER_SIZE];
+        put_chunk_header(&mut hdr, CHUNK_TYPE_PADDING, body);
+        w.write_all(&hdr)?;
+        // Zeros in pieces rather than a body-sized Vec (bodies can be up to MAX_BLOCK_SIZE).
+        let mut left = body;
+        while left > 0 {
+            let k = left.min(zeros.len());
+            w.write_all(&zeros[..k])?;
+            left -= k;
+        }
+        n -= add;
+    }
+    Ok(())
 }
 
 /// Returns the chunks that start a stream with the maximum block size `max_block` (Go
