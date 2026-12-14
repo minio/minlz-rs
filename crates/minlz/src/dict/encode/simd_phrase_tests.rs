@@ -366,3 +366,31 @@ fn simd_phrase_chunks() {
     }
     assert!(types[2] > 0 && types[4] > 0, "block types {types:?}");
 }
+
+/// The parsers of SuperFast, Fastest and Balanced that take entries, with setup A without content
+/// and with setup B and A after content, on blocks small enough for Miri, which checks their
+/// unchecked loads.
+#[test]
+fn simd_phrases_small() {
+    let recs = records(2, 6000);
+    let content = records(1, 1000);
+    for (c, setup) in [
+        (&[][..], None),
+        (&content[..], None),
+        (&content[..], Some(Setup::A)),
+    ] {
+        let d = test_simd_dict(c, None, None, Some(&record_entries())).0;
+        let rd = ref_dict(&d);
+        let _g = force_setup(setup);
+        let mut ents = 0;
+        for level in [
+            Level::SuperFastSimd,
+            Level::FastestSimd,
+            Level::BalancedSimd,
+        ] {
+            let name = format!("content {}, setup {setup:?}, {level:?}", c.len());
+            ents += check4(&d, &rd, &recs, &encode(&d, &recs, level), &name).ents;
+        }
+        assert!(ents > 0, "content {}, setup {setup:?}: no entries", c.len());
+    }
+}
