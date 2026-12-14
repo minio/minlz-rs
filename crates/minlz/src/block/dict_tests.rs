@@ -131,8 +131,16 @@ impl<'a> TestBlock<'a> {
         if offset > self.out.len() {
             self.out.resize(self.out.len() + length, 0);
         } else {
-            for _ in 0..length {
-                self.out.push(self.out[self.out.len() - offset]);
+            assert!(offset > 0);
+            // In pieces of at most offset bytes, which all exist when they are copied: byte by
+            // byte, every index retagged the whole output under Miri, which took over an hour
+            // for minlz_dict_emit_t5.
+            let mut left = length;
+            while left > 0 {
+                let n = left.min(offset);
+                let from = self.out.len() - offset;
+                self.out.extend_from_within(from..from + n);
+                left -= n;
             }
         }
         self.rep = offset;
@@ -554,8 +562,10 @@ fn minlz_dict_cross() {
     let mut g = Guards::new();
     let content = Rng(1).content(100);
     let cl = content.len();
+    // decode_ways decodes each block three times more than Dict::decode did, so Miri takes
+    // fewer lengths and copies after the first.
     let mut lengths: Vec<usize> = if cfg!(miri) {
-        vec![1, 3, 4, 16, 17, 40]
+        vec![1, 4, 16, 17, 40]
     } else {
         (1..=70).collect()
     };
@@ -569,7 +579,7 @@ fn minlz_dict_cross() {
         // Repeats of 1-3 bytes start at the repeat offset, k unless it is past the content.
         let d = test_dict(&content, cl.checked_sub(k), Some(&[b"entry"]));
         for pre in [0, 5] {
-            for post in [0, 10] {
+            for post in [0, if cfg!(miri) { 4 } else { 10 }] {
                 for &l in &lengths {
                     let mut b = TestBlock::new(&d);
                     if pre > 0 {
@@ -626,7 +636,9 @@ fn minlz_dict_entry_end() {
         (&[0, 1, 3, 4, 5, 16, 19, 20, 21, 40, 63, 64, 70], &[0, 1, 7])
     };
     for e in 0..=entries.len() {
-        if cfg!(miri) && ![0, 1, 4, 9, 10, 11].contains(&e) {
+        // Entries of 0, 4 and 64 bytes, and a number from the count up: decode_ways decodes each
+        // block three times more than Dict::decode did.
+        if cfg!(miri) && ![0, 4, 10, 11].contains(&e) {
             continue;
         }
         for v in 25..=28u8 {
@@ -727,7 +739,9 @@ fn minlz_dict_empty_content() {
 fn minlz_dict_emit_t5() {
     let mut g = Guards::new();
     let mut rng = Rng(1);
-    let content = rng.content(70000);
+    // No copy reaches into the content, so Miri, which takes 40 s to make and parse one of 70000
+    // bytes, gets a small one.
+    let content = rng.content(if cfg!(miri) { 2000 } else { 70000 });
     // Go's testDictEntries: every length, and the longest.
     let ents: Vec<Vec<u8>> = (0..300)
         .map(|i| {
@@ -755,7 +769,15 @@ fn minlz_dict_emit_t5() {
         }
     }
     b.copy(1000, 4);
-    for l in 1..=300 {
+    // Miri gets the lengths at the bounds of the encodings, of repeats and of the repeats that
+    // continue copies, and no offset that needs 64 KiB of output before it: the whole test took
+    // it over an hour.
+    let repeats: Vec<usize> = if cfg!(miri) {
+        vec![1, 2, 25, 26, 27, 28, 29, 30, 31, 285, 286, 300]
+    } else {
+        (1..=300).collect()
+    };
+    for l in repeats {
         b.emit(|dst| {
             let n = emit_repeat_t5(dst, l);
             assert_eq!(n, emit_repeat_size_t5(l), "repeat of {l} bytes");
@@ -763,9 +785,15 @@ fn minlz_dict_emit_t5() {
         });
         b.copy_at(b.rep, l);
     }
-    for off in [MIN_COPY2_OFFSET, 1000, MAX_COPY2_OFFSET] {
-        let mut l = 4;
-        while l < 300 {
+    let (offsets, lengths): (&[usize], Vec<usize>) = if cfg!(miri) {
+        let ls = vec![4, 5, 11, 12, 13, 36, 37, 38, 39, 40, 41, 296, 297, 299];
+        (&[MIN_COPY2_OFFSET, 1000], ls)
+    } else {
+        let ls = std::iter::successors(Some(4), |l| Some(l + 1 + l / 40)).take_while(|&l| l < 300);
+        (&[MIN_COPY2_OFFSET, 1000, MAX_COPY2_OFFSET], ls.collect())
+    };
+    for &off in offsets {
+        for &l in &lengths {
             for ll in 1..=MAX_COPY2_LITS {
                 b.emit(|dst| {
                     let n = emit_copy_lits2_t5(dst, &lits[..ll], off, l);
@@ -776,7 +804,6 @@ fn minlz_dict_emit_t5() {
                 b.out.extend_from_slice(&lits[..ll]);
                 b.copy_at(off, l);
             }
-            l += 1 + l / 40;
         }
     }
     check(&mut g, "emitters", &d, &b.block(T5), &b.want());

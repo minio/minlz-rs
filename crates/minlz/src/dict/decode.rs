@@ -440,10 +440,11 @@ mod tests {
     /// Which content the scratch buffer holds decides where blocks decode.
     #[test]
     fn decode_place() {
-        let [a, b, c] = [3, 4, 5].map(|i| Dict::from_content(&content(i, 64 << 10), None).unwrap());
+        let cl = if cfg!(miri) { 16 << 10 } else { 64 << 10 };
+        let [a, b, c] = [3, 4, 5].map(|i| Dict::from_content(&content(i, cl), None).unwrap());
         let small = 1 << 10;
         // The smallest blocks of types 2 and 3 that load.
-        let [l2, l3] = [2, 3].map(|t| (64 << 10) * load_from(t).unwrap() / 16);
+        let [l2, l3] = [2, 3].map(|t| cl * load_from(t).unwrap() / 16);
         let holds = |s: &Scratch, d: &Dict| s.dict.is_some_and(|t| d.is(&t));
         let mut s = Scratch::default();
         // An empty scratch buffer loads.
@@ -467,6 +468,6 @@ mod tests {
         let e = Dict::from_content(&[], None).unwrap();
         assert!(!s.after(&e, 1 << 20, 2) && !s.after(&e, small, 3));
         assert!(!s.after(&c, small, 5) && !s.after(&a, 1 << 20, 5) && holds(&s, &c));
-        assert!(s.room.buf[..64 << 10] == *c.content().bytes());
+        assert!(s.room.buf[..cl] == *c.content().bytes());
     }
 }
