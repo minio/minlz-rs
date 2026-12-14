@@ -56,6 +56,8 @@ mod mt_reader;
 mod mt_writer;
 mod reader;
 mod seek;
+#[cfg(test)]
+mod seek_dict_tests;
 mod writer;
 
 use std::num::NonZeroUsize;

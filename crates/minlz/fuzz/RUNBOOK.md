@@ -34,6 +34,7 @@ cargo +nightly fuzz list
 #   simd_decode
 #   dict_parse
 #   dict_decode
+#   dict_stream
 ```
 
 ## 1. Seed the corpus
@@ -61,7 +62,9 @@ and `fuzz/FuzzEncodingBlocks/`; `decode_arbitrary` also gets
 `tests/fixtures/dict.zip`, and those of the reference's vectors
 (`src/reference/testdata/dict_vectors.zip`) with their changed copies;
 `dict_decode` the blocks of the fixtures with their dictionaries, and the
-vectors' blocks with theirs.  The pivco and `simd_decode` targets have no
+vectors' blocks with theirs; `dict_stream` the fixture streams, the streams
+Go's `FuzzDictStreamRef` adds (written by the Rust writers) with its edits,
+and a round trip with each fixture dictionary.  The pivco and `simd_decode` targets have no
 other seeds, nor have the `dict_*` targets, which the tarball lacks.
 
 ```bash
@@ -134,6 +137,7 @@ cargo +nightly fuzz run pivco_table             -- -max_total_time=1200 -jobs=8 
 cargo +nightly fuzz run simd_decode             -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run dict_parse              -- -max_total_time=1200 -jobs=8 -workers=8
 cargo +nightly fuzz run dict_decode             -- -max_total_time=1200 -jobs=8 -workers=8
+cargo +nightly fuzz run dict_stream             -- -max_total_time=1200 -jobs=8 -workers=8
 ```
 
 `bash run.sh` runs every target in turn (`MAX_SECS`, `JOBS`, `WORKERS`;
@@ -248,6 +252,7 @@ If any target finds a crash, add the minimised seed to
 | `index_load`               | `Index::load` and `remove_index_headers` on any bytes → no panic; `append_to` → `load` round-trips. |
 | `dict_parse`               | Dictionary with its ID set to its hash: `Dict::parse` and the reference parser accept alike and agree on ID, content, repeat, comment, phrase book and tables; bytes kept; `with_comment` keeps the ID. |
 | `dict_decode`              | Selector byte: a fixture dictionary (below 0x80) or one from the input (3-byte size, ID set), then a block of types 2-5 (SIMD ≤ 1 MiB). `Dict::decode` (SIMD in place and after the content) and decoding after the content in dst, SIMD on every exec tier, all as the reference decoder. |
+| `dict_stream`              | Flags byte. Decode mode: edits (chunk copies and removals), then a stream; the flags select the application dictionaries (`L6`, `c4k` of the fixtures), fixing the IDs of embedded dictionaries with checksums ignored, and 1000-byte reads. `Read`, `decode_concurrent` and `skip` agree on output, error and missing dictionary ID; decodable streams read alike from their index's entries with `build_at` and `ReadSeeker::read_at`. Round-trip mode: dictionary, level, block size and writer bytes, then data, written by `Writer` or `MtWriter` and read back every way. |
 | `pivco_*`                  | See [`README.md`](README.md). |
 
 Block fuzzers and stream fuzzers are kept separate because the chunk-

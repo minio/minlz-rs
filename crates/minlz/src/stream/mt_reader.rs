@@ -43,7 +43,7 @@ use super::format::{
 use super::mt_pool::BufferPool;
 use super::reader::{
     DecBuf, Reader, block_dict, decode_minlz_block, decode_simd_chunk, minlz_chunk_header,
-    read_eof_size, read_stream_identifier, read_uncompressed, simd_chunk_block,
+    read_eof_size, read_uncompressed, simd_chunk_block,
 };
 
 /// Worker job: decode one compressed chunk body, or the payload of a SIMD chunk.
@@ -154,9 +154,11 @@ fn dispatch_loop<R: Read>(
     compressed_pool: &Arc<BufferPool>,
     decoded_pool: &Arc<BufferPool<DecBuf>>,
 ) -> io::Result<()> {
-    // Go's streamSize: blocks a skip passed over count toward the EOF size.  Only an index jump
-    // makes it a range, and a ReadSeeker never decodes concurrently.
+    // Go's streamSize: blocks a skip passed over count toward the EOF size.  After a start at an
+    // index entry that skipped the identifier, the stream started up to `slack` bytes before
+    // that, until the next identifier or EOF chunk.
     let mut uncomp_emitted = *reader.stream_size().start();
+    let mut slack = reader.stream_start.end() - reader.stream_start.start();
     let mut next_worker: usize = 0;
     loop {
         // Lock poison only panics if a worker thread already panicked while
@@ -167,7 +169,7 @@ fn dispatch_loop<R: Read>(
         }
         let mut hdr = [0u8; CHUNK_HEADER_SIZE];
         match read_full_or_eof(&mut reader.r, &mut hdr, !reader.expect_eof)? {
-            ReadOutcome::Eof => return Ok(()),
+            ReadOutcome::Eof => return reader.listed_end(),
             ReadOutcome::Ok => {}
         }
         let chunk_type = hdr[0];
@@ -283,20 +285,18 @@ fn dispatch_loop<R: Read>(
                     0
                 };
                 let want = read_eof_size(&mut reader.r, chunk_len, reader.ignore_stream_id)?;
-                if want.is_some_and(|w| w != size) {
+                if want.is_some_and(|w| !(size..=size + slack).contains(&w)) {
                     return Err(io::Error::from(Error::Corrupt));
                 }
                 reader.expect_eof = false;
                 reader.header_read = false;
+                reader.jumped = false;
+                (uncomp_emitted, slack) = (0, 0);
             }
             CHUNK_TYPE_STREAM_IDENTIFIER => {
-                let id = read_stream_identifier(&mut reader.r, chunk_len, reader.max_block_user)?;
-                reader.simd = id.simd;
-                reader.dict = None;
-                reader.want_dict = id.dict;
-                reader.max_block = id.max_block;
-                uncomp_emitted = 0;
-                reader.expect_eof = true;
+                // After a jump, uncomp_emitted counts the output since it.
+                reader.begin_stream(chunk_len, uncomp_emitted > 0)?;
+                (uncomp_emitted, slack) = (0, 0);
             }
             CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => reader.read_dict(chunk_type, chunk_len)?,
             t if t <= MAX_NON_SKIPPABLE_CHUNK => {
@@ -306,6 +306,7 @@ fn dispatch_loop<R: Read>(
                 handle_skippable_dispatch(reader, chunk_type, chunk_len)?;
             }
         }
+        reader.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
     }
 }
 

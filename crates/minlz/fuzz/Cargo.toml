@@ -101,3 +101,10 @@ path = "fuzz_targets/dict_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dict_stream"
+path = "fuzz_targets/dict_stream.rs"
+test = false
+doc = false
+bench = false
