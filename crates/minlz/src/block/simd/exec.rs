@@ -743,6 +743,12 @@ impl Tier {
                 // SAFETY: the guard checked the CPU features, AVX2 and BMI2.
                 Some((n, unsafe { super::exec_avx2::ent_stats_avx2(&_tok[..n]) }))
             }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            Tier::NeonBatch | Tier::Neon if self.usable() && _tok.len() >= 16 => {
+                let n = _tok.len() & !15;
+                // SAFETY: the guard checked the CPU features.
+                Some((n, unsafe { super::exec_neon::ent_stats_neon(&_tok[..n]) }))
+            }
             _ => None,
         };
         let Some((n, (codes, lit, rep, esc, ent, entc, ok))) = s else {
@@ -821,6 +827,22 @@ impl Tier {
                     (false, false, false) => exec_ent_avx2,
                 };
                 // SAFETY: as above. AVX-512 CPUs have AVX2 and BMI2.
+                k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
+            }
+            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            Tier::NeonBatch | Tier::Neon => {
+                use super::exec_neon::*;
+                let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {
+                    (true, true, true) => exec_reloc_flat_delta_neon,
+                    (true, true, false) => exec_reloc_flat_neon,
+                    (true, false, true) => exec_reloc_delta_neon,
+                    (true, false, false) => exec_reloc_neon,
+                    (false, true, true) => exec_ent_flat_delta_neon,
+                    (false, true, false) => exec_ent_flat_neon,
+                    (false, false, true) => exec_ent_delta_neon,
+                    (false, false, false) => exec_ent_neon,
+                };
+                // SAFETY: as above.
                 k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
             }
             _ => k,
