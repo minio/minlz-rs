@@ -132,7 +132,9 @@ impl Phrases {
         self.buf.padded()
     }
 
-    /// Each entry number's offset in [`Phrases::book`] or'ed with its length << 24.
+    /// Each entry number's offset in [`Phrases::book`] or'ed with its length << 24. Every offset
+    /// is at most the size of the phrase book, so [`PAD`] bytes are readable at it, which the
+    /// decoders rely on for safety.
     pub(crate) fn dir(&self) -> &[u32; 65536] {
         &self.dir
     }
@@ -354,6 +356,9 @@ impl Dict {
             .inspect_err(|_| dst.truncate(start))?
         {
             None => block::decode_at(dst, start, src),
+            Some(b) if b.typ == MINLZ_DICT_BLOCK_TYPE || b.typ == MINLZ_PHRASE_BLOCK_TYPE => {
+                block::decode_dict_at(dst, start, self, &b)
+            }
             Some(_) => {
                 dst.truncate(start);
                 Err(Error::Unsupported)
