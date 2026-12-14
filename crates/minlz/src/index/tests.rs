@@ -210,7 +210,7 @@ fn load_rejects_bad_trailer() {
     let mut idx = Index::default();
     assert!(matches!(
         idx.load(&buf).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
+        io::ErrorKind::InvalidData
     ));
 }
 
@@ -809,20 +809,21 @@ fn load_rejects_negative_total_uncompressed() {
     ));
 }
 
+/// Ports `TestIndexLoadStreamShort`: streams too short for a trailer have no index, and one too
+/// short for the index its trailer gives is truncated.
 #[test]
 fn load_stream_short_file_errors() {
-    // <10 bytes — can't even hold a trailer.
-    let stream = vec![0u8; 4];
-    let mut cur = Cursor::new(stream);
-    let mut idx = Index::default();
-    let err = idx.load_stream(&mut cur).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "err={err:?}");
-
-    // A trailer whose size reaches past the start of the stream.
-    let mut stream = 11u32.to_le_bytes().to_vec();
-    stream.extend_from_slice(INDEX_TRAILER);
-    let err = idx.load_stream(&mut Cursor::new(stream)).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err={err:?}");
+    let mut trailer = 100u32.to_le_bytes().to_vec();
+    trailer.extend_from_slice(INDEX_TRAILER);
+    for (stream, want) in [
+        (&[][..], io::ErrorKind::Unsupported),
+        (&[1, 2, 3, 4, 5], io::ErrorKind::Unsupported),
+        (&trailer, io::ErrorKind::UnexpectedEof),
+    ] {
+        let mut idx = Index::default();
+        let err = idx.load_stream(&mut Cursor::new(stream)).unwrap_err();
+        assert_eq!(err.kind(), want, "{stream:x?}: {err}");
+    }
 }
 
 #[test]
