@@ -21,7 +21,7 @@ use crate::block::max_encoded_len;
 use crate::block::simd::decode_tests::TestDictTab;
 use crate::block::simd::decode_tests::dict::{full_tables, test_simd_dict};
 use crate::block::simd::{CODE_LENS, LITS};
-use crate::dict::SIMD_DICT_BLOCK_TYPE;
+use crate::dict::{SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 use crate::reference::{
     DictWalker, RefDict, SimdWalker, decode_block_dict, parse_dict, walk_block_dict,
 };
@@ -142,8 +142,8 @@ pub(super) fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
 }
 
 /// Checks that block, which d encoded from src at level, is of type 0, 1, or 3 at the classic
-/// levels and 2 at the SIMD levels, no larger than a stored block, and decodes to src, also with
-/// the reference decoder. Go's `testDictCheck`.
+/// levels and 2 at the SIMD levels, or 5 and 4 with a phrase book, no larger than a stored block,
+/// and decodes to src, also with the reference decoder. Go's `testDictCheck`.
 fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: &str) {
     assert!(
         block.len() <= max_encoded_len(src.len()).unwrap(),
@@ -152,13 +152,13 @@ fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: &
         block.len()
     );
     let typ = if level.is_simd() {
-        SIMD_DICT_BLOCK_TYPE
+        [SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE]
     } else {
-        MINLZ_DICT_BLOCK_TYPE
+        [MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE]
     };
     match d.block_header(block) {
         Ok(None) => {}
-        Ok(Some(b)) if b.typ == typ => {}
+        Ok(Some(b)) if b.typ == typ[0] || b.typ == typ[1] && d.phrases().is_some() => {}
         Ok(Some(b)) => panic!("{name}: block type {}", b.typ),
         Err(e) => panic!("{name}: {e}"),
     }
@@ -276,7 +276,8 @@ fn encode_too_large() {
     assert!(block_fits(c, MAX_BLOCK_SIZE - c));
 }
 
-/// The largest block after content of 128 KiB encodes.
+/// The largest block after content of 128 KiB encodes at every level, with the largest tables and
+/// buffers; at the Ultra levels only with optimizations.
 #[test]
 #[cfg_attr(miri, ignore = "8 MiB blocks")]
 fn encode_max_size() {
@@ -284,7 +285,10 @@ fn encode_max_size() {
     let d = new_dict(&content, Some(1000));
     let rd = ref_dict(&d);
     let src = records(2, MAX_BLOCK_SIZE - d.content_size());
-    for level in [Level::SuperFast, Level::Fastest, Level::Balanced] {
+    for level in ALL_LEVELS {
+        if SLOW && is_ultra(level) {
+            continue;
+        }
         let b = encode(&d, &src, level);
         check(&d, &rd, &src, &b, level, &format!("{level:?}"));
         assert!(b.len() < src.len() / 2, "{level:?}: {} bytes", b.len());
@@ -347,12 +351,17 @@ fn small_blocks() {
     }
 }
 
-/// A limit set before the first encode builds no encoder state.
-#[test]
-fn limit_before_encoding() {
-    let d = new_dict(&records(1, 4 << 10), Some(100));
-    d.set_max_idle_tables(0);
-    assert!(d.inner.enc.get().is_none());
+/// The most idle entries of the pools of d.
+fn held(d: &Dict) -> usize {
+    let enc = d.encoder();
+    let mut n = lock(&enc.bufs).len();
+    for t in &enc.tabs {
+        n = n.max(lock(&t.work).len()).max(lock(&t.clean).len());
+    }
+    for s in enc.ultra.iter().filter_map(OnceLock::get) {
+        n = n.max(s.idle());
+    }
+    n
 }
 
 /// TestDictEncodeConcurrent: threads that share a dictionary encode as one does.
@@ -379,17 +388,6 @@ fn encode_concurrent() {
     });
     // The pools keep what the threads used at once, up to the limit, which set_max_idle_tables
     // lowers at once, also for the clones of the dictionary.
-    let held = |d: &Dict| {
-        let enc = d.encoder();
-        let mut n = lock(&enc.bufs).len();
-        for t in &enc.tabs {
-            n = n.max(lock(&t.work).len()).max(lock(&t.clean).len());
-        }
-        for s in enc.ultra.iter().filter_map(OnceLock::get) {
-            n = n.max(s.idle());
-        }
-        n
-    };
     assert!(held(&d) <= d.inner.keep.load(Relaxed));
     let c = d.clone();
     for keep in [1, 0] {
@@ -404,6 +402,104 @@ fn encode_concurrent() {
             );
         }
         assert!(held(&d) <= keep, "limit {keep}, after encoding");
+    }
+}
+
+/// Threads encode as one does while another changes the limit of idle tables, which the pools
+/// keep to once it stays put.
+#[test]
+#[cfg_attr(miri, ignore = "threads")]
+fn encode_while_limit_changes() {
+    let d = new_dict(&records(1, 32 << 10), Some(1000));
+    let recs = records(2, 8 << 10);
+    let srcs = [&recs[..100], &recs[100..]];
+    let want: Vec<Vec<u8>> = ALL_LEVELS
+        .iter()
+        .flat_map(|&l| srcs.iter().map(move |s| (l, s)))
+        .map(|(l, s)| encode(&d, s, l))
+        .collect();
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..8 {
+            sc.spawn(|| {
+                for _ in 0..10 {
+                    for (i, w) in want.iter().enumerate() {
+                        let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+                        assert!(encode(&d, s, l) == *w, "{l:?}, block {}", i % srcs.len());
+                    }
+                }
+                done.fetch_add(1, Relaxed);
+            });
+        }
+        let (c, done) = (d.clone(), &done);
+        sc.spawn(move || {
+            for keep in [0, 4].into_iter().cycle() {
+                if done.load(Relaxed) == 8 {
+                    break;
+                }
+                c.set_max_idle_tables(keep);
+                std::thread::yield_now();
+            }
+        });
+    });
+    d.set_max_idle_tables(1);
+    assert!(held(&d) <= 1);
+    for (i, w) in want.iter().enumerate() {
+        let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+        assert!(encode(&d, s, l) == *w, "after: {l:?}");
+    }
+    assert!(held(&d) <= 1, "after encoding");
+}
+
+/// A limit set before the first encode builds no encoder state, and the pools keep to it.
+#[test]
+#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
+fn limit_before_encoding() {
+    let d = new_dict(&records(1, 4 << 10), Some(100));
+    d.set_max_idle_tables(0);
+    assert!(d.inner.enc.get().is_none());
+    let src = records(2, 1000);
+    for level in ALL_LEVELS {
+        encode(&d, &src, level);
+    }
+    assert_eq!(held(&d), 0);
+}
+
+/// Contents shorter than the hashes of the encoders, which read 8 bytes at a position, and than
+/// the last positions that setups insert, with and without a phrase book, at every level and
+/// setup; blocks of over 64 KiB only with optimizations.
+#[test]
+#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
+fn small_contents() {
+    let recs = records(1, 70000 + 9);
+    let ents = record_entries();
+    for cl in 0..=9 {
+        let content = &recs[..cl];
+        for d in [new_dict(content, None), phrase_dict(content, None, &ents)] {
+            let rd = ref_dict(&d);
+            // Blocks of over 64 KiB take tables of 32 bit entries.
+            for n in [16, 17, 65, 1000, 70000] {
+                if SLOW && n > 64 << 10 {
+                    continue;
+                }
+                let src = &recs[cl..cl + n];
+                for level in ALL_LEVELS {
+                    let setups = if is_ultra(level) {
+                        &SETUPS[..4]
+                    } else {
+                        &SETUPS[..]
+                    };
+                    for &setup in setups {
+                        let _g = force_setup(setup);
+                        let name = format!(
+                            "content {cl}, phrases {}, {n} bytes, {level:?}, setup {setup:?}",
+                            d.phrases().is_some()
+                        );
+                        check(&d, &rd, src, &encode(&d, src, level), level, &name);
+                    }
+                }
+            }
+        }
     }
 }
 
