@@ -102,9 +102,8 @@ pub struct DictBuild {
 /// each of several levels: with [`build`](Self::build) from samples in memory, and with
 /// [`build_stream`](Self::build_stream) for the blocks of a stream.
 ///
-/// The options are checked when a build starts. The same samples and options build the same
-/// dictionaries as Go's builder of the same version, `BuildDicts` and `BuildStreamDicts`, whose
-/// options these methods are.
+/// The options are checked when a build starts. Equivalent to Go's `BuildDicts` and
+/// `BuildStreamDicts`, whose options these methods are.
 ///
 /// # Example
 ///
@@ -287,8 +286,8 @@ impl DictBuilder {
     /// and those not kept apart to test need 8 bytes or more in all.
     ///
     /// Within one version of this crate, the same samples and options give the same dictionaries,
-    /// whatever the concurrency, and the same as Go's builder of the same version. Other versions
-    /// can build other dictionaries, with other IDs, from the same samples.
+    /// whatever the concurrency. Other versions can build other dictionaries, with other IDs, from
+    /// the same samples.
     ///
     /// # Errors
     ///

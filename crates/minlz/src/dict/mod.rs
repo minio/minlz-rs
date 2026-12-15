@@ -620,7 +620,7 @@ fn section<'a>(rest: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 /// Decodes the block of a section (`SPEC_DICT.md` 1.6), a block of type 0 or 1 that decodes to at
 /// most `limit` bytes.
 fn section_block(b: &[u8], limit: usize) -> Result<Padded, Error> {
-    // decoded_len rejects blocks that use a dictionary, and anything but MinLZ blocks.
+    // decode rejects blocks that use a dictionary, after decoded_len bounds the allocation.
     let size = match block::decoded_len(b) {
         Ok(n) if n <= limit => n,
         _ => return Err(corrupt()),

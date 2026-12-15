@@ -353,6 +353,10 @@ pub fn append_decoded(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
 pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
     let (body, dlen) = match parse_header(src).inspect_err(|_| dst.truncate(start))? {
         Header::Simd { block, size } => return simd::decode_at(dst, start, size, block),
+        Header::Dict { .. } => {
+            dst.truncate(start);
+            return Err(Error::DictMissing);
+        }
         Header::Literal(lits) => {
             dst.truncate(start);
             dst.extend_from_slice(lits);
@@ -382,6 +386,7 @@ pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(
 pub(crate) fn decode_into(buf: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<usize, Error> {
     assert!(buf.len() >= start);
     let (body, dlen) = match parse_header(src)? {
+        Header::Dict { .. } => return Err(Error::DictMissing),
         Header::Simd { block, size } => {
             if buf.len() < start + size {
                 buf.resize(start + size, 0);
@@ -496,16 +501,19 @@ fn minlz_dict_book<'a>(
     }
 }
 
-/// Returns the uncompressed length of a MinLZ block.
+/// Returns the uncompressed length of a MinLZ block, also of one that uses a dictionary, which only
+/// [`Dict::decode`](crate::Dict::decode) decodes.
 ///
-/// Equivalent to Go's `DecodedLen(src)`.
+/// Equivalent to Go's `DecodedLen(src)`, which gives the length of such a block with
+/// `ErrDictMissing`.
 pub fn decoded_len(src: &[u8]) -> Result<usize, Error> {
     Ok(parse_header(src)?.decoded_len())
 }
 
 /// Returns `Some(uncompressed_size)` if `src` looks like a MinLZ block (leading
 /// 0 byte), or `None` if it does not (e.g. a Snappy/S2 stream, which is out of
-/// scope). `Err` only on a malformed MinLZ header.
+/// scope). `Err` only on a malformed MinLZ header. A block that uses a dictionary is a MinLZ
+/// block with its size, which only [`Dict::decode`](crate::Dict::decode) decodes.
 ///
 /// Replaces a bare `(bool, usize)`: the size is meaningful exactly when the
 /// answer is "yes", which `Option` expresses directly. Full validation still
@@ -529,6 +537,8 @@ enum Header<'a> {
     Classic { body: &'a [u8], dlen: usize },
     /// A SIMD block from its flags byte, and its decoded size.
     Simd { block: &'a [u8], size: usize },
+    /// A block of type 2-5, which uses a dictionary: its decoded size, without the content.
+    Dict { size: usize },
 }
 
 impl Header<'_> {
@@ -536,7 +546,7 @@ impl Header<'_> {
         match *self {
             Header::Literal(lits) => lits.len(),
             Header::Classic { dlen, .. } => dlen,
-            Header::Simd { size, .. } => size,
+            Header::Simd { size, .. } | Header::Dict { size } => size,
         }
     }
 }
@@ -561,10 +571,11 @@ fn parse_header(src: &[u8]) -> Result<Header<'_>, Error> {
         format::get_uvarint(after_magic).ok_or(Error::Corrupt("bad decoded-length varint"))?;
     if v >= 1 << 24 {
         if (2..=5).contains(&(v >> 24)) {
-            if v & ((1 << 24) - 1) > MAX_BLOCK_SIZE as u64 {
-                return Err(Error::TooLarge);
-            }
-            return Err(Error::DictMissing);
+            return match (v & ((1 << 24) - 1)) as usize {
+                0 => Err(Error::Corrupt("bad size of a dictionary block")),
+                size if size > MAX_BLOCK_SIZE => Err(Error::TooLarge),
+                size => Ok(Header::Dict { size }),
+            };
         }
         let (size, block) = simd::simd_header(after_magic)?;
         return Ok(Header::Simd { block, size });

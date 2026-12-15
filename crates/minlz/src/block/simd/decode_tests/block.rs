@@ -2312,8 +2312,14 @@ fn simd_block_api() {
     ] {
         e.typ = typ;
         let block = e.bytes();
-        assert_eq!(crate::decoded_len(&block), Err(err), "type {typ}");
-        assert_eq!(crate::is_minlz(&block), Err(err), "type {typ}");
+        // Blocks that use a dictionary have a size; only Dict::decode decodes them.
+        let size = (err == Error::DictMissing).then_some(want.len());
+        assert_eq!(crate::decoded_len(&block).ok(), size, "type {typ}");
+        assert_eq!(crate::is_minlz(&block).ok(), size.map(Some), "type {typ}");
+        if size.is_none() {
+            assert_eq!(crate::decoded_len(&block), Err(err), "type {typ}");
+            assert_eq!(crate::is_minlz(&block), Err(err), "type {typ}");
+        }
         let mut dst = b"keep".to_vec();
         assert_eq!(
             crate::append_decoded(&mut dst, &block),

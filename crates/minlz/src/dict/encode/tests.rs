@@ -176,6 +176,11 @@ fn check(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: &
         Ok(Some(b)) => panic!("{name}: block type {}", b.typ),
         Err(e) => panic!("{name}: {e}"),
     }
+    assert_eq!(
+        crate::decoded_len(block),
+        Ok(src.len()),
+        "{name}: decoded_len"
+    );
     let mut out = Vec::new();
     match d.decode(&mut out, block) {
         Ok(()) => assert!(out == src, "{name}: the block decodes to other bytes"),
