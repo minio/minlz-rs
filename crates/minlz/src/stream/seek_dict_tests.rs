@@ -1156,3 +1156,53 @@ fn seek_before_read_ignore_stream_id() {
         assert!(got == data[..100]);
     }
 }
+
+/// The index that `load_stream` joins from indexes that list streams, and maybe ones that list
+/// none, is stored with `append_to` so that it loads and starts decode at each entry as the joined
+/// index does, or not at all.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn joined_index_append_to() {
+    let d = new_dict(1);
+    let write = |dict: bool, data: &[u8]| {
+        let mut b = super::WriterBuilder::new()
+            .block_size(64 << 10)
+            .append_index();
+        if dict {
+            b = b.dict(d.clone());
+        }
+        let mut w = b.build(Vec::new()).unwrap();
+        io::Write::write_all(&mut w, data).unwrap();
+        w.finish().unwrap()
+    };
+    let (a, b) = (records(2, 1500 << 10), records(3, 1500 << 10));
+    let want = [&a[..], &b].concat();
+    for (dicts, stores) in [
+        ([false, true], false),
+        ([true, false], false),
+        ([true, true], true),
+    ] {
+        let file = [write(dicts[0], &a), write(dicts[1], &b)].concat();
+        let mut joined = Index::default();
+        joined.load_stream(&mut Cursor::new(&file[..])).unwrap();
+        let mut buf = Vec::new();
+        let (tu, tc) = (joined.total_uncompressed(), joined.total_compressed());
+        if let Err(e) = joined.clone().append_to(&mut buf, tu, tc) {
+            assert!(
+                !stores && e.kind() == io::ErrorKind::InvalidData,
+                "{dicts:?}: {e}"
+            );
+            assert!(buf.is_empty(), "{dicts:?}");
+            continue;
+        }
+        let mut back = Index::default();
+        back.load(&buf)
+            .unwrap_or_else(|e| panic!("{dicts:?}: load: {e}"));
+        let back = Arc::new(back);
+        for e in back.offsets() {
+            let got = entry_read(&back, &file, e.uncompressed, &[])
+                .unwrap_or_else(|err| panic!("{dicts:?}: from {e:?}: {err}"));
+            assert!(got == want[e.uncompressed as usize..]);
+        }
+    }
+}
