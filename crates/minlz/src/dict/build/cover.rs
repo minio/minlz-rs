@@ -105,7 +105,7 @@ impl Default for OptimizeParams {
     }
 }
 
-/// Errors of [`fast_cover`], [`refill`] and [`optimize`].
+/// Errors of `fast_cover`, [`refill`] and [`optimize`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     /// Parameters out of range for the content size; for [`optimize`], every candidate.
