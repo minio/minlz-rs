@@ -197,8 +197,6 @@ fn parse_rejects() {
     let mut bad_id = ok.clone();
     bad_id[0] ^= 1;
     let long_entry: &[u8] = &[1; 65];
-    let mut bad_count = book(&[b"ab"]);
-    bad_count[2] = 2; // count 2 with one length byte and "ab": lengths 2, 97
     let cases: &[(&str, Vec<u8>)] = &[
         ("empty", vec![]),
         ("too short", ok[..9].to_vec()),
@@ -249,11 +247,19 @@ fn parse_rejects() {
             ),
         ),
         (
-            "phrase book lengths",
+            "phrase book extra byte",
             make(
                 FLAG_PHRASES,
                 &[],
-                &[sec(&bad_count), content.clone()].concat(),
+                &[sec(&stored(&[1, 0, 2, b'a', b'b', b'c'])), content.clone()].concat(),
+            ),
+        ),
+        (
+            "phrase book missing byte",
+            make(
+                FLAG_PHRASES,
+                &[],
+                &[sec(&stored(&[1, 0, 2, b'a'])), content.clone()].concat(),
             ),
         ),
         (
