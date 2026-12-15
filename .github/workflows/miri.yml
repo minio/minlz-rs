@@ -63,7 +63,7 @@ jobs:
             # With the stream and index tests, i686 runs out of Miri's 32-bit
             # address space: crc32c_update_table copies its const tables per
             # lookup.
-            filter: "block:: pivco xxh3 stream::crc stream::format"
+            filter: "block:: dict:: pivco xxh3 stream::crc stream::format"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
