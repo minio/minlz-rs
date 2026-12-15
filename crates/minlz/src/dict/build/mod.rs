@@ -339,8 +339,9 @@ impl DictBuilder {
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] if an option, the levels, the block size or the size are out
-    /// of range, and the errors of `r`, such as [`io::ErrorKind::UnexpectedEof`] if the stream is
-    /// shorter than `size`.
+    /// of range, and the errors of `r`, such as [`io::ErrorKind::UnexpectedEof`] if bytes that the
+    /// build reads are past the end of `r`. The build need not read the end of the stream, so a
+    /// stream shorter than `size` need not give an error.
     pub fn build_stream<R: ReadAt + ?Sized>(
         &self,
         r: &R,
