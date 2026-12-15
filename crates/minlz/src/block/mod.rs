@@ -430,56 +430,34 @@ pub(crate) fn decode_dict_at(
     Ok(())
 }
 
-/// Appends the decoded form of `blk`, a MinLZ block of type 3 or 5 of `dict`, to `dst`, which
-/// must end with the content of `dict` (the contiguous layout of `SPEC_DICT.md` Appendix B, as a
-/// stream reader keeps it in front of its blocks).
-///
-/// Copies from before the block read the content in `dst`, which is not checked against `dict`,
-/// and none reaches before it. On error `dst` keeps its length.
+/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, to `buf[start..start + blk.size]`,
+/// after the content of `dict`, `buf[start - cl..start]` (the contiguous layout of `SPEC_DICT.md`
+/// Appendix B), which it doesn't check against `dict` and never writes. Copies don't reach
+/// before the content. It keeps the bytes `buf` holds past the output, and on error its length.
 ///
 /// # Panics
-/// If `dst` is shorter than the content.
-pub(crate) fn append_decoded_dict_after_content(
-    dst: &mut Vec<u8>,
-    dict: &Dict,
-    blk: &DictBlock<'_>,
-) -> Result<(), Error> {
-    let (cl, start) = (dict.content_size(), dst.len());
-    assert!(start >= cl, "dst holds no content of {cl} bytes");
-    let book = minlz_dict_book(dict, blk)?;
-    dst.reserve(blk.size);
-    // SAFETY: the content's `cl` bytes before `start` are initialised, and `blk.size` bytes are
-    // writable at `start`, which the decoder fills on success. The book is the dictionary's,
-    // whose directory leaves PAD bytes after each offset, outside `dst`.
-    unsafe {
-        let base = dst.as_mut_ptr().add(start - cl);
-        decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;
-        dst.set_len(start + blk.size);
-    }
-    Ok(())
-}
-
-/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, to `buf[cl..cl + blk.size]`, after the
-/// content of `dict`, `buf[..cl]`, which it doesn't check against `dict` and never writes. It
-/// keeps the bytes `buf` holds past the output, and on error its length.
-///
-/// # Panics
-/// If `buf` is shorter than the content.
+/// If `buf` is shorter than `start`, or the content doesn't fit before `start`.
 pub(crate) fn decode_dict_into(
     buf: &mut Vec<u8>,
+    start: usize,
     dict: &Dict,
     blk: &DictBlock<'_>,
 ) -> Result<(), Error> {
     let cl = dict.content_size();
-    assert!(buf.len() >= cl, "buf holds no content of {cl} bytes");
+    assert!(
+        start >= cl && buf.len() >= start,
+        "buf holds no content of {cl} bytes before {start}"
+    );
     let book = minlz_dict_book(dict, blk)?;
-    let end = cl + blk.size;
+    let end = start + blk.size;
     buf.reserve(end.saturating_sub(buf.len()));
-    // SAFETY: `buf[..cl]` is initialised and `buf` has room for `end` bytes, which the decoder
-    // fills from `cl` on success, so `buf[..end]` is initialised then. The book is the
-    // dictionary's, whose directory leaves PAD bytes after each offset, outside `buf`.
+    // SAFETY: the content's `cl` bytes before `start` are initialised and `buf` has room for
+    // `end` bytes, which the decoder fills from `start` on success, so `buf[..end]` is
+    // initialised then. The book is the dictionary's, whose directory leaves PAD bytes after
+    // each offset, outside `buf`.
     unsafe {
-        decode::minlz_decode_after(buf.as_mut_ptr(), cl, end, blk.body, dict.repeat(), book)?;
+        let base = buf.as_mut_ptr().add(start - cl);
+        decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;
         if buf.len() < end {
             buf.set_len(end);
         }
@@ -797,20 +775,30 @@ pub(crate) trait Sink {
 
 impl Sink for () {}
 
-/// Decode a MinLZ stream-chunk body (`varint(dlen) + body`).  `dst` is
-/// appended with the decoded bytes.
-pub(crate) fn append_decoded_chunk_body(dst: &mut Vec<u8>, body: &[u8]) -> Result<(), Error> {
+/// Decodes a MinLZ stream-chunk body (`varint(dlen) + body`) to `buf[start..]`, and returns its
+/// decoded size. As [`decode_into`], it keeps the bytes `buf` holds past the output, and on error
+/// its length.
+///
+/// # Panics
+/// If `buf` is shorter than `start`.
+pub(crate) fn decode_chunk_body_into(
+    buf: &mut Vec<u8>,
+    start: usize,
+    body: &[u8],
+) -> Result<usize, Error> {
+    assert!(buf.len() >= start);
     let (dlen, compressed) = split_chunk_body(body)?;
-    let start = dst.len();
-    dst.reserve(dlen);
-    // SAFETY: same invariants as `decode_at` — we just reserved `dlen`
-    // writable bytes past `start`.
+    let end = start + dlen;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: `buf` has room for `end` bytes, and the decoder fills `buf[start..end]` on
+    // success, so `buf[..end]` is initialised then.
     unsafe {
-        let dst_ptr = dst.as_mut_ptr().add(start);
-        decode::minlz_decode(dst_ptr, dlen, compressed)?;
-        dst.set_len(start + dlen);
+        decode::minlz_decode(buf.as_mut_ptr().add(start), dlen, compressed)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
     }
-    Ok(())
+    Ok(dlen)
 }
 
 /// Split a chunk body into `dlen` and the compressed bytes.  Unlike a

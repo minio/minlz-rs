@@ -42,7 +42,7 @@ use super::format::{
 };
 use super::mt_pool::BufferPool;
 use super::reader::{
-    DecBuf, Reader, block_dict, decode_minlz_block, decode_simd_chunk, minlz_chunk_header,
+    DecBuf, Reader, app_err, block_dict, decode_minlz_block, decode_simd_chunk, minlz_chunk_header,
     read_eof_size, read_uncompressed, simd_chunk_block,
 };
 
@@ -378,7 +378,7 @@ fn handle_skippable_dispatch<R: Read>(
         if let Some(ref mut cb) = maybe_cb {
             let mut buf = vec![0u8; chunk_len];
             let read_res = read_exact_or_corrupt(&mut reader.r, &mut buf);
-            let invoke_res = read_res.and_then(|()| cb(id, &buf));
+            let invoke_res = read_res.and_then(|()| cb(id, &buf).map_err(app_err));
             reader.callbacks[cb_idx] = maybe_cb;
             invoke_res?;
             return Ok(());
@@ -436,7 +436,7 @@ fn worker_loop(submit_rx: Receiver<DecodeJob>) {
             let (dlen, hdr, typ) = minlz_chunk_header(&body)?;
             let d = block_dict(sd, typ, dlen, max_block)?;
             decoded.room(dlen, sd, max_block);
-            decode_minlz_block(decoded.head(), &body, dlen, typ, hdr, d)?;
+            decode_minlz_block(&mut decoded, &body, dlen, typ, hdr, d)?;
             if !ignore_crc {
                 let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
                     &body[hdr..]

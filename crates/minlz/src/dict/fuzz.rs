@@ -90,8 +90,8 @@ impl Dict {
 
     /// Appends the decoded form of `src` to `dst`, which must end with the content, as stream
     /// readers decode (the contiguous layout of `SPEC_DICT.md` Appendix B): blocks of types 3 and
-    /// 5 with `append_decoded_dict_after_content`, of types 2 and 4 with `decode_simd_dict`,
-    /// whose hash of the output it checks. On error `dst` keeps its length.
+    /// 5 with `decode_dict_into`, of types 2 and 4 with `decode_simd_dict`, whose hash of the
+    /// output it checks. On error `dst` keeps its length.
     ///
     /// # Panics
     /// If `dst` is shorter than the content.
@@ -105,7 +105,8 @@ impl Dict {
             return block::append_decoded(dst, src);
         };
         if b.typ == MINLZ_DICT_BLOCK_TYPE || b.typ == MINLZ_PHRASE_BLOCK_TYPE {
-            return block::append_decoded_dict_after_content(dst, self, &b);
+            let start = dst.len();
+            return block::decode_dict_into(dst, start, self, &b);
         }
         let (size, typ, body) = simd_header_of(b.header, true)?;
         let (cl, start) = (self.content_size(), dst.len());

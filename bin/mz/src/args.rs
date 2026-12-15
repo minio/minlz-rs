@@ -213,6 +213,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, ParseError
     if subcommand == Subcommand::Bench && opts.bench_n.is_none() {
         opts.bench_n = Some(5);
     }
+    // As in Go, an empty --dict is none.
+    opts.dict.retain(|f| !f.is_empty());
     check_dict(subcommand, &opts)?;
 
     // Subcommand-alias defaults — match Go `cmd/mz/main.go:110` where
@@ -292,6 +294,12 @@ fn write_level(opts: &Options) -> Result<Level, ParseError> {
 /// would take as the last.
 fn check_dict(sub: Subcommand, opts: &Options) -> Result<(), ParseError> {
     let invalid = |name: &str, why: &str| Err(ParseError::InvalidValue(name.into(), why.into()));
+    if sub == Subcommand::Compress && opts.dict_dir.is_some() {
+        return invalid("--dict.dir", "compressing does not take it");
+    }
+    if sub != Subcommand::Compress && opts.dict_id {
+        return invalid("--dict.id", "only compressing takes it");
+    }
     if opts.dict_id && opts.dict.is_empty() {
         return invalid("--dict.id", "requires --dict");
     }
@@ -880,8 +888,15 @@ mod tests {
         assert_eq!(cli.options.dict, ["a.mzd,b.mzd", "c.mzd"]);
         let cli = parse_argv(&["cat", "-dict.dir", "dicts", "x.mz"]).unwrap();
         assert_eq!(cli.options.dict_dir, Some(PathBuf::from("dicts")));
+        // As in Go, an empty --dict is none.
+        let cli = parse_argv(&["c", "--dict", "", "x"]).unwrap();
+        assert!(cli.options.dict.is_empty());
         for (argv, flag) in [
             (&["c", "--dict.id", "x"][..], "--dict.id"),
+            (&["c", "--dict", "", "--dict.id", "x"], "--dict.id"),
+            (&["c", "--dict.dir", ".", "x"], "--dict.dir"),
+            (&["d", "--dict", "a", "--dict.id", "x.mz"], "--dict.id"),
+            (&["verify", "--dict", "a", "--dict.id", "x.mz"], "--dict.id"),
             (&["c", "--dict", "a", "--dict", "b", "x"], "--dict"),
             (&["c", "--dict", "a", "--bench", "1", "x"], "--bench"),
             (&["d", "--dict.dir", ".", "--bench", "1", "x.mz"], "--bench"),

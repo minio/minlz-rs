@@ -753,6 +753,53 @@ fn dict_missing() {
     assert!(is_missing(&e, dicts[2].id()), "after reset: {e}");
 }
 
+/// A resolver or a chunk callback that fails with `Interrupted` stops the reader: as the error
+/// the reader keeps, `Interrupted` would make `read_to_end`, which retries it, loop forever.
+#[test]
+#[cfg_attr(miri, ignore = "spawns a thread it may not join")]
+fn interrupted_stops() {
+    fn interrupted<T>() -> io::Result<T> {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+    fn stops(s: Vec<u8>, builder: fn() -> ReaderBuilder, what: &str) {
+        let e = builder()
+            .build(&s[..])
+            .unwrap()
+            .decode_concurrent(io::sink(), 2);
+        assert!(
+            e.unwrap_err().kind() != io::ErrorKind::Interrupted,
+            "{what}"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = builder().build(&s[..]).unwrap();
+            let _ = tx.send(r.read_to_end(&mut Vec::new()).unwrap_err().kind());
+        });
+        let kind = rx.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(
+            kind.is_ok_and(|k| k != io::ErrorKind::Interrupted),
+            "{what}"
+        );
+    }
+    let d = Dict::from_content(&records(1, 4 << 10), None).unwrap();
+    let data = records(2, 20 << 10);
+    let mut c = Cfg::new(&d, 8 << 10);
+    c.by_id = true;
+    stops(
+        c.write(&data),
+        || ReaderBuilder::new().dict_resolver(|_| interrupted()),
+        "resolver",
+    );
+    let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+    w.add_user_chunk(0x80, b"meta").unwrap();
+    w.write_all(&data).unwrap();
+    stops(
+        w.finish().unwrap(),
+        || ReaderBuilder::new().user_chunk_callback(0x80, |_, _| interrupted()),
+        "callback",
+    );
+}
+
 /// `SPEC_DICT.md` 3.2: a stream decodes the same whatever streams come before it. File A embeds
 /// Z. File B has streams that embed D0-D2, name Z by ID, embed D3, and name D0 by ID. A+B decodes
 /// as A, then B; without Z or D0, A+B stops where B alone does, after the output of A, though A
@@ -1103,6 +1150,19 @@ fn dict_comment() {
     // A stream that embeds the dictionary with its comment.
     let commented = [&s[..at], &dict_chunk(&d), &s[at + CHUNK_HEADER_SIZE + n..]].concat();
     check_read("commented", &commented, &data, &[]);
+    // Such a chunk is the dictionary the reader has, not parsed again, so decode buffers that hold
+    // its content keep it.
+    let mut r = reader(&[], &[]);
+    let first = r.dict_of(d.as_bytes()).unwrap();
+    assert!(
+        r.dict_of(d.as_bytes()).unwrap().is(&first.tag()),
+        "parsed again"
+    );
+    let mut r = reader(&[], std::slice::from_ref(&d));
+    assert!(
+        r.dict_of(d.as_bytes()).unwrap().is(&d.tag()),
+        "not the application's"
+    );
 }
 
 /// Indexes of streams with a dictionary list the stream, in chunk 0x41, and count the padding in

@@ -84,6 +84,7 @@ impl Dicts {
             .map(|s| load(Path::new(s)))
             .collect::<io::Result<_>>()?;
         if let Some(d) = &opts.dict_dir
+            && !d.as_os_str().is_empty()
             && !d.is_dir()
         {
             return Err(io::Error::other(format!(
@@ -155,10 +156,14 @@ impl Dicts {
     }
 }
 
-/// Returns the dictionary with ID `id` from the first of `dirs` that has `<id>.mzd`.
+/// Returns the dictionary with ID `id` from the first of `dirs` that has `<id>.mzd` as a regular
+/// file: opening a FIFO would block until it has a writer.
 fn find(dirs: &[PathBuf], id: u64) -> io::Result<Option<Dict>> {
     let name = file_name(id);
     for p in dirs.iter().map(|d| d.join(&name)) {
+        if p.metadata().is_ok_and(|m| !m.is_file()) {
+            continue;
+        }
         return match read(&p) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Ok(d) if d.id() != id => Err(io::Error::other(format!(

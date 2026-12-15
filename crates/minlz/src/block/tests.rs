@@ -1750,7 +1750,7 @@ fn encode_chunk_body_reuses_dirty_buffer() {
                 blk.extend_from_slice(&fresh[7..7 + n]);
                 decode(&mut dec, &blk).unwrap();
             } else {
-                append_decoded_chunk_body(&mut dec, &fresh[7..7 + n]).unwrap();
+                decode_chunk_body_into(&mut dec, 0, &fresh[7..7 + n]).unwrap();
             }
             assert!(dec == *src, "{level:?} input {i}: round trip");
         }

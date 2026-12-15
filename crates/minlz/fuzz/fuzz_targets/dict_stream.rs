@@ -14,12 +14,12 @@
 
 //! Go's `FuzzDictStreamRef`, as far as Rust has the pieces: streams with dictionaries, embedded
 //! and named by ID, decode alike with `Read`, `decode_concurrent` and `skip`, each with the
-//! application dictionaries that the input selects: the same output, also up to an error, an
-//! error for the same inputs, and a missing dictionary, with its ID, for the same ones. Rust has
-//! no reference stream decoder, so the decoders are checked against each other, and streams that
-//! decode are also read from the entries of their index (`build_at`, `ReadSeeker`), which must
-//! give the same output. A second mode writes the input with a dictionary that it selects, with
-//! both writers, at any level and block size, and reads it back every way.
+//! application dictionaries that the input selects: the same output, also up to an error, and
+//! for `Read` and `decode_concurrent` the same error, such as a missing dictionary with its ID.
+//! Rust has no reference stream decoder, so the decoders are checked against each other, and
+//! streams that decode are also read from the entries of their index (`build_at`, `ReadSeeker`),
+//! which must give the same output. A second mode writes the input with a dictionary that it
+//! selects, with both writers, at any level and block size, and reads it back every way.
 //!
 //! The input is a flags byte, then:
 //! - bit 4 clear (decode): the number of edits, two bytes per edit, and the stream. The bits
@@ -48,7 +48,7 @@ use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use minlz::index::{Index, index_stream};
-use minlz::stream::{Error, MtWriterBuilder, ReadSeeker, ReaderBuilder, WriterBuilder};
+use minlz::stream::{MtWriterBuilder, ReadSeeker, ReaderBuilder, WriterBuilder};
 use minlz::{Dict, Level};
 
 /// The application dictionaries, which streams name by ID; streams only embed others. The fixture
@@ -170,13 +170,6 @@ fn prep(b: Vec<u8>, fix: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn missing(e: &io::Error) -> Option<u64> {
-    match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
-        Some(&Error::DictMissing(id)) => Some(id),
-        _ => None,
-    }
-}
-
 /// Reads `r` to its end, in pieces of `piece` bytes.
 fn read_all(r: &mut impl Read, piece: usize) -> (Vec<u8>, io::Result<()>) {
     let (mut out, mut p) = (Vec::new(), vec![0; piece]);
@@ -206,9 +199,9 @@ fn decode(stream: &[u8], dicts: &[Dict], ignore_crc: bool, piece: usize) -> Opti
     match (&res, &cres) {
         (Ok(()), Ok(())) => {}
         (Err(e), Err(ce)) => assert_eq!(
-            missing(e),
-            missing(ce),
-            "Read: {e}, decode_concurrent: {ce}"
+            (e.kind(), e.to_string()),
+            (ce.kind(), ce.to_string()),
+            "Read and decode_concurrent"
         ),
         _ => panic!("Read: {res:?}, decode_concurrent: {cres:?}"),
     }
