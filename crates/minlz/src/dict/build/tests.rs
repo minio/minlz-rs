@@ -284,7 +284,7 @@ fn build_samples() {
         let builds = b.clone().concurrency(4).build(&samples).unwrap();
         check_builds(&builds, &levels, &test_of(&refs, u64::MAX));
         same(&builds, &b.clone().concurrency(1).build(&samples).unwrap());
-        // More workers than any step has jobs for.
+        // More workers than the host runs.
         same(&builds, &b.concurrency(usize::MAX).build(&samples).unwrap());
     }
     // Samples above the memory are spread evenly.
@@ -301,6 +301,68 @@ fn build_samples() {
     assert_eq!(r.train_samples + r.test_samples, spread.len());
     assert_eq!(r.train_bytes + r.test_bytes, samples::bytes(&spread));
     check_builds(&builds, &levels[..1], &test_of(&refs, memory));
+}
+
+/// Degenerate samples build dictionaries that the samples round-trip with, whose test sizes are
+/// those of the test samples: samples shorter than 8 bytes, which have no 8-byte strings to
+/// select, identical samples, empty samples among others, and zeros.
+#[test]
+fn degenerate_samples() {
+    let rec = records(1, 300);
+    let cases: [(&str, Vec<Vec<u8>>); 4] = [
+        (
+            "short",
+            (0..40).map(|i| records(i, 1 + i as usize % 7)).collect(),
+        ),
+        ("identical", vec![rec.clone(); 40]),
+        (
+            "empty",
+            (0..40)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        Vec::new()
+                    } else {
+                        records(i, 300)
+                    }
+                })
+                .collect(),
+        ),
+        ("zeros", vec![vec![0; 300]; 40]),
+    ];
+    let levels = [Level::Fastest, Level::Smallest, Level::FastestSimd];
+    for (name, samples) in &cases {
+        let refs: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
+        let test = test_of(&refs, u64::MAX);
+        let builds = DictBuilder::new(&levels)
+            .content_size(1 << 10)
+            .build(samples)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for b in &builds {
+            let (info, short) = (b.dict.info(), *name == "short");
+            reference::parse_dict(b.dict.as_bytes()).unwrap();
+            // Without 8-byte strings, the content is empty, and the phrase book and tables too.
+            let empty = info.content_size == 0 && info.phrase_entries.is_none();
+            assert_eq!(
+                empty && info.tables == [0; 5],
+                short,
+                "{name}, {:?}",
+                b.level
+            );
+            assert!(info.content_size <= 1 << 10, "{name}, {:?}", b.level);
+            assert!(
+                b.size <= b.without,
+                "{name}, {:?}: {} bytes, {} without",
+                b.level,
+                b.size,
+                b.without
+            );
+            let size: usize = test.iter().map(|t| round_trip(&b.dict, t, b.level)).sum();
+            assert_eq!(size as u64, b.size, "{name}, {:?}", b.level);
+            for s in samples {
+                round_trip(&b.dict, s, b.level);
+            }
+        }
+    }
 }
 
 /// A stream in memory that counts the bytes read, and fails the reads that `fail` returns true for.

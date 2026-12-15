@@ -10,14 +10,15 @@ blocks.  The stream writers write classic blocks by default, but `mz`
 writes SIMD blocks unless given `--classic`; see
 [SIMD blocks](#simd-blocks).
 
-This implements the **MinLZ specification v1.1** (block + stream codec
-with SIMD blocks, including the optional stream index for random
-access).  The format is specified in the Go repository's [SPEC.md] and
-[SPEC_SIMD.md].  Block search tables (`SPEC.md` §4.13) are **not**
-implemented.
+This implements the **MinLZ specification v1.2** (block + stream codec
+with SIMD blocks and dictionaries, including the optional stream index
+for random access).  The format is specified in the Go repository's
+[SPEC.md], [SPEC_SIMD.md] and [SPEC_DICT.md].  Block search tables
+(`SPEC.md` §4.13) are **not** implemented.
 
 [SPEC.md]: https://github.com/minio/minlz/blob/main/SPEC.md
 [SPEC_SIMD.md]: https://github.com/minio/minlz/blob/main/SPEC_SIMD.md
+[SPEC_DICT.md]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
 ## What you get
 
@@ -35,6 +36,8 @@ implemented.
   / `append_decoded` / `decoded_len` / `is_minlz` / `max_encoded_len`.
   Blocks are capped at 8 MiB per the spec.  The decoders read classic
   and SIMD blocks.
+- **Dictionaries** — `Dict` and `DictBuilder`, for small blocks of
+  similar data, such as records.  See [Dictionaries](#dictionaries).
 - **Stream codec** — `stream::Reader<R: Read>` / `stream::Writer<W: Write>`,
   multi-block framing with CRC32C integrity per block, or XXH3-64 per
   SIMD block.
@@ -286,6 +289,65 @@ decompressed many times.  They write the same bytes as Go's
 
 `mz c --ultra` compresses with `Level::UltraSimd`, and
 `mz c --ultra --classic` with `Level::Ultra`.
+
+## Dictionaries
+
+A small block compresses poorly on its own: there is little before it
+to copy from.  A dictionary ([SPEC_DICT.md]) gives every block shared
+data to start from: content of up to 128 KiB that blocks copy from as
+if it came just before them, a phrase book of strings that blocks copy
+by number, and for SIMD blocks, tables that they use instead of coding
+their own.  Records, log lines, messages and other small blocks of
+similar data compress much better with one; large blocks gain little.
+Go's [DICTIONARIES.md](https://github.com/minio/minlz/blob/main/DICTIONARIES.md)
+is a guide to when they help and how to build good ones.
+
+`DictBuilder` builds a dictionary for each level from samples of the
+data, and reports how they did on a quarter of the samples that it kept
+apart.  `Dict::from_content` makes one of content alone, and
+`Dict::parse` reads one that `Dict::as_bytes` stored.
+
+```rust
+use minlz::Level;
+use minlz::dict::DictBuilder;
+
+fn main() -> std::io::Result<()> {
+    let records: Vec<String> = (0..400)
+        .map(|i| format!(r#"{{"id":{i},"user":"user{}","active":{}}}"#, i * 7 % 13, i % 3 == 0))
+        .collect();
+    let builds = DictBuilder::new(&[Level::Balanced])
+        .content_size(1 << 10)
+        .build(&records)?;
+    let d = &builds[0].dict;
+
+    let mut block = Vec::new();
+    d.encode(&mut block, records[0].as_bytes(), Level::Balanced)?;
+    let mut out = Vec::new();
+    d.decode(&mut out, &block)?;
+    assert_eq!(out, records[0].as_bytes());
+    Ok(())
+}
+```
+
+- **Blocks.** `Dict::encode` and `Dict::decode` work as `encode` and
+  `decode`; `Dict::decoder` saves a copy per block when decoding many
+  blocks.  Blocks don't name their dictionary: decode them with the one
+  they were encoded with.
+- **Streams.** `WriterBuilder::dict` includes the dictionary in the
+  stream, so readers need nothing else; `WriterBuilder::dict_id` only
+  names it by its ID, and readers get it from `ReaderBuilder::dicts` or
+  `ReaderBuilder::dict_resolver`.  Blocks hold the block size less the
+  content of the dictionary.
+- **IDs.** `Dict::id` is a 64-bit hash of the dictionary without its
+  comment.  IDs are not unique: among n different dictionaries, two
+  share an ID with a probability of about n²/2⁶⁵, so don't mix more
+  dictionaries than needed in one reader.  The hash is not
+  cryptographic either, so an ID doesn't prove where a dictionary came
+  from.  `mz` looks for the dictionary that a stream names in files
+  named after its ID, such as `3680-7aae-2472-a609.mzd`, as Go's
+  `mz dict build` names them (see [CLI](#cli-mz)).
+- **Compatibility.** Blocks and streams with dictionaries need a decoder
+  for format v1.2.
 
 ## Performance
 
@@ -868,15 +930,19 @@ dictionary: decompress them with the `--dict` they were compressed with.
 
 ## Spec compliance
 
-This crate implements the **MinLZ specification v1.1**, including SIMD
+This crate implements the **MinLZ specification v1.2**, including SIMD
 blocks: block type 1 ([SPEC_SIMD.md]), stream chunk type 0x10 with its
-XXH3 check, and the SIMD stream flag.  The Go implementation has these
-features, and this crate does not:
+XXH3 check, and the SIMD stream flag; and dictionaries ([SPEC_DICT.md]):
+block types 2-5, the dictionary chunks 0x21 and 0x22, and index chunk
+0x41.  The Go implementation has these features, and this crate does
+not:
 
 - Snappy / S2 fallback decoding for streams whose first byte indicates a
   legacy magic.
 - Block search tables (`SPEC.md` §4.13), and with them `mz search`.
 - The `mz stats` and `mz d -block-debug` diagnostics.
+- The `mz dict` commands, which build, inspect and convert
+  dictionaries; `DictBuilder` builds them.
 
 ## Development
 

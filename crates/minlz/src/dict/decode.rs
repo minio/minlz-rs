@@ -284,6 +284,9 @@ impl DictDecoder {
 
     /// Decodes the block `src`, which may use the dictionary, and returns its output, which stays
     /// valid until the next call. Blocks of type 0 and 1 decode as with [`decode`](crate::decode).
+    ///
+    /// # Errors
+    /// As [`Dict::decode`].
     pub fn decode(&mut self, src: &[u8]) -> Result<&[u8], Error> {
         let blk = self.dict.block_header(src)?;
         self.room.decode(&self.dict, src, blk.as_ref())

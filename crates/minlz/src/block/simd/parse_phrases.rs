@@ -91,8 +91,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             return;
         }
         if self.pos == 0 {
-            // Without content, src has no padding, which setup F reads past it to restore the
-            // tables. Setup A clears them.
+            // Without content, every setup starts from empty tables. Go takes setup A, as its
+            // setup F would read past src, which has no padding then, to restore them. Rust's
+            // restore reads nothing past src, so A only saves that restore.
             setup = Setup::A;
         }
         let p = d.phrases().expect("a phrase book");
@@ -318,6 +319,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 let p1 = pt.t[curr_hash];
                 table[m2_hash] = E::new(s - 2);
                 table[curr_hash] = E::new(s);
+                // SAFETY: the table as above.
                 if x != unsafe { load64(src, candidate) } {
                     let (i, l) = pt.at(src, s, x, p1);
                     if l > entry_cost(0, i) {
@@ -325,6 +327,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         s += l;
                         continue;
                     }
+                    // SAFETY: s < s_limit, so s + 1 + 8 <= src.len().
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
@@ -561,16 +564,20 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 // SAFETY: as above.
                 let mut hit = x as u32 == unsafe { load32(src, candidate) };
                 if !hit && let Some((dt, ch)) = dt {
+                    // SAFETY: s < s_limit; dt holds positions of the content, as the tables do.
                     candidate = dt[ch.hash(unsafe { load64(src, s) })] as usize;
+                    // SAFETY: as above.
                     hit = x as u32 == unsafe { load32(src, candidate) };
                 }
                 if !hit {
+                    // SAFETY: s < s_limit.
                     let (i, l) = pt.at(src, s, unsafe { load64(src, s) }, p1);
                     if l > entry_cost(0, i) {
                         self.put_entry_lits(src, s, s, i, l);
                         s += l;
                         continue;
                     }
+                    // SAFETY: s < s_limit, so s + 1 + 8 <= src.len().
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
@@ -821,9 +828,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             }
 
             let (mut index0, mut index1) = (base + 1, s - 2);
-            // SAFETY: s < s_limit and the indexes are below s, for the loads that follow.
             if rep {
                 while index0 < index1 {
+                    // SAFETY: index0 < index1 < s < s_limit.
                     let (cv0, cv1) = unsafe { (load64(src, index0), load64(src, index1)) };
                     l_table[lh.hash(cv0)] = E::new(index0);
                     s_table[sh.hash(cv0 >> 8)] = E::new(index0 + 1);
@@ -832,10 +839,12 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     index0 += 2;
                     index1 -= 2;
                 }
+                // SAFETY: s < s_limit.
                 cv = unsafe { load64(src, s) };
                 continue;
             }
 
+            // SAFETY: index0 = base + 1 and index1 = s - 2 are below s < s_limit.
             let (cv0, cv1) = unsafe { (load64(src, index0), load64(src, index1)) };
             l_table[lh.hash(cv0)] = E::new(index0);
             s_table[sh.hash(cv0 >> 8)] = E::new(index0 + 1);
@@ -843,10 +852,12 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             s_table[sh.hash(cv1 >> 8)] = E::new(index1 + 1);
             index0 += 1;
             index1 -= 1;
+            // SAFETY: s < s_limit.
             cv = unsafe { load64(src, s) };
 
             let mut index2 = (index0 + index1 + 1) >> 1;
             while index2 < index1 {
+                // SAFETY: index0 <= index2 < index1 < s < s_limit.
                 let (cv0, cv2) = unsafe { (load64(src, index0), load64(src, index2)) };
                 l_table[lh.hash(cv0)] = E::new(index0);
                 l_table[lh.hash(cv2)] = E::new(index2);

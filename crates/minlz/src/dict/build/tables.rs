@@ -38,9 +38,10 @@ const STREAMS: usize = LITS + 1;
 
 /// The default number of units of each stream that the builder keeps (Go `dtUnits`).
 const UNITS: usize = 4096;
-/// Bounds the units whose own tables [`optimize`] tries (Go `dtSeeds`).
+/// Bounds the units whose own tables [`optimize`](Ctx::optimize) tries (Go `dtSeeds`).
 const SEEDS: usize = 512;
-/// Bound the refits of [`optimize`] and [`lloyd`] (Go `dtRefits`, `dtLloydRounds`).
+/// Bound the refits of [`optimize`](Ctx::optimize) and [`lloyd`](Ctx::lloyd) (Go `dtRefits`,
+/// `dtLloydRounds`).
 const REFITS: usize = 20;
 const LLOYD_ROUNDS: usize = 10;
 /// Multiplies the counts that [`widen`] widens, so the values it adds get the longest codes (Go

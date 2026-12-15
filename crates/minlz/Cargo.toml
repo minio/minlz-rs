@@ -1,7 +1,7 @@
 [package]
 name = "minio-minlz"
 version = "1.3.0"
-description = "Fast MinLZ block and stream compression, with SIMD blocks"
+description = "Fast MinLZ block and stream compression, with SIMD blocks and dictionaries"
 readme = "../../README.md"
 keywords = ["minlz", "compression", "lz77", "simd", "decompression"]
 categories = ["compression"]
@@ -15,6 +15,7 @@ exclude = [
     "tests/dict_fixtures.rs",
     "tests/dict_build.rs",
     "tests/dict_index.rs",
+    "tests/dict_phrase_allocs.rs",
     "src/reference/testdata/dict_vectors.zip",
 ]
 edition.workspace = true

@@ -105,7 +105,7 @@ impl Default for OptimizeParams {
     }
 }
 
-/// Errors of [`fast_cover`], [`refill`] and [`optimize`].
+/// Errors of `fast_cover`, [`refill`] and [`optimize`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
     /// Parameters out of range for the content size; for [`optimize`], every candidate.
@@ -148,7 +148,7 @@ pub(super) fn fast_cover(
     Ok(t.build(size, p.k, &mut freqs, &mut seg))
 }
 
-/// Returns for each `(keep, size, params)` up to size bytes of content that [`fast_cover`] selects
+/// Returns for each `(keep, size, params)` up to size bytes of content that `fast_cover` selects
 /// from the samples with params, from the d-mers that keep doesn't have: content to add to keep.
 /// The params must have the same f, accel and per_sample. Each size of d-mers is counted once.
 pub(super) fn refill(

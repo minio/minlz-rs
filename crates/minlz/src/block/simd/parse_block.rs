@@ -401,8 +401,11 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 table[curr_hash] = s as u32;
                 // SAFETY: as above.
                 if x as u32 != unsafe { load32(src, candidate) } {
+                    // SAFETY: s < s_limit; dt holds positions of the content, as above.
                     candidate = dt[ch.hash(unsafe { load64(src, s) })] as usize;
+                    // SAFETY: as above.
                     if x as u32 != unsafe { load32(src, candidate) } {
+                        // SAFETY: s < s_limit, so s + 1 + 8 <= src.len().
                         cv = unsafe { load64(src, s + 1) };
                         s += 1;
                         break;

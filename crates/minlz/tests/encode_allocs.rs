@@ -21,10 +21,6 @@ use std::cell::Cell;
 
 use minlz::{Dict, Level, encode};
 
-#[allow(dead_code)]
-#[path = "../src/unzip.rs"]
-mod unzip;
-
 thread_local! {
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
 }
@@ -149,43 +145,6 @@ fn encode_allocs() {
             check_allocs(&format!("size {n} level {level:?}"), || {
                 encode(&mut dst, &src[..n], level).unwrap();
             });
-        }
-    }
-}
-
-/// The dictionary `name` of `tests/fixtures/dict.zip`, and the records it was built for.
-fn fixture_dict(name: &str) -> (Dict, Vec<u8>) {
-    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dict.zip");
-    let files = unzip::unzip(&std::fs::read(p).unwrap());
-    let file = |n: &str| files.iter().find(|f| f.0 == n).unwrap().1.clone();
-    let d = Dict::parse(&file(&format!("dicts/{name}.mzd"))).unwrap();
-    (d, file("inputs/stream"))
-}
-
-/// Blocks of types 5 and 4, also without content, take the indexes of the phrase book, built at
-/// first use, and the tables and buffers of the dictionary from pools: at the classic levels with
-/// a book built for them, at the SIMD levels with books built for them, one with dictionary
-/// tables, and at every level with the book without content.
-#[test]
-fn dict_phrase_encode_allocs() {
-    let mut dst = Vec::new();
-    let classic = [-1, 1, 2, 3, 8];
-    let simd = [4, 5, 6, 7, 9, 260, 261, 262];
-    let all: Vec<i32> = classic.into_iter().chain(simd).collect();
-    for (name, levels) in [
-        ("L2", &classic[..]),
-        ("L6", &simd),
-        ("S6", &simd),
-        ("phrases", &all),
-    ] {
-        let (d, recs) = fixture_dict(name);
-        for n in [100, 64 << 10] {
-            for &level in levels {
-                let level = Level::try_from(level).unwrap();
-                check_allocs(&format!("{name}, {n} bytes, level {level:?}"), || {
-                    d.encode(&mut dst, &recs[..n], level).unwrap();
-                });
-            }
         }
     }
 }

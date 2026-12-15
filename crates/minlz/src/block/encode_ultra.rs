@@ -589,7 +589,7 @@ impl Parser {
         self.es.len()
     }
 
-    /// Prices the entries of ent_all from opt[cur] as relax prices matches, each at its whole
+    /// Prices the entries of ent_all from `opt[cur]` as relax prices matches, each at its whole
     /// length, and returns the new last position. Entries leave the repeat offset as it is. Go's
     /// `relaxEnts`.
     fn relax_ents(&mut self, cur: usize, mut last_pos: usize) -> usize {

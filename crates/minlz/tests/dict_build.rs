@@ -20,6 +20,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use minlz::Level;
 use minlz::dict::{DictBuild, DictBuilder};
@@ -395,11 +396,12 @@ fn line(case: &str, effort: usize, b: &DictBuild) -> String {
     )
 }
 
-fn rust_builds(c: &Case, effort: usize) -> Vec<DictBuild> {
+fn rust_builds(c: &Case, effort: usize, concurrency: usize) -> Vec<DictBuild> {
     let o = c.opts;
     let mut b = DictBuilder::new(c.levels)
         .content_size(c.content)
         .effort(effort)
+        .concurrency(concurrency)
         .phrases_any_level(o.any_level);
     if let Some(m) = o.memory {
         b = b.memory(m);
@@ -505,26 +507,36 @@ fn go_helper() -> Option<(PathBuf, PathBuf)> {
 fn vectors() {
     let want = String::from_utf8(repo_file(VECTORS)).unwrap();
     let cases = cases();
-    // The cases build at once, as the builds of small samples leave cores idle.
+    let runs: Vec<(&Case, usize)> = cases
+        .iter()
+        .flat_map(|c| c.efforts.iter().map(move |&e| (c, e)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    // A few cases build at once, as the builds of small samples leave cores idle, and share the
+    // cores, as each worker of a build holds its own tables. All cases at once, each on every core,
+    // took about 4 GB in debug builds.
+    const CASES: usize = 4;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let checked: usize = std::thread::scope(|s| {
-        let runs: Vec<_> = cases
-            .iter()
-            .flat_map(|c| c.efforts.iter().map(move |&e| (c, e)))
-            .map(|(c, effort)| {
-                let want = &want;
-                s.spawn(move || {
-                    let builds = rust_builds(c, effort);
-                    for b in &builds {
-                        let got = masked(&line(c.name, effort, b));
-                        let key = format!("{} {effort} {} ", c.name, b.level as i32);
-                        let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
-                        assert_eq!(Some(got), w, "{VECTORS}");
+        let workers: Vec<_> = (0..CASES)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut n = 0;
+                    while let Some(&(c, effort)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let builds = rust_builds(c, effort, cpus.div_ceil(CASES));
+                        for b in &builds {
+                            let got = masked(&line(c.name, effort, b));
+                            let key = format!("{} {effort} {} ", c.name, b.level as i32);
+                            let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
+                            assert_eq!(Some(got), w, "{VECTORS}");
+                        }
+                        n += builds.len();
                     }
-                    builds.len()
+                    n
                 })
             })
             .collect();
-        runs.into_iter().map(|r| r.join().unwrap()).sum()
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
     });
     assert!(checked > 0);
 }
@@ -539,7 +551,7 @@ fn go_builds_same() {
     let mut fails = String::new();
     for c in cases() {
         for &effort in c.efforts {
-            let rust = rust_builds(&c, effort);
+            let rust = rust_builds(&c, effort, 0);
             let gos = go_builds(&go, &dir, &c, effort);
             assert_eq!(rust.len(), gos.len());
             for (b, (want, dict)) in rust.iter().zip(&gos) {

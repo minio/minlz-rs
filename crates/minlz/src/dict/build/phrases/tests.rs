@@ -162,3 +162,52 @@ fn choices() {
     assert_eq!(choice(&[100000, 99000, 98600], Level::Fastest), 0);
     assert_eq!(choice(&[100000, 98400, 98300], Level::Fastest), 1);
 }
+
+/// With `phrases_any_level`, the entries of Smallest should follow the level's own, so no own entry
+/// loses its phrase table slot, and the test samples get no larger. `finish` lays out own entries
+/// and Smallest's together, sorted by bytes within each cost class, so Smallest's take slots from
+/// the level's own at Fastest and Balanced. Go's builder does the same, and this builder must
+/// build Go's dictionaries. At effort 1, the level keeps the same own entries either way.
+#[test]
+#[ignore = "fails as in Go: Smallest's entries take slots of the level's own"]
+fn any_level_keeps_slots() {
+    let (size, content) = (4 << 10, 16 << 10);
+    let samples: Vec<Vec<u8>> = (0..256)
+        .map(|i| super::super::tests::records(100 + i, size))
+        .collect();
+    let mut fails = Vec::new();
+    for level in [
+        Level::Fastest,
+        Level::Balanced,
+        Level::FastestSimd,
+        Level::BalancedSimd,
+    ] {
+        let b = DictBuilder::new(&[level])
+            .content_size(content)
+            .effort(1)
+            .tables(0);
+        let own = b.clone().build(&samples).unwrap().remove(0);
+        let any = b.phrases_any_level(true).build(&samples).unwrap().remove(0);
+        let k = keys(level, size, own.dict.content_size()).unwrap();
+        // The entries that hold a slot of the level's phrase tables.
+        let held = |d: &Dict| -> HashSet<Vec<u8>> {
+            let p = d.phrases().unwrap();
+            let mut tabs = vec![p.key_tab(k.hash, k.bits)];
+            if k.short > 0 {
+                tabs.push(p.key_tab(4, k.short));
+            }
+            tabs.iter()
+                .flat_map(|t| t.t.iter().filter(|&&v| v != 0))
+                .map(|&v| p.entry((0xffff - (v >> 48)) as u16).to_vec())
+                .collect()
+        };
+        let lost = held(&own.dict).difference(&held(&any.dict)).count();
+        if lost > 0 || any.phrases > own.phrases {
+            fails.push(format!(
+                "{level:?}: {lost} own entries lost their slots, test samples {} -> {} bytes",
+                own.phrases, any.phrases
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}

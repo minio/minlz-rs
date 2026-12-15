@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// zstd_shuffle is based on zstd v1.5.7 programs/dibio.c,
+// Copyright (c) Meta Platforms, Inc. and affiliates, released under BSD License, see LICENSE-zstd.
 
 //! Go's `internal/cover/cover_test.go`, and golden values from Go.
 

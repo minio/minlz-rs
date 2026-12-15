@@ -2951,6 +2951,15 @@ fn dict_parts() {
     }
 }
 
+/// Returns `testdata/dict_vectors.zip`, read when the tests run, as the package leaves it out.
+fn vectors_zip() -> Vec<u8> {
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/reference/testdata/dict_vectors.zip"
+    );
+    std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"))
+}
+
 /// Reads the records of `testdata/dict_vectors.zip`.
 struct Vectors<'a>(&'a [u8]);
 
@@ -3065,7 +3074,7 @@ fn dict_summary(d: &RefDict) -> Vec<u64> {
 #[test]
 #[cfg_attr(miri, ignore = "thousands of reference decodes, no unsafe code")]
 fn go_reference_vectors() {
-    let z = crate::unzip::unzip(include_bytes!("testdata/dict_vectors.zip"));
+    let z = crate::unzip::unzip(&vectors_zip());
     let mut r = Vectors(&z[0].1);
     let (mut dicts, mut block, mut block_dict, mut pdict) = (Vec::new(), &[][..], None, &[][..]);
     let (mut n, mut errs, mut diffs) = (0, 0, Vec::new());
@@ -3125,7 +3134,7 @@ fn go_reference_vectors() {
 /// Seeds of `dict_parse` and `dict_decode` from the vectors: their dictionaries, unchanged and
 /// changed, and their unchanged blocks that use a dictionary, with it in the input.
 fn vector_seeds() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let z = crate::unzip::unzip(include_bytes!("testdata/dict_vectors.zip"));
+    let z = crate::unzip::unzip(&vectors_zip());
     let mut r = Vectors(&z[0].1);
     let (mut dicts, mut blocks, mut used, mut pdict) =
         (Vec::new(), Vec::new(), Vec::new(), &[][..]);
