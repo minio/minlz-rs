@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Blocks after the content of a dictionary at the classic levels, Go's `encode.go`: blocks of
-//! type 3, and the setups that make the hash tables of a block hold the content.
+//! Blocks after the content of a dictionary, Go's `encode.go` and `encode-simd.go`: the entry
+//! points of every level, as blocks and as stream chunks, of types 3 and 5 at the classic levels
+//! and 2 and 4 at the SIMD levels, and the setups that make the hash tables of a block hold the
+//! content. A block of type 5 without entries is one of type 3, and without content one of type
+//! 0.
 //!
 //! The encoders take `buf`, the content followed by the block, and encode `buf[s0..]` from
 //! position `s0`, the size of the content, with the repeat offset of the dictionary. The tables
-//! the dictionary keeps for them live in [`DictEnc`], built at first use.
+//! and buffers the dictionary keeps for them live in [`DictEnc`], built at first use: master
+//! tables, the content tables of setup B and the trees of Ultra's content, and pools of working
+//! tables, Ultra heads and buffers, which [`Dict::set_max_idle_tables`] limits.
 
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
@@ -623,14 +628,17 @@ impl Dict {
         self.phrases().is_some() && level != Level::SuperFast
     }
 
-    /// Sets how many idle copies of its encoders' working hash tables, and of its input
-    /// buffers, the dictionary keeps for each encoder and size class between encodes. The default
-    /// is the number of threads that can run at once ([`std::thread::available_parallelism`]),
-    /// so encodes on every core reuse their tables.
+    /// Sets how many idle copies the dictionary keeps between encodes in each of its pools: of
+    /// the working hash tables of each encoder and size class, of the heads of the Ultra levels'
+    /// trees, and of the buffers that hold the content followed by a block. The default is the
+    /// number of threads that can run at once ([`std::thread::available_parallelism`]), so
+    /// encodes on every core reuse them.
     ///
-    /// Each encode that runs at the same time as others with the dictionary needs its own copy:
-    /// at the Smallest levels 10 MiB, at the others up to 576 KiB. An encode that finds no idle
-    /// copy makes one from the dictionary's master tables, which costs about as much as copying
+    /// Each encode that runs at the same time as others with the dictionary takes its own copies:
+    /// of the tables, 10 MiB at the Smallest levels and up to 576 KiB at the others; of the heads,
+    /// up to 1 MiB at the Ultra levels, for blocks of up to 4 KiB; and a buffer of the content and
+    /// the block, which is kept for blocks of up to 1 MiB. An encode that finds no idle copy makes
+    /// one, the tables from the dictionary's master tables, which costs about as much as copying
     /// them. A lower limit bounds the memory a dictionary keeps after a burst of concurrent
     /// encodes, at the cost of those copies. Lowering it frees the copies above it at once. It
     /// applies to every clone of the dictionary, and builds nothing for a dictionary that has not

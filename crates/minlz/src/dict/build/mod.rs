@@ -16,12 +16,12 @@
 //!
 //! For each level, it selects the content from the samples with cover's `optimize`, which scores
 //! each candidate by encoding the test samples at the level, starts a phrase book for the content
-//! (phrases.rs), and from effort 2 encodes all the training input with both (pass 2, [`count`]),
-//! which numbers the entries by their uses there and replaces content that it read rarely
-//! ([`refill`]). It then trims the phrase book, and at the SIMD levels adds dictionary tables
-//! (tables.rs). Each step is tested on the test samples, which give no content, phrases or tables,
-//! but choose between options. Pass 2 and the tables step read a stream in batches; every other
-//! step works on the samples in memory.
+//! (phrases.rs), and from effort 2 encodes all the training input with both (pass 2,
+//! [`count`](DictBuilder::count)), which numbers the entries by their uses there and replaces
+//! content that it read rarely ([`refill`](DictBuilder::refill)). It then trims the phrase book,
+//! and at the SIMD levels adds dictionary tables (tables.rs). Each step is tested on the test
+//! samples, which give no content, phrases or tables, but choose between options. Pass 2 and the
+//! tables step read a stream in batches; every other step works on the samples in memory.
 //!
 //! Every step encodes as Go's builds without assembly do, so the builder builds Go's dictionaries.
 //! The steps after the content take what the encoders do ([`Record`]): the entries they copy, the
@@ -208,8 +208,9 @@ impl DictBuilder {
     /// [`Level::Balanced`] and their SIMD levels find fewer than [`Level::Smallest`] and
     /// [`Level::Ultra`]: none shorter than 6 bytes, 8 at [`Level::SuperFastSimd`], and one of those
     /// that start alike. With `on`, their phrase books also hold the entries that
-    /// [`Level::Smallest`] uses, after their own, which makes them larger. The phrase limits apply
-    /// to all entries.
+    /// [`Level::Smallest`] uses, which makes them larger. Those can take the places of some of the
+    /// level's own entries in its phrase tables, so its blocks can get a little larger. The phrase
+    /// limits apply to all entries.
     pub fn phrases_any_level(mut self, on: bool) -> Self {
         self.phrases_any = on;
         self

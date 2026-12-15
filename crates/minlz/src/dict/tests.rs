@@ -14,6 +14,19 @@
 
 use super::*;
 
+/// The public types of dictionaries can be sent and shared between threads, as the docs promise.
+#[test]
+fn types_are_send_sync() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Dict>();
+    send_sync::<DictInfo>();
+    send_sync::<DictDecoder>();
+    send_sync::<DictBuilder>();
+    send_sync::<DictBuild>();
+    send_sync::<crate::index::StreamInfo>();
+    send_sync::<crate::index::IndexEntry<'static>>();
+}
+
 fn twain10() -> Vec<u8> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata/Mark.Twain-Tom.Sawyer.txt");

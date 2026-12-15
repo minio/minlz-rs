@@ -19,7 +19,8 @@
 //! copy whole by number, *dictionary tables* that SIMD blocks select instead of coding their own,
 //! a *repeat position* in the content, and a *comment*.
 //!
-//! A [`Dict`] is immutable, so one can be shared by any number of encoders and decoders.
+//! The data of a [`Dict`] is immutable, so one can be shared by any number of encoders and
+//! decoders.
 //! [`DictBuilder`] builds dictionaries from samples of the data that they will compress.
 //!
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
@@ -89,8 +90,9 @@ pub(crate) const MINLZ_PHRASE_BLOCK_TYPE: u8 = 5;
 
 /// A dictionary (`SPEC_DICT.md`), made by [`Dict::parse`] or [`Dict::from_content`].
 ///
-/// It is immutable and cheap to clone, so it can be shared by any number of encoders and
-/// decoders, on any number of threads.
+/// Its data is immutable and it is cheap to clone, so it can be shared by any number of encoders
+/// and decoders, on any number of threads. Clones share the tables and buffers that encoders keep
+/// with the dictionary, which [`Dict::set_max_idle_tables`] limits.
 #[derive(Clone)]
 pub struct Dict {
     inner: Arc<Inner>,
@@ -238,6 +240,10 @@ impl Dict {
     /// Parses a serialized dictionary, and checks all of it (`SPEC_DICT.md` A.1).
     ///
     /// Equivalent to Go's `ParseDict`.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if `b` is not a valid dictionary, and [`Error::Unsupported`] if it sets
+    /// flags of a later format version.
     pub fn parse(b: &[u8]) -> Result<Dict, Error> {
         if b.len() > MAX_SIZE {
             return Err(Error::Corrupt("dictionary too large"));
@@ -251,6 +257,10 @@ impl Dict {
     /// It is stored in the form of `SPEC_DICT.md` Appendix B, so the same content and repeat
     /// position always get the same ID, in every implementation that stores it so. Equivalent to
     /// Go's `NewDict`, with `None` for a negative repeat.
+    ///
+    /// # Errors
+    /// [`Error::TooLarge`] if `content` is larger than [`MAX_DICT_CONTENT_SIZE`], and
+    /// [`Error::InvalidInput`] if `repeat` is not in it.
     pub fn from_content(content: &[u8], repeat: Option<usize>) -> Result<Dict, Error> {
         if content.len() > MAX_DICT_CONTENT_SIZE {
             return Err(Error::TooLarge);
@@ -296,7 +306,10 @@ impl Dict {
     }
 
     /// Returns a copy of the dictionary with the comment `text` instead of its own, or without a
-    /// comment if `text` is empty. The copy has the same ID. A comment is at most 16384 bytes.
+    /// comment if `text` is empty. The copy has the same ID.
+    ///
+    /// # Errors
+    /// [`Error::InvalidInput`] if `text` is longer than 16384 bytes.
     pub fn with_comment(&self, text: &str) -> Result<Dict, Error> {
         if text.len() > MAX_COMMENT {
             return Err(Error::InvalidInput("comment longer than 16384 bytes"));
@@ -343,14 +356,18 @@ impl Dict {
     /// Encodes `src` as a block that may use the dictionary (`SPEC_DICT.md` 2), *replacing* the
     /// contents of `dst`.
     ///
-    /// The content and `src` must fit in a block together: `content_size() + src.len()` must not
-    /// exceed [`MAX_BLOCK_SIZE`], or it returns [`Error::TooLarge`].
+    /// # Errors
+    /// [`Error::TooLarge`] if the content and `src` don't fit in a block together:
+    /// `content_size() + src.len()` exceeds [`MAX_BLOCK_SIZE`].
     pub fn encode(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
         dst.clear();
         self.append_encoded(dst, src, level)
     }
 
     /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
+    ///
+    /// # Errors
+    /// As [`encode`](Self::encode).
     pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
         if level.is_simd() {
             encode::encode_simd(self, dst, src, level)
@@ -370,12 +387,20 @@ impl Dict {
     /// other dictionaries decode in place, as do blocks of the types that gain nothing. A thread
     /// that decodes many blocks of one dictionary saves the copy of the output with a
     /// [`DictDecoder`] ([`Dict::decoder`]).
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] if `src` is not a valid block with this dictionary, such as one that
+    /// uses a phrase book it lacks, [`Error::Unsupported`] for block types of a later format
+    /// version, and [`Error::TooLarge`] as [`decode`](crate::decode) gives it.
     pub fn decode(&self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
         self.decode_at(dst, 0, src)
     }
 
     /// Appends the decoded form of a block that may use the dictionary to `dst`. On error `dst`
     /// is unchanged.
+    ///
+    /// # Errors
+    /// As [`decode`](Self::decode).
     pub fn append_decoded(&self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
         self.decode_at(dst, dst.len(), src)
     }
@@ -394,6 +419,7 @@ impl Dict {
     /// Returns a decoder of blocks that may use the dictionary, which keeps a copy of the content
     /// and the output of the last block in a buffer of its own: blocks decode as with
     /// [`Dict::decode`], without the copy of the output. See [`DictDecoder`] for when to use it.
+    #[must_use]
     pub fn decoder(&self) -> DictDecoder {
         DictDecoder::new(self)
     }
