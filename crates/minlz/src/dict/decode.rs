@@ -229,14 +229,15 @@ pub(super) fn decode_at(
 /// [`Dict::decode`] decodes blocks into the caller's `Vec`: after the content in a buffer of the
 /// thread, which all dictionaries share, then copies the output; or in place, which is slower
 /// for most blocks, when the buffer holds another dictionary's content. A `DictDecoder` always
-/// decodes after the content, never copies the output, and holds no locks and no thread-local
-/// state. It suits a thread or task that decodes many blocks of one dictionary and reads each
-/// output before it decodes the next: then it takes 2-10% less time than [`Dict::decode`], up to
-/// 20% less for SIMD blocks of 1 MiB (Zen 5). It copies the content once, when it is made, and
-/// keeps the content and room for the largest block it has decoded until it is dropped: make one
-/// per thread or task, not per block. A thread that uses many dictionaries in turn is better
-/// served by [`Dict::decode`]: a decoder for each of 64 dictionaries made decoding 10-50% slower,
-/// as their buffers crowd the caches.
+/// decodes after the content, never copies the output, and holds no locks. Its buffer is its own,
+/// but SIMD blocks, as with [`decode`](crate::decode), use the thread's SIMD decoder, which keeps
+/// a buffer the size of the largest block. It suits a thread or task that decodes many blocks of
+/// one dictionary and reads each output before it decodes the next: then it takes 2-10% less time
+/// than [`Dict::decode`], up to 20% less for SIMD blocks of 1 MiB (Zen 5). It copies the content
+/// once, when it is made, and keeps the content and room for the largest block it has decoded
+/// until it is dropped: make one per thread or task, not per block. A thread that uses many
+/// dictionaries in turn is better served by [`Dict::decode`]: a decoder for each of 64
+/// dictionaries made decoding 10-50% slower, as their buffers crowd the caches.
 ///
 /// Blocks without a dictionary (types 0 and 1) decode too, after the content as well.
 ///
@@ -454,6 +455,22 @@ mod tests {
         }
         assert!(dec.decode(&blocks[0].0[..20]).is_err());
         assert!(dec.decode(&blocks[1].0).unwrap() == &src[..200]);
+    }
+
+    /// A block without a dictionary decodes after the content as it does alone: its copies
+    /// don't reach the content in front of it.
+    #[test]
+    fn decoder_plain_reach() {
+        let d = Dict::from_content(b"0123456789abcdef", None).unwrap();
+        let mut dec = d.decoder();
+        // A literal "x", then a copy of 4 bytes from offset 1, or from offset 3, before the output.
+        let near = [0x00, 0x05, 0x00, b'x', 0x01, 0x00];
+        let far = [0x00, 0x05, 0x00, b'x', 0x81, 0x00];
+        assert!(dec.decode(&near).unwrap() == b"xxxxx");
+        assert!(dec.decode(&far).is_err());
+        let mut out = Vec::new();
+        assert!(d.decode(&mut out, &near).is_ok() && out == b"xxxxx");
+        assert!(d.decode(&mut out, &far).is_err() && crate::decode(&mut out, &far).is_err());
     }
 
     /// A failed block whose header of a few bytes claims nearly the largest size leaves no room
