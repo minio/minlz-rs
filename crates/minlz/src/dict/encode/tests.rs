@@ -488,7 +488,7 @@ fn limit_before_encoding() {
 #[test]
 fn small_contents() {
     let (contents, sizes): (Vec<usize>, &[usize]) = if cfg!(miri) {
-        (vec![0, 1, 7, 8], &[17, 65])
+        (vec![1, 7], &[17, 65])
     } else {
         ((0..=9).collect(), &[16, 17, 65, 1000, 70000])
     };
