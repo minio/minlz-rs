@@ -524,6 +524,8 @@ fn vectors() {
                     let mut n = 0;
                     while let Some(&(c, effort)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let builds = rust_builds(c, effort, cpus.div_ceil(CASES));
+                        let levels: Vec<Level> = builds.iter().map(|b| b.level).collect();
+                        assert_eq!(levels, c.levels, "{} {effort}", c.name);
                         for b in &builds {
                             let got = masked(&line(c.name, effort, b));
                             let key = format!("{} {effort} {} ", c.name, b.level as i32);
