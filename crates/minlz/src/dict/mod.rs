@@ -63,6 +63,8 @@ const MAX_PHRASE_BOOK: usize = 2 + 65535 + 65535 * MAX_ENTRY;
 /// The number of zero bytes after the decoded content and phrase book, so copies can read past
 /// them.
 pub(crate) const PAD: usize = 64;
+// The classic decoder copies entries as PAD bytes, the SIMD loops as 64.
+const _: () = assert!(PAD >= MAX_ENTRY && PAD >= 64);
 const ID_SIZE: usize = 8;
 const MAX_COMMENT: usize = 16 << 10;
 /// Bounds the size of a dictionary: the ID, the flags, the comment, the repeat position, 19 tables
