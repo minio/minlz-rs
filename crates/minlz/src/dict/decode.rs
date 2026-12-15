@@ -46,10 +46,30 @@ impl Room {
     }
 
     /// Decodes src, whose header is blk if it uses d, after the content of d, which the room must
-    /// hold, and returns the output.
+    /// hold, and returns the output. A block that fails leaves the room no larger: a header of a
+    /// few bytes can claim nearly 8 MiB, which the thread or the decoder would keep committed.
     fn decode(&mut self, d: &Dict, src: &[u8], blk: Option<&DictBlock>) -> Result<&[u8], Error> {
+        let (cl, len, cap) = (d.content_size(), self.buf.len(), self.buf.capacity());
+        match self.decode_len(d, src, blk) {
+            Ok(n) => Ok(&self.buf[cl..cl + n]),
+            Err(e) => {
+                if self.buf.capacity() > cap {
+                    self.buf = self.buf[..len].to_vec();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Is [`decode`](Self::decode), which returns the size of the output.
+    fn decode_len(
+        &mut self,
+        d: &Dict,
+        src: &[u8],
+        blk: Option<&DictBlock>,
+    ) -> Result<usize, Error> {
         let cl = d.content_size();
-        let n = match blk {
+        Ok(match blk {
             None => block::decode_into(&mut self.buf, cl, src)?,
             Some(b) if b.typ == SIMD_DICT_BLOCK_TYPE || b.typ == SIMD_PHRASE_BLOCK_TYPE => {
                 let (size, typ, block) = simd::simd_header_of(b.header, true)?;
@@ -71,8 +91,7 @@ impl Room {
                 block::decode_dict_into(&mut self.buf, d, b)?;
                 b.size
             }
-        };
-        Ok(&self.buf[cl..cl + n])
+        })
     }
 }
 
@@ -435,6 +454,31 @@ mod tests {
         }
         assert!(dec.decode(&blocks[0].0[..20]).is_err());
         assert!(dec.decode(&blocks[1].0).unwrap() == &src[..200]);
+    }
+
+    /// A failed block whose header of a few bytes claims nearly the largest size leaves no room
+    /// of that size in the scratch buffer or a decoder.
+    #[test]
+    fn failed_block_frees_room() {
+        let cl = 1 << 10;
+        let size = if cfg!(miri) {
+            64 << 10
+        } else {
+            block::MAX_BLOCK_SIZE - cl
+        };
+        let d = Dict::from_content(&content(8, cl), None).unwrap();
+        let mut dec = d.decoder();
+        for typ in [2, 3] {
+            let mut b = vec![0];
+            block::format::put_uvarint(&mut b, typ << 24 | size as u64);
+            b.extend_from_slice(&[0, 1, 0]);
+            assert!(d.decode(&mut Vec::new(), &b).is_err());
+            assert!(dec.decode(&b).is_err());
+            let kept = scratch(|s| s.room.buf.capacity()).max(dec.room.buf.capacity());
+            assert!(kept < 32 << 10, "type {typ}: kept {kept} bytes");
+        }
+        assert!(dec.decode(&[0]).unwrap().is_empty());
+        assert!(dec.room.buf[..cl] == *d.content().bytes());
     }
 
     /// Which content the scratch buffer holds decides where blocks decode.
