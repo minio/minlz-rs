@@ -904,7 +904,7 @@ impl<R: Read> Reader<R> {
                 self.cb_buf.clear();
                 self.cb_buf.resize(chunk_len, 0);
                 let read_res = read_exact_or_corrupt(&mut self.r, &mut self.cb_buf[..]);
-                let invoke_res = read_res.and_then(|()| cb(id, &self.cb_buf));
+                let invoke_res = read_res.and_then(|()| cb(id, &self.cb_buf).map_err(app_err));
                 self.callbacks[cb_idx] = maybe_cb;
                 invoke_res?;
                 return Ok(());
@@ -1051,7 +1051,8 @@ impl<R: Read> Reader<R> {
         if let Some(d) = self.dicts.iter().find(|d| d.id() == id) {
             return Ok(d.clone());
         }
-        match self.resolver.as_ref().map(|f| f(id)).transpose()?.flatten() {
+        let res = self.resolver.as_ref().map(|f| f(id).map_err(app_err));
+        match res.transpose()?.flatten() {
             Some(d) if d.id() == id => Ok(d),
             Some(d) => Err(io::Error::other(format!(
                 "minlz: dictionary resolver gave dictionary {} for {}",
@@ -1216,6 +1217,16 @@ fn read_full_or_eof<R: Read>(
         }
     }
     Ok(ReadOutcome::Ok)
+}
+
+/// Returns `e`, the error of a resolver or a chunk callback, with another kind if it is
+/// `Interrupted`, as Go passes on a resolver's `io.EOF` as `io.ErrUnexpectedEOF`: the reader keeps
+/// the error for later calls, and callers such as `read_to_end` retry `Interrupted` forever.
+pub(super) fn app_err(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::Interrupted => io::Error::other(e),
+        _ => e,
+    }
 }
 
 /// `io::Error` is not `Clone`; this duplicates the kind/message so we can
