@@ -320,8 +320,8 @@ impl Decoder {
     }
 
     /// Decodes block into dst with what cx gives, and adds the output to the hasher if hash.
-    /// Position p is `dst[p - cx.cont.len()]`: with the content in place, dst starts at the
-    /// output, otherwise at the content.
+    /// Position p is `dst[p - cx.o()]`: with the content in place, dst starts at the output,
+    /// otherwise at the content.
     pub(super) fn decode(
         &mut self,
         dst: &mut [u8],
@@ -759,9 +759,10 @@ pub(crate) fn table_lens(
         }
         n
     };
-    // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
-    // adding 15 to a byte doesn't carry out of it, and the sum of 8 lengths fits a byte.
-    // used misses lengths above 16, but set_lengths rejects any length above 11.
+    // Lengths are at most 33: for tokens a group length of 15, an in-group length of up to 3
+    // and a flag code length of 15, else a class length of 15 plus up to 7. So adding 15 to a
+    // byte doesn't carry out of it. used and sum can be wrong with lengths above 16, but
+    // set_lengths rejects any length above 11.
     let (mut used, mut sum) = (0, 0);
     for i in (0..vals).step_by(8) {
         let x = load64(lens, i);

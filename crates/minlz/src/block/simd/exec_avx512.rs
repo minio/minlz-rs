@@ -426,9 +426,10 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                 let qs = _mm512_alignr_epi64::<{ 2 * $h }>(qabs, qabs);
                 bp = _mm512_add_epi32(_mm512_permutexvar_epi32(gidx, qs), bp);
                 // The 64 raw bytes from the byte holding the first bit position. Offset symbols
-                // that the stats reject (0 and 176 up) take up to 30 bits here, so in a chunk
-                // that skipped the stats the position can pass nraw: the mask then loads
-                // nothing, and the offsets, wrong but clamped, keep the memory rules.
+                // above 175, which the stats reject, take 21 to 30 bits here where OFF_TAB gives
+                // them none, so in a chunk that bypassed the stats (only direct calls of the
+                // loops do) the position can pass nraw: the mask then loads nothing, and the
+                // offsets, wrong but clamped, keep the memory rules.
                 let wb = _mm_cvtsi128_si64(_mm512_castsi512_si128(qs)) as usize >> 3;
                 let kr = _bzhi_u64(u64::MAX, nraw.saturating_sub(wb).min(64) as u32);
                 // SAFETY: kr selects the bytes from wb up to nraw, if any, and a masked load
@@ -768,8 +769,9 @@ pub(super) unsafe fn exec_flat_delta_avx512<const ESC: u8>(
 /// [`exec_ent`](super::exec::exec_ent), and returns how many it ran (Go `genSIMDExec512` with
 /// `simdEscEnt`). It is [`exec`] with [`ESC_WIDE`], whose expansion also gives each entry its
 /// number, from the raw bits of the offsets, and its descriptor, which the copy loop selects
-/// without a branch. It stops before an operation that could write at position end or later,
-/// and its copies of escaped lengths end exactly. Without delta, the copy loop raises the
+/// without a branch. It stops before an operation that could write at position end or later;
+/// its escaped matches end exactly, and its escaped literals run only where they and 64 bytes
+/// after them stay before end. Without delta, the copy loop raises the
 /// offsets, as it keeps the repeat offset of each operation. A separate function, so the type 1
 /// loops of [`exec`] compile as before.
 ///
@@ -982,8 +984,9 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool>(
         // or later stop the loop, and run in the Go loop.
         //
         // The operations keep the memory rules of the entry loops: each starts at lim or
-        // before, and writes up to 64 literals and 64 bytes after up to 64 literals, or with
-        // longer literals and matches checks their end and ends exactly. Literals are readable
+        // before, and writes up to 64 literals and 64 bytes after up to 64 literals; longer
+        // literals check that they and 64 bytes after them stay before end, and longer matches
+        // check their end and end exactly. Literals are readable
         // SLACK bytes past those they use, the escapes are the run's, offsets are at most the
         // position, so sources are inside dst, and entries read 64 bytes of the book at their
         // offset.

@@ -450,8 +450,8 @@ unsafe fn gather(buf: &mut [u8; 64], s: *const u8, x: usize, out: *const u8) {
 /// the loop and copy 64 bytes from book. With RELOC, the content of cl bytes stays at cont,
 /// with 64 readable bytes after it, and out, the output, starts at position cl: copies that
 /// reach the content read it there, and those that also need bytes of the output gather them
-/// in a buffer or byte by byte, out of the loop. DELTA and FLAT as for [`exec`]. Escaped lengths
-/// end exactly.
+/// in a buffer or byte by byte, out of the loop. DELTA and FLAT as for [`exec`]. Escaped matches
+/// end exactly, and escaped literals run only where they and 64 bytes after them stay before end.
 ///
 /// One difference from Go, for the memory rules: literal lengths from 33 up take an escape, as
 /// [`exec_ent`](super::exec::exec_ent) does, where Go's take exactly 33. Valid streams have
@@ -498,8 +498,9 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
         }
         // SAFETY: the memory rules of the entry loops (see super::exec). tok is below its n
         // values. The operation starts at most 96 bytes before end, and writes up to 32
-        // literals and 64 bytes after up to 32 literals; longer literals and matches check
-        // their end, and end exactly. Literals are read 32 bytes at a time, at most to the end
+        // literals and 64 bytes after up to 32 literals; longer literals check that they and
+        // 64 bytes after them stay before end, and longer matches check their end and end
+        // exactly. Literals are read 32 bytes at a time, at most to the end
         // of those used plus 31. Matches and references read from offsets clamped to the
         // position, so from position 0 on, and relocated into the content when they start
         // before the output: the content has 64 bytes after it, and copies that need more of

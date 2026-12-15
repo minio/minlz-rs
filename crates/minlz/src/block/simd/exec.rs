@@ -72,12 +72,14 @@
 //! relocating, chunks of blocks whose content stays in place, as [`exec_ent`] does. Entries
 //! copy 64 bytes from the phrase book ([`Book`]), and copies from the content read up to
 //! [`PAD`] bytes past it, which [`Ctx::cont`](super::decode::Ctx) holds. The
-//! loops stop before an operation that could write at position `end` or later, and their copies
-//! of escaped lengths end exactly; [`Chunk::run_ent`] gives them `end` or, where the chunk's
-//! output is known to end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read
-//! the streams as the rules above say, and no more than [`exec_ent`] would: literal lengths
-//! from 33 up take an escape, tokens from 136 up are entries, and entry numbers index the
-//! directory under its mask, so any token byte stays inside it.
+//! loops stop before an operation that could write at position `end` or later; their escaped
+//! matches end exactly, and escaped literals run only where they and 64 bytes after them stay
+//! before `end`. [`Chunk::run_ent`] gives them `end` or, where the chunk's output is known to
+//! end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read the streams as the
+//! rules above say, and no more than [`exec_ent`] would: literal lengths from 33 up take an
+//! escape (in the AVX-512 loops only 33 does, and longer ones stay shorter than [`exec_ent`]
+//! makes them), tokens from 136 up are entries, and entry numbers index the directory under its
+//! mask, so any token byte stays inside it.
 
 use super::decode::{Chunk, Ctx};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
