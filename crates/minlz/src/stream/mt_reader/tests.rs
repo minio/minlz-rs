@@ -198,3 +198,27 @@ fn decode_concurrent_error_is_sticky() {
         ErrorKind::InvalidData
     );
 }
+
+/// An error of the sink keeps its kind, also one with a stream error inside, now and later.
+#[test]
+fn decode_concurrent_sink_error_kind() {
+    use std::io::{self, ErrorKind, Read};
+    #[derive(Debug)]
+    struct Fail;
+    impl Write for Fail {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                crate::stream::Error::Corrupt,
+            ))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut reader = Reader::new(Cursor::new(encode_mt(b"hello", 1, None)));
+    let err = reader.decode_concurrent(Fail, 2).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe, "{err}");
+    let err = reader.read(&mut [0; 1]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe, "later: {err}");
+}
