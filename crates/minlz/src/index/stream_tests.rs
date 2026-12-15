@@ -128,7 +128,7 @@ fn test_streams() -> Vec<Raw> {
 }
 
 /// Go's `testIndexBytes(-1, ss, 0, 61, 210, 500, 923)` of `test_streams`, and its `Index.JSON`,
-/// as a Go test printed them at Go 9a8a7ce.
+/// as a Go test printed them at Go 9a8a7ce (`_helpers/dictgo/gen/zz_rsoracle_test.go`).
 const GO_INDEX: &str = "414500006d5a494478008080800501808080010a000085ff3f93fe1feffc0fadfc0706008601efcdab896745230164900346880ef601ffffffffffffffff0049000000007844495a6d";
 const GO_JSON: &str = r#"{
   "total_uncompressed": 5242880,

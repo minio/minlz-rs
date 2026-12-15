@@ -137,9 +137,9 @@ const fn p(k: usize, d: usize, f: u32, accel: usize, per_sample: bool) -> Params
     }
 }
 
-// The golden values come from a throwaway Go test, zz_rsgolden_test.go in internal/cover of a minlz
-// worktree at 9a8a7ce, which makes the same inputs, runs Go's FastCover, Optimize (with `uncovered`)
-// and Refill on them, and prints the length and XXH3-64 (zeebo/xxh3) of each content.
+// The golden values come from a Go test, `_helpers/dictgo/gen/zz_rsgolden_test.go` run in
+// internal/cover of Go 9a8a7ce, which makes the same inputs, runs Go's FastCover, Optimize (with
+// `uncovered`) and Refill on them, and prints the length and XXH3-64 (zeebo/xxh3) of each content.
 
 /// Samples, bytes and XXH3-64 of the joined samples of each input.
 const INPUTS: [(Input, usize, usize, u64); 4] = [
