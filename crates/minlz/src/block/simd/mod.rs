@@ -38,6 +38,8 @@ pub(crate) use decode::{
 };
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+pub(super) use exec_avx512::page_aligned;
 
 use super::format::get_uvarint;
 use crate::Error;

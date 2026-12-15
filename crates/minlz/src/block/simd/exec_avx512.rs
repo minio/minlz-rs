@@ -308,6 +308,10 @@ unsafe fn pattern(r: usize, dst: *const u8, i: usize) -> __m256i {
 /// with [`ESC_WIDE`], for chunks with many escapes, the expansion also resolves them, and the
 /// loop copies 64 literals and 64 match bytes at once, so only lengths above 64 branch.
 ///
+/// The functions that run it start with [`page_align`](crate::block::decode::page_align): on
+/// AMD Zen 5, corpus decode ran 6-8% slower than at 0 or 32 bytes past 64 when unrelated changes
+/// to the crate put its copy loop at 48.
+///
 /// # Safety
 /// As for [`ExecFlatRawFn`](super::exec::ExecFlatRawFn).
 #[inline]
@@ -685,6 +689,7 @@ pub(super) unsafe fn exec_avx512<const ESC: u8>(
     n: usize,
     st: &mut [usize; 4],
 ) {
+    crate::block::decode::page_align();
     // SAFETY: the caller's.
     unsafe { exec::<false, false, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
 }
@@ -709,6 +714,7 @@ pub(super) unsafe fn exec_delta_avx512<const ESC: u8>(
     n: usize,
     st: &mut [usize; 4],
 ) {
+    crate::block::decode::page_align();
     // SAFETY: the caller's.
     unsafe { exec::<true, false, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, 0, st) }
 }
@@ -735,6 +741,7 @@ pub(super) unsafe fn exec_flat_avx512<const ESC: u8>(
     pos: usize,
     st: &mut [usize; 4],
 ) {
+    crate::block::decode::page_align();
     // SAFETY: the caller's.
     unsafe { exec::<false, true, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
 }
@@ -761,8 +768,30 @@ pub(super) unsafe fn exec_flat_delta_avx512<const ESC: u8>(
     pos: usize,
     st: &mut [usize; 4],
 ) {
+    crate::block::decode::page_align();
     // SAFETY: the caller's.
     unsafe { exec::<true, true, ESC>(dst, lits, tok, ll, offc, raw, nraw, esc, n, pos, st) }
+}
+
+/// The type 1 loops, which start with [`page_align`](crate::block::decode::page_align), for its
+/// test.
+#[cfg(test)]
+pub(in crate::block) fn page_aligned() -> [*const (); 12] {
+    use super::exec::ESC_NONE;
+    [
+        exec_avx512::<ESC_BRANCH> as *const (),
+        exec_avx512::<ESC_NONE> as *const (),
+        exec_avx512::<ESC_WIDE> as *const (),
+        exec_delta_avx512::<ESC_BRANCH> as *const (),
+        exec_delta_avx512::<ESC_NONE> as *const (),
+        exec_delta_avx512::<ESC_WIDE> as *const (),
+        exec_flat_avx512::<ESC_BRANCH> as *const (),
+        exec_flat_avx512::<ESC_NONE> as *const (),
+        exec_flat_avx512::<ESC_WIDE> as *const (),
+        exec_flat_delta_avx512::<ESC_BRANCH> as *const (),
+        exec_flat_delta_avx512::<ESC_NONE> as *const (),
+        exec_flat_delta_avx512::<ESC_WIDE> as *const (),
+    ]
 }
 
 /// Runs up to n operations of a chunk with entries of the phrase book of a block of type 4, see
