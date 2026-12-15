@@ -66,13 +66,17 @@ pub(super) unsafe fn minlz_decode(dst_ptr: *mut u8, dlen: usize, src: &[u8]) -> 
 
 /// Starts the code after it at a 64-byte boundary in the function's own 4 KiB page: an alignment
 /// directive that pads at most 1 byte, so not at all, still aligns the function to a page, and a
-/// jump skips the padding to the next 64 bytes. The code of [`minlz_decode`], under 4 KiB, then
-/// lies the same wherever the linker puts it. Across a page, or at other offsets from 64 bytes,
-/// the decode loop of blocks of type 0 ran up to 10% slower on AMD Zen 5, at places that
-/// unrelated changes to the crate gave it. The linker skips up to 4 KiB before the function.
+/// jump skips the padding to the next 64 bytes. The code of an `#[inline(never)]` function under
+/// 4 KiB that starts with it, such as [`minlz_decode`], then lies the same wherever the linker
+/// puts it. Across a page, or at other offsets from 64 bytes, the decode loop of blocks of type 0
+/// ran up to 10% slower on AMD Zen 5, at places that unrelated changes to the crate gave it. The
+/// linker skips up to 4 KiB before the function.
+///
+/// Not on Apple targets: Mach-O has no section per function, so the directive would align the
+/// code of the whole object, and the function would keep the page offset the code before it has.
 #[inline(always)]
-fn page_align() {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+pub(super) fn page_align() {
+    #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
     // SAFETY: alignment directives, and a jump over their padding to the code after them.
     unsafe {
         core::arch::asm!(
@@ -769,4 +773,25 @@ unsafe fn read_u16_le(p: *const u8) -> u16 {
 unsafe fn read_u32_le(p: *const u8) -> u32 {
     // SAFETY: caller guarantees 4 bytes readable at `p`.
     unsafe { ptr::read_unaligned(p as *const u32).to_le() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decoders that [`page_align`] aligns start a page.
+    #[test]
+    #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
+    fn page_aligned() {
+        let fns = [
+            minlz_decode as *const (),
+            decode_dict::<false, false> as *const (),
+            decode_dict::<false, true> as *const (),
+            decode_dict::<true, false> as *const (),
+            decode_dict::<true, true> as *const (),
+        ];
+        for (i, f) in fns.into_iter().enumerate() {
+            assert!((f as usize).is_multiple_of(4096), "decoder {i} at {f:p}");
+        }
+    }
 }
