@@ -775,7 +775,7 @@ pub(super) unsafe fn exec_flat_delta_avx512<const ESC: u8>(
 
 /// The type 1 loops, which start with [`page_align`](crate::block::decode::page_align), for its
 /// test.
-#[cfg(test)]
+#[cfg(all(test, not(target_vendor = "apple")))]
 pub(in crate::block) fn page_aligned() -> [*const (); 12] {
     use super::exec::ESC_NONE;
     [

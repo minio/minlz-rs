@@ -733,6 +733,27 @@ fn dict_missing() {
             "resolver once, concurrent {concurrent}"
         );
     }
+    // It keeps the last 8: a ninth evicts the first.
+    let many: Vec<Dict> = (0..9)
+        .map(|i| Dict::from_content(&records(100 + i, 1 << 10), None).unwrap())
+        .collect();
+    let file: Vec<u8> = many
+        .iter()
+        .chain([&many[0], &many[8]])
+        .flat_map(|d| stream(8, Some(d), true).0)
+        .collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    ReaderBuilder::new()
+        .dict_resolver(resolver(Arc::new(many.clone()), calls.clone()))
+        .build(&file[..])
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        10,
+        "resolver calls with 9 dictionaries"
+    );
     check_err(
         "resolver none",
         &s,

@@ -25,8 +25,8 @@ pub enum Error {
     /// for diagnostics — do not match on its exact text. Equivalent to Go's
     /// `ErrCorrupt`.
     Corrupt(&'static str),
-    /// A decoded or input length exceeds [`crate::MAX_BLOCK_SIZE`], with the content of the
-    /// dictionary for blocks that use one.
+    /// A decoded or input length exceeds [`crate::MAX_BLOCK_SIZE`]. When encoding with a
+    /// dictionary, its content counts too.
     ///
     /// Equivalent to Go's `ErrTooLarge`.
     TooLarge,

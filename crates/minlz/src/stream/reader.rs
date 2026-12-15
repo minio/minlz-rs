@@ -53,6 +53,9 @@ use super::seek::Seeking;
 /// retained beyond the callback invocation.
 pub type UserChunkCb = Box<dyn FnMut(u8, &[u8]) -> io::Result<()> + Send>;
 
+/// The most dictionaries from the resolver that a reader keeps.
+const MAX_RESOLVED: usize = 8;
+
 /// The function of [`ReaderBuilder::dict_resolver`].
 type DictResolver = Box<dyn Fn(u64) -> io::Result<Option<Dict>> + Send + Sync>;
 
@@ -199,8 +202,9 @@ impl ReaderBuilder {
     /// Give the reader `f`, which returns the dictionary with an ID that a stream names when
     /// [`dicts`](Self::dicts) doesn't have it, or `None` if it has none, which the reader reports
     /// as [`Error::DictMissing`]. An error from `f`, or a dictionary with another ID, stops the
-    /// reader. The reader keeps the dictionaries `f` returns, so `f` is called once for each ID it
-    /// has. Equivalent to Go's `ReaderDictResolver`, which Go calls for each stream and seek.
+    /// reader. The reader keeps the last 8 dictionaries `f` returns, so streams and seeks that
+    /// name one of those don't call `f` again. Equivalent to Go's `ReaderDictResolver`, which Go
+    /// calls for each stream and seek.
     pub fn dict_resolver<F>(mut self, f: F) -> Self
     where
         F: Fn(u64) -> io::Result<Option<Dict>> + Send + Sync + 'static,
@@ -286,6 +290,8 @@ pub struct Reader<R> {
     /// The application's dictionaries, see [`ReaderBuilder::dicts`].
     dicts: Vec<Dict>,
     resolver: Option<DictResolver>,
+    /// The last dictionaries the resolver returned, newest last.
+    resolved: Vec<Dict>,
     pub(super) max_dict_size: usize,
     /// The compressed offset of the next chunk: from where the reader started, or after a start
     /// at an index entry from offset 0 of the source.
@@ -329,6 +335,7 @@ impl<R: Read> Reader<R> {
             last_dict: None,
             dicts: b.dicts,
             resolver: b.resolver,
+            resolved: Vec::new(),
             max_dict_size: b.max_dict_size,
             cpos: 0,
             jumped: false,
@@ -1045,15 +1052,23 @@ impl<R: Read> Reader<R> {
     /// the resolver, which joins them, or [`Error::DictMissing`]. A 0x22 chunk resolves to no other
     /// dictionary, as streams are independent (`SPEC_DICT.md` 3.2).
     pub(super) fn app_dict(&mut self, id: u64) -> Result<Dict> {
-        if let Some(d) = self.dicts.iter().find(|d| d.id() == id) {
+        if let Some(d) = self
+            .dicts
+            .iter()
+            .chain(&self.resolved)
+            .find(|d| d.id() == id)
+        {
             return Ok(d.clone());
         }
         let res = self.resolver.as_ref().map(|f| f(id).map_err(app_err));
         match res.transpose()?.flatten() {
             Some(d) if d.id() == id => {
                 // A resolver can read and parse a file for each call, and streams of one file
-                // often name the same dictionary.
-                self.dicts.push(d.clone());
+                // often name the same dictionary. Bounded, as a file can name many.
+                if self.resolved.len() == MAX_RESOLVED {
+                    self.resolved.remove(0);
+                }
+                self.resolved.push(d.clone());
                 Ok(d)
             }
             Some(d) => Err(io::Error::other(format!(

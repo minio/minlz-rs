@@ -78,10 +78,11 @@ fn book(entries: &[&[u8]]) -> Vec<u8> {
 /// "comment ✓ " plus `len % 7` x's. Content is Tom Sawyer repeated 10 times; small ones are
 /// literal.
 #[test]
-#[cfg_attr(miri, ignore = "reads testdata")]
 fn from_content_matches_go() {
-    let text = twain10();
-    let cases: &[(&[u8], Option<usize>, u64, &str)] = &[
+    // Miri can't read testdata, so it checks the literal cases, which still cover the IDs and
+    // layout on big-endian targets.
+    let text = if cfg!(miri) { Vec::new() } else { twain10() };
+    let mut cases: Vec<(&[u8], Option<usize>, u64, &str)> = vec![
         (b"", None, 0x3325230e1f285505, "0555281f0e2325330000"),
         (b"a", None, 0x0f2b7b52b04c5c62, "625c4cb0527b2b0f00000061"),
         (
@@ -96,10 +97,14 @@ fn from_content_matches_go() {
             0x534ee6a5ebe4c197,
             "97c1e4eba5e64e530105000068656c6c6f2c20776f726c64",
         ),
-        (&text[..4096], None, 0x88901b4ce0692579, ""),
-        (&text[..4096], Some(4095), 0xfd7884a63ccc6210, ""),
-        (&text[..128 << 10], Some(1000), 0x5f73fa2676f511e7, ""),
     ];
+    if !cfg!(miri) {
+        cases.extend([
+            (&text[..4096], None, 0x88901b4ce0692579, ""),
+            (&text[..4096], Some(4095), 0xfd7884a63ccc6210, ""),
+            (&text[..128 << 10], Some(1000), 0x5f73fa2676f511e7, ""),
+        ]);
+    }
     let commented = [
         "0555281f0e232533080e0000636f6d6d656e7420e29c932000",
         "625c4cb0527b2b0f080f0000636f6d6d656e7420e29c932078000061",

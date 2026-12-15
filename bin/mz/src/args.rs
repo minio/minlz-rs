@@ -303,7 +303,11 @@ fn check_dict(sub: Subcommand, opts: &Options) -> Result<(), ParseError> {
     if opts.dict_id && opts.dict.is_empty() {
         return invalid("--dict.id", "requires --dict");
     }
-    if opts.bench_n.is_some() && (!opts.dict.is_empty() || opts.dict_dir.is_some()) {
+    let dict_dir = opts
+        .dict_dir
+        .as_ref()
+        .is_some_and(|d| !d.as_os_str().is_empty());
+    if opts.bench_n.is_some() && (!opts.dict.is_empty() || dict_dir) {
         return invalid("--bench", "does not take dictionaries");
     }
     if sub == Subcommand::Compress && opts.dict.len() > 1 {
@@ -891,6 +895,7 @@ mod tests {
         // As in Go, an empty --dict is none.
         let cli = parse_argv(&["c", "--dict", "", "x"]).unwrap();
         assert!(cli.options.dict.is_empty());
+        parse_argv(&["d", "--dict.dir", "", "--bench", "1", "x.mz"]).unwrap();
         for (argv, flag) in [
             (&["c", "--dict.id", "x"][..], "--dict.id"),
             (&["c", "--dict", "", "--dict.id", "x"], "--dict.id"),

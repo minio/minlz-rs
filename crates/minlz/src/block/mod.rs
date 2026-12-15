@@ -37,7 +37,7 @@
 //! * The decoder picks its tier once: AVX-512 on x86-64 CPUs with AVX-512 (F, BW, VL, VBMI,
 //!   VBMI2), POPCNT, AVX2 and BMI2; AVX2 on CPUs with AVX2 and BMI2; NEON on 64-bit little-endian
 //!   aarch64. Other targets, and Miri, run portable code. The encoders' output does not depend on
-//!   the tier, and is the same as the Go encoders'.
+//!   the tier.
 //!
 //! This function writes SIMD blocks only where they pay off:
 //!
@@ -379,7 +379,8 @@ pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(
 
 /// Decodes `src`, a block that uses no dictionary, to `buf[start..]`, and returns its decoded
 /// size. Unlike [`decode_at`], it keeps the bytes `buf` holds past the output, so SIMD blocks
-/// zero-fill only where `buf` grows past its largest output. On error, `buf` keeps its length.
+/// zero-fill only where `buf` grows past its largest output. On error, `buf` keeps its length,
+/// but for a SIMD block, which may have grown it.
 ///
 /// # Panics
 /// If `buf` is shorter than `start`.
