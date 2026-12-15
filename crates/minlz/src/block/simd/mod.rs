@@ -25,7 +25,12 @@ mod exec;
 mod exec_avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod exec_avx512;
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(miri)
+))]
 mod exec_neon;
 
 pub(crate) use decode::{

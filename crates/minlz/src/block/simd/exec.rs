@@ -537,7 +537,12 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             Tier::Avx2 => exec_go(dst, lits, c, n, st),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: ExecFn = match (self, c.delta) {
@@ -549,7 +554,12 @@ impl Tier {
                 // SAFETY: as for Avx512.
                 unsafe { exec_vec(f, dst, lits, c, n, st) }
             }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            )))]
             Tier::NeonBatch | Tier::Neon => exec_go(dst, lits, c, n, st),
             Tier::Go => exec_go(dst, lits, c, n, st),
         }
@@ -603,7 +613,12 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             Tier::Avx2 => exec_flat_go(dst, lits, c, k0, k, cur, st),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: ExecFlatFn = match (self, c.delta) {
@@ -615,7 +630,12 @@ impl Tier {
                 // SAFETY: as in exec.
                 unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }
             }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            )))]
             Tier::NeonBatch | Tier::Neon => exec_flat_go(dst, lits, c, k0, k, cur, st),
             Tier::Go => exec_flat_go(dst, lits, c, k0, k, cur, st),
         }
@@ -646,7 +666,12 @@ impl Tier {
                 (out, lit >> 1, rep, esc >> 2, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, 0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _tok.len() & !15;
                 // SAFETY: the guard checked the CPU features.
@@ -680,7 +705,12 @@ impl Tier {
                 (sum, n_esc, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _ll.len() & !15;
                 // SAFETY: as in tok_stats_asm.
@@ -713,7 +743,12 @@ impl Tier {
                 (sum + zeros - n, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _offc.len() & !15;
                 // SAFETY: as in tok_stats_asm.
@@ -746,7 +781,12 @@ impl Tier {
                 // SAFETY: the guard checked the CPU features, AVX2 and BMI2.
                 Some((n, unsafe { super::exec_avx2::ent_stats_avx2(&_tok[..n]) }))
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() && _tok.len() >= 16 => {
                 let n = _tok.len() & !15;
                 // SAFETY: the guard checked the CPU features.
@@ -833,7 +873,12 @@ impl Tier {
                 // SAFETY: as above. AVX-512 CPUs have AVX2 and BMI2.
                 k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {
