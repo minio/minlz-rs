@@ -284,7 +284,7 @@ fn build_samples() {
         let builds = b.clone().concurrency(4).build(&samples).unwrap();
         check_builds(&builds, &levels, &test_of(&refs, u64::MAX));
         same(&builds, &b.clone().concurrency(1).build(&samples).unwrap());
-        // More workers than any step has jobs for.
+        // More workers than the host runs.
         same(&builds, &b.concurrency(usize::MAX).build(&samples).unwrap());
     }
     // Samples above the memory are spread evenly.

@@ -258,9 +258,10 @@ impl DictBuilder {
         self
     }
 
-    /// Sets how many encodes a build runs at once; 0, the default, runs as many as the host's
-    /// available parallelism. Each encode has its own tables, which take up to a few hundred MB
-    /// at the slowest levels. Any concurrency builds the same dictionaries.
+    /// Sets how many encodes a build runs at once, each on its own thread with its own tables,
+    /// which take up to a few hundred MB at the slowest levels. 0, the default, and anything more
+    /// run as many as the host's available parallelism. Any concurrency builds the same
+    /// dictionaries.
     pub fn concurrency(mut self, n: usize) -> Self {
         self.concurrency = n;
         self
@@ -434,7 +435,12 @@ impl DictBuilder {
                 "minlz: {train_bytes} bytes in the samples not kept apart to test, but at least 8 are needed"
             )));
         }
-        let workers = crate::stream::worker_count(self.concurrency);
+        // The encodes are CPU bound, so more threads than CPUs would only take memory.
+        let cpus = crate::stream::worker_count(0);
+        let workers = match self.concurrency {
+            0 => cpus,
+            n => n.min(cpus),
+        };
         // Stream samples count a string once per sample.
         let mut contents = self.contents(data, lens, stream.is_some(), workers)?;
         let block = train
