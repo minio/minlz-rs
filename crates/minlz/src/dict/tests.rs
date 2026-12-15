@@ -351,7 +351,7 @@ fn plain_blocks_roundtrip() {
     let d = Dict::from_content(&[], None).unwrap();
     for level in [Level::Fastest, Level::BalancedSimd] {
         let mut enc = Vec::new();
-        d.encode(&mut enc, &text[1000..20000], level).unwrap();
+        d.encode(&mut enc, &text[1000..20000], level, None).unwrap();
         let mut out = vec![9];
         d.append_decoded(&mut out, &enc).unwrap();
         assert_eq!(&out[1..], &text[1000..20000]);

@@ -208,6 +208,12 @@ impl From<Level> for i32 {
     }
 }
 
+/// Options of how blocks are encoded, beyond their [`Level`]. None exist yet: the functions that
+/// take them take `None`. Equivalent to Go's `EncodeOption`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EncodeOptions {}
+
 /// Encode `src` as a MinLZ block, *replacing* the contents of `dst`.
 ///
 /// Equivalent to Go's `Encode(dst, src, level)`.  `dst` is cleared and then

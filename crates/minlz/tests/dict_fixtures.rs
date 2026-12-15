@@ -205,6 +205,7 @@ fn blocks_encode_as_go() {
             &mut out,
             fx.input(b.input),
             Level::try_from(b.level).unwrap(),
+            None,
         )
         .unwrap();
         assert!(
@@ -245,7 +246,7 @@ fn rust_blocks_roundtrip() {
             let src = fx.input(input);
             for &level in &levels {
                 let mut enc = Vec::new();
-                d.encode(&mut enc, src, Level::try_from(level).unwrap())
+                d.encode(&mut enc, src, Level::try_from(level).unwrap(), None)
                     .unwrap();
                 if DECODE_PENDING.contains(&block_type(&enc)) {
                     reference_check(&d, &enc, src, &format!("{name} {input} L{level}"));
@@ -374,7 +375,7 @@ fn go_decodes_rust_blocks() {
         for level in [-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 261] {
             let src = fx.input("rec16k");
             let mut enc = Vec::new();
-            d.encode(&mut enc, src, Level::try_from(level).unwrap())
+            d.encode(&mut enc, src, Level::try_from(level).unwrap(), None)
                 .unwrap();
             assert!(go.decode(&d, &enc) == src, "{name} L{level}");
         }
@@ -523,7 +524,7 @@ fn rust_encodes_as_go_live() {
                 // Encodes src with d as Go does, and counts the block.
                 let check = |d: &Dict, src: &[u8], name: &str| {
                     let mut b = Vec::new();
-                    d.encode(&mut b, src, Level::try_from(level).unwrap())
+                    d.encode(&mut b, src, Level::try_from(level).unwrap(), None)
                         .unwrap();
                     reference_check(d, &b, src, name);
                     let mut out = Vec::new();

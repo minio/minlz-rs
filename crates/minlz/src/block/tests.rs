@@ -595,7 +595,7 @@ fn best_tables_clean_dict() {
     for setup in [Setup::C, Setup::A] {
         let _g = force_setup(Some(setup));
         for n in [100, 64 << 10, R - cs, R - cs + 1] {
-            d.encode(&mut Vec::new(), &text[cs..][..n], Level::Smallest)
+            d.encode(&mut Vec::new(), &text[cs..][..n], Level::Smallest, None)
                 .unwrap();
             let l = U64_20.take().expect("the encoder returns the long table");
             let s = U64_18.take().expect("the encoder returns the short table");

@@ -105,7 +105,7 @@ fn dict_phrase_encode_allocs() {
             for &level in levels {
                 let level = Level::try_from(level).unwrap();
                 check_allocs(&format!("{name}, {n} bytes, level {level:?}"), || {
-                    d.encode(&mut dst, &recs[..n], level).unwrap();
+                    d.encode(&mut dst, &recs[..n], level, None).unwrap();
                 });
             }
         }

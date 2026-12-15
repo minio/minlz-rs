@@ -56,7 +56,7 @@ fn record_samples(n: usize, size: usize) -> Vec<Vec<u8>> {
 /// Encodes src at level with d, and checks that it decodes, also with the reference decoder.
 fn round_trip(d: &Dict, src: &[u8], level: Level) -> usize {
     let mut blk = Vec::new();
-    d.encode(&mut blk, src, level).unwrap();
+    d.encode(&mut blk, src, level, None).unwrap();
     let mut out = Vec::new();
     d.decode(&mut out, &blk).unwrap();
     assert_eq!(out, src, "{level:?}");

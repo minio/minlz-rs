@@ -101,7 +101,7 @@ fuzz_target!(|data: &[u8]| {
         if matches!(level, Level::Ultra | Level::UltraSimd) && src.len() > ULTRA_MAX {
             continue;
         }
-        match d.encode(&mut enc, src, level) {
+        match d.encode(&mut enc, src, level, None) {
             Ok(()) => {}
             Err(Error::TooLarge) if src.len() > minlz::MAX_BLOCK_SIZE - d.content_size() => {
                 return;

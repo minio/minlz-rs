@@ -151,7 +151,7 @@ pub(super) fn new_dict(content: &[u8], repeat: Option<usize>) -> Dict {
 
 pub(super) fn encode(d: &Dict, src: &[u8], level: Level) -> Vec<u8> {
     let mut b = Vec::new();
-    d.encode(&mut b, src, level).unwrap();
+    d.encode(&mut b, src, level, None).unwrap();
     b
 }
 
@@ -280,7 +280,10 @@ fn encode_too_large() {
     let src = vec![0; MAX_BLOCK_SIZE - d.content_size() + 1];
     for level in ALL_LEVELS {
         assert!(
-            matches!(d.encode(&mut Vec::new(), &src, level), Err(Error::TooLarge)),
+            matches!(
+                d.encode(&mut Vec::new(), &src, level, None),
+                Err(Error::TooLarge)
+            ),
             "{level:?}"
         );
     }
@@ -354,7 +357,7 @@ fn small_blocks() {
         }
         for level in ALL_LEVELS {
             let mut dst = b"prefix".to_vec();
-            d.append_encoded(&mut dst, &src, level).unwrap();
+            d.append_encoded(&mut dst, &src, level, None).unwrap();
             assert_eq!(&dst[..6], b"prefix");
             let name = format!("{n} bytes, {level:?}");
             check(&d, &rd, &src, &dst[6..], level, &name);
@@ -973,7 +976,7 @@ fn simd_blocks() {
     let d = new_dict(&text, None);
     let src = vec![0; MAX_BLOCK_SIZE - text.len() + 1];
     assert!(matches!(
-        d.encode(&mut Vec::new(), &src, Level::FastestSimd),
+        d.encode(&mut Vec::new(), &src, Level::FastestSimd, None),
         Err(Error::TooLarge)
     ));
 }

@@ -248,7 +248,7 @@ pub(super) fn decode_at(
 /// let mut blocks = Vec::new();
 /// for i in 0..3 {
 ///     let mut b = Vec::new();
-///     d.encode(&mut b, format!("{{\"id\":{i}}}").as_bytes(), Level::Balanced)?;
+///     d.encode(&mut b, format!("{{\"id\":{i}}}").as_bytes(), Level::Balanced, None)?;
 ///     blocks.push(b);
 /// }
 /// let mut dec = d.decoder();
@@ -400,7 +400,7 @@ mod tests {
             for (k, d) in ds.iter().enumerate() {
                 for &l in &levels {
                     let mut b = Vec::new();
-                    d.encode(&mut b, &src, l).unwrap();
+                    d.encode(&mut b, &src, l, None).unwrap();
                     blocks.push((k, b, src.clone()));
                 }
             }

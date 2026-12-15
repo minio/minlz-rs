@@ -174,7 +174,7 @@ fn dict_encode_allocs() {
         for level in [-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262] {
             let level = Level::try_from(level).unwrap();
             check_allocs(&format!("{what} level {level:?}"), || {
-                d.encode(&mut dst, src, level).unwrap();
+                d.encode(&mut dst, src, level, None).unwrap();
             });
         }
     }

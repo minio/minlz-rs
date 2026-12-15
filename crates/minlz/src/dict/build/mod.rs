@@ -123,7 +123,7 @@ pub struct DictBuild {
 /// let d = &builds[0].dict;
 ///
 /// let mut block = Vec::new();
-/// d.encode(&mut block, records[0].as_bytes(), Level::Balanced).unwrap();
+/// d.encode(&mut block, records[0].as_bytes(), Level::Balanced, None).unwrap();
 /// let mut out = Vec::new();
 /// d.decode(&mut out, &block).unwrap();
 /// assert_eq!(out, records[0].as_bytes());
@@ -1000,7 +1000,7 @@ impl Sink for Recorder {
 /// so encodes that need only sizes take this.
 fn encode(d: Option<&Dict>, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
     match d {
-        Some(d) => d.encode(dst, src, level),
+        Some(d) => d.encode(dst, src, level, None),
         None => block::encode(dst, src, level),
     }
 }

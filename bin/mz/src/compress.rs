@@ -238,7 +238,9 @@ fn compress_block(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::Resu
     // `encode` sizes `enc` with room past `max_encoded_len`, so pre-sizing to it reallocates.
     let mut enc = Vec::new();
     match (opts.level, dict) {
-        (Some(level), Some(d)) => d.encode(&mut enc, &buf, level).map_err(io::Error::other)?,
+        (Some(level), Some(d)) => d
+            .encode(&mut enc, &buf, level, None)
+            .map_err(io::Error::other)?,
         (Some(level), None) => minlz::encode(&mut enc, &buf, level).map_err(io::Error::other)?,
         // Go's encodeUncompressed; `Level` has no uncompressed variant.
         (None, _) if buf.is_empty() => enc.push(0),

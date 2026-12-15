@@ -321,7 +321,7 @@ fn main() -> std::io::Result<()> {
     let d = &builds[0].dict;
 
     let mut block = Vec::new();
-    d.encode(&mut block, records[0].as_bytes(), Level::Balanced)?;
+    d.encode(&mut block, records[0].as_bytes(), Level::Balanced, None)?;
     let mut out = Vec::new();
     d.decode(&mut out, &block)?;
     assert_eq!(out, records[0].as_bytes());

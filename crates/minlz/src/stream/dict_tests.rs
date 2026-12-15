@@ -975,7 +975,7 @@ fn dict_phrase_blocks() {
                             let mut want = Vec::new();
                             let src = &data[pos..];
                             let size = get_uvarint(body).unwrap().0 as usize & ((1 << 24) - 1);
-                            d.encode(&mut want, &src[..size], *level).unwrap();
+                            d.encode(&mut want, &src[..size], *level, None).unwrap();
                             assert!(want[1..] == *body, "{tag}: the block at {pos} differs");
                             types[block_type(&want) as usize] += 1;
                             size

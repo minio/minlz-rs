@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::block::format::{get_uvarint, put_uvarint};
-use crate::block::{self, Level, MAX_BLOCK_SIZE};
+use crate::block::{self, EncodeOptions, Level, MAX_BLOCK_SIZE};
 use crate::{Error, xxh3};
 
 mod build;
@@ -356,21 +356,35 @@ impl Dict {
     }
 
     /// Encodes `src` as a block that may use the dictionary (`SPEC_DICT.md` 2), *replacing* the
-    /// contents of `dst`.
+    /// contents of `dst`. `opts` are [`EncodeOptions`], of which none exist yet: pass `None`.
     ///
     /// # Errors
     /// [`Error::TooLarge`] if the content and `src` don't fit in a block together:
     /// `content_size() + src.len()` exceeds [`MAX_BLOCK_SIZE`].
-    pub fn encode(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+    pub fn encode(
+        &self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+        level: Level,
+        opts: Option<&EncodeOptions>,
+    ) -> Result<(), Error> {
         dst.clear();
-        self.append_encoded(dst, src, level)
+        self.append_encoded(dst, src, level, opts)
     }
 
     /// Encodes `src` as a block that may use the dictionary, *appending* to `dst`.
     ///
     /// # Errors
     /// As [`encode`](Self::encode).
-    pub fn append_encoded(&self, dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+    pub fn append_encoded(
+        &self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+        level: Level,
+        opts: Option<&EncodeOptions>,
+    ) -> Result<(), Error> {
+        // Taken now, as Go's Dict.Encode takes them, so options need no new functions.
+        let _ = opts;
         if level.is_simd() {
             encode::encode_simd(self, dst, src, level)
         } else {
