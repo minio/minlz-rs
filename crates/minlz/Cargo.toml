@@ -15,6 +15,7 @@ exclude = [
     "tests/dict_fixtures.rs",
     "tests/dict_build.rs",
     "tests/dict_index.rs",
+    "tests/dict_phrase_allocs.rs",
     "src/reference/testdata/dict_vectors.zip",
 ]
 edition.workspace = true
