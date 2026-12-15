@@ -26,9 +26,7 @@ pub enum Error {
     /// `ErrCorrupt`.
     Corrupt(&'static str),
     /// A decoded or input length exceeds [`crate::MAX_BLOCK_SIZE`], with the content of the
-    /// dictionary for blocks that use one, or the content given to
-    /// [`Dict::from_content`](crate::Dict::from_content) exceeds
-    /// [`MAX_DICT_CONTENT_SIZE`](crate::MAX_DICT_CONTENT_SIZE).
+    /// dictionary for blocks that use one.
     ///
     /// Equivalent to Go's `ErrTooLarge`.
     TooLarge,
@@ -45,6 +43,9 @@ pub enum Error {
     ///
     /// Equivalent to Go's `ErrDictMissing`.
     DictMissing,
+    /// The content given to [`Dict::from_content`](crate::Dict::from_content) is larger than
+    /// [`MAX_DICT_CONTENT_SIZE`](crate::MAX_DICT_CONTENT_SIZE). Go returns `ErrTooLarge`.
+    DictTooLarge,
     /// An argument is outside what the function allows, such as a repeat position outside the
     /// content of a dictionary. The payload is a short, stable reason for diagnostics — do not
     /// match on its exact text.
@@ -55,10 +56,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Corrupt(reason) => write!(f, "minlz: corrupt input: {reason}"),
-            Error::TooLarge => f.write_str("minlz: block or dictionary content too large"),
+            Error::TooLarge => f.write_str("minlz: decoded block is too large"),
             Error::InvalidLevel => f.write_str("minlz: invalid compression level"),
             Error::Unsupported => f.write_str("minlz: unsupported input"),
             Error::DictMissing => f.write_str("minlz: dictionary missing"),
+            Error::DictTooLarge => f.write_str("minlz: dictionary content too large"),
             Error::InvalidInput(reason) => write!(f, "minlz: invalid input: {reason}"),
         }
     }

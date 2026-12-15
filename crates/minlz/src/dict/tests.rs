@@ -131,7 +131,10 @@ fn from_content_matches_go() {
 #[test]
 fn from_content_limits() {
     let big = vec![0; MAX_DICT_CONTENT_SIZE + 1];
-    assert_eq!(Dict::from_content(&big, None).unwrap_err(), Error::TooLarge);
+    assert_eq!(
+        Dict::from_content(&big, None).unwrap_err(),
+        Error::DictTooLarge
+    );
     assert!(matches!(
         Dict::from_content(b"ab", Some(2)),
         Err(Error::InvalidInput(_))

@@ -283,7 +283,7 @@ impl<R: Read + Seek> Reader<R> {
                 return Err(Error::Corrupt.into());
             }
             if n > self.max_dict_size {
-                return Err(Error::TooLarge.into());
+                return Err(Error::DictTooLarge.into());
             }
         }
         let mut b = vec![0; s.start_len() as usize];

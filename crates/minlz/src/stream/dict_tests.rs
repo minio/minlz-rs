@@ -282,6 +282,10 @@ fn is_too_large(e: &io::Error) -> bool {
     matches!(stream_err(e), Some(Error::TooLarge))
 }
 
+fn is_dict_too_large(e: &io::Error) -> bool {
+    matches!(stream_err(e), Some(Error::DictTooLarge))
+}
+
 pub(super) fn is_missing(e: &io::Error, id: u64) -> bool {
     e.kind() == io::ErrorKind::NotFound
         && matches!(stream_err(e), Some(&Error::DictMissing(m)) if m == id)
@@ -552,7 +556,7 @@ fn dict_chunks() {
     }
     // The reader's limit on embedded dictionaries.
     let too_large = [&hdr[..], &dict_chunk(&big), &c3, &eof3].concat();
-    check_err("too large", &too_large, is_too_large, || {
+    check_err("too large", &too_large, is_dict_too_large, || {
         ReaderBuilder::new().max_dict_size(32 << 10)
     });
     check_read(

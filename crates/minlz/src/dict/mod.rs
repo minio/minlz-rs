@@ -259,11 +259,11 @@ impl Dict {
     /// Go's `NewDict`, with `None` for a negative repeat.
     ///
     /// # Errors
-    /// [`Error::TooLarge`] if `content` is larger than [`MAX_DICT_CONTENT_SIZE`], and
+    /// [`Error::DictTooLarge`] if `content` is larger than [`MAX_DICT_CONTENT_SIZE`], and
     /// [`Error::InvalidInput`] if `repeat` is not in it.
     pub fn from_content(content: &[u8], repeat: Option<usize>) -> Result<Dict, Error> {
         if content.len() > MAX_DICT_CONTENT_SIZE {
-            return Err(Error::TooLarge);
+            return Err(Error::DictTooLarge);
         }
         let mut b = vec![0; ID_SIZE];
         match repeat {

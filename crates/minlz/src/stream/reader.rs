@@ -210,7 +210,7 @@ impl ReaderBuilder {
 
     /// Set the size of the largest dictionary that a stream can embed (chunk 0x21), as stored in
     /// the stream, with its comment if the stream stores one. Writers store dictionaries without
-    /// their comments. Larger ones give [`Error::TooLarge`]. The default allows the largest
+    /// their comments. Larger ones give [`Error::DictTooLarge`]. The default allows the largest
     /// dictionary, about 4.4 MB. Equivalent to Go's `ReaderMaxDictSize`.
     ///
     /// The content and the phrase book of a dictionary can be stored compressed, so whatever its
@@ -1013,7 +1013,7 @@ impl<R: Read> Reader<R> {
             return Err(Error::Corrupt.into());
         }
         if n > self.max_dict_size {
-            return Err(Error::TooLarge.into());
+            return Err(Error::DictTooLarge.into());
         }
         let mut b = vec![0; n];
         read_exact_or_corrupt(&mut self.r, &mut b)?;
