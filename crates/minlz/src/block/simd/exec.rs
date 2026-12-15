@@ -337,7 +337,8 @@ pub(super) type ExecFlatRawFn = unsafe fn(
 /// The CPU has the features of the loop's tier; the pointers come from dst, lits, the streams of
 /// a [`Chunk`] and a [`Book`], and keep the [memory rules](self) of the entry loops for these
 /// operations: their writes stay below position end, or with an end past dst, the operations
-/// end [`SLACK`] bytes before it.
+/// end [`SLACK`] bytes before it. With the no-overlap flag, they start at position [`MAX_LEN`]
+/// or later.
 pub(super) type EntFn = unsafe fn(
     dst: *mut u8,
     lits: *const u8,
@@ -363,7 +364,9 @@ pub(super) type EntFn = unsafe fn(
 ///
 /// # Safety
 ///
-/// As for [`EntFn`].
+/// As for [`EntFn`]. The batches without checks raise the offsets of runs with the no-overlap
+/// flag to 32 and don't clamp them to the position, so those runs must start at [`MAX_LEN`] or
+/// later.
 pub(super) type EntRawFn = unsafe fn(
     dst: *mut u8,
     lits: *const u8,
@@ -782,7 +785,8 @@ impl Tier {
     /// stats count them), cur are the stream positions after its first k operations, and the
     /// operations keep the memory rules of the entry loops (see the [module docs](self)): lits
     /// is readable [`SLACK`] bytes past their literals, and their writes stay below position end,
-    /// or with an end past dst, they end [`SLACK`] bytes before it.
+    /// or with an end past dst, they end [`SLACK`] bytes before it. Chunks with the no-overlap
+    /// flag run from position [`MAX_LEN`] on ([`Chunk::run_ent`] runs the head in [`exec_ent`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn exec_ent_asm(
         self,
@@ -868,6 +872,8 @@ fn ent_check<'a>(
     assert!(cur[0] <= c.n_ll && cur[1] <= c.n_off && cur[2] <= c.n_esc && cur[3] <= c.bits);
     // The loops start at position 1 or later, and with the content in place, after it.
     assert!(st[0] > 0 && st[0] >= o && st[0] - o <= dst.len());
+    // The AVX-512 loops raise the offsets of flat runs to 32 without clamping them.
+    assert!(!c.flat || st[0] >= MAX_LEN);
     assert!(cx.cont.is_none_or(|b| o > 0 && b.len() >= o + PAD));
     let b = cx.book.unwrap_or(Book::EMPTY);
     debug_assert!(b.dir.len() == b.mask + 1 && b.buf.len() >= PAD);

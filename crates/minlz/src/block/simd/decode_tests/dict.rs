@@ -1045,6 +1045,41 @@ fn simd_exec_ent_any_bytes() {
     }
 }
 
+/// The entry loops refuse runs of chunks with the no-overlap flag that start before position
+/// [`MAX_LEN`], which [`Chunk::run_ent`] leaves to [`exec_ent`]: the batches of the AVX-512
+/// loops would raise this repeat's offset to 20 at position 5, and copy from before dst.
+#[test]
+#[cfg_attr(miri, ignore = "the vector loops don't run under Miri")]
+fn simd_exec_ent_flat_head() {
+    let (tok, z) = ([20 << 2 | 1, 0, 0, 0, 0, 0, 0, 0], [0u8; 8]);
+    let c = Chunk {
+        tok: &tok,
+        ll: &z,
+        offc: &z,
+        esc: &[],
+        raw: &z,
+        n_tok: 1,
+        n_ll: 0,
+        n_off: 0,
+        n_esc: 0,
+        bits: 0,
+        delta: false,
+        flat: true,
+    };
+    let cx = ent_ctx(0, 1, None, None);
+    let lits = [0; PAD];
+    for tier in Tier::tiers().into_iter().filter(|&t| t != Tier::Go) {
+        let mut dst = vec![0; 4096];
+        let mut st = [5, 0, 3, 0];
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the tier comes from Tier::tiers, and the streams and literals hold what
+            // the operation reads; it only starts too early, which the loops check first.
+            unsafe { tier.exec_ent_asm(&mut dst, &cx, &lits, &c, 0, 1, [0; 4], 4096, &mut st) }
+        }));
+        assert!(r.is_err(), "{tier:?} ran to {st:?}");
+    }
+}
+
 /// Moves the end of the output over the last operations of chunks with entries, which end with
 /// long literals and long matches, so the limits of the entry loops and the exact ends of their
 /// copies meet each of them. With the content in place, the last matches also reach the
