@@ -1028,9 +1028,12 @@ impl<R: Read> Reader<R> {
     }
 
     /// Returns the dictionary stored as `b`, the data of a 0x21 chunk (Go `dictOf`): one the
-    /// reader has with the same bytes, or else `b` parsed, which it keeps.
+    /// reader has with the same bytes, with or without its comment, or else `b` parsed, which it
+    /// keeps.
     pub(super) fn dict_of(&mut self, b: &[u8]) -> Result<Dict> {
-        let stored_as = |d: &&Dict| d.id().to_le_bytes() == b[..DICT_ID_SIZE] && d.bare() == b;
+        let stored_as = |d: &&Dict| {
+            d.id().to_le_bytes() == b[..DICT_ID_SIZE] && (d.bare() == b || d.as_bytes() == b)
+        };
         let seek_dicts = self
             .seeking
             .iter()

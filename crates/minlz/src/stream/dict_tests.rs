@@ -1150,6 +1150,19 @@ fn dict_comment() {
     // A stream that embeds the dictionary with its comment.
     let commented = [&s[..at], &dict_chunk(&d), &s[at + CHUNK_HEADER_SIZE + n..]].concat();
     check_read("commented", &commented, &data, &[]);
+    // Such a chunk is the dictionary the reader has, not parsed again, so decode buffers that hold
+    // its content keep it.
+    let mut r = reader(&[], &[]);
+    let first = r.dict_of(d.as_bytes()).unwrap();
+    assert!(
+        r.dict_of(d.as_bytes()).unwrap().is(&first.tag()),
+        "parsed again"
+    );
+    let mut r = reader(&[], std::slice::from_ref(&d));
+    assert!(
+        r.dict_of(d.as_bytes()).unwrap().is(&d.tag()),
+        "not the application's"
+    );
 }
 
 /// Indexes of streams with a dictionary list the stream, in chunk 0x41, and count the padding in
