@@ -88,7 +88,7 @@ impl Room {
                 size
             }
             Some(b) => {
-                block::decode_dict_into(&mut self.buf, d, b)?;
+                block::decode_dict_into(&mut self.buf, cl, d, b)?;
                 b.size
             }
         })

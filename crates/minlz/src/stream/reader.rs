@@ -738,14 +738,7 @@ impl<R: Read> Reader<R> {
         let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
         let body = &self.buf[CHECKSUM_SIZE..chunk_len];
         self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
-        decode_minlz_block(
-            self.decoded.head(),
-            body,
-            dlen,
-            typ,
-            hdr,
-            self.dict.as_ref(),
-        )?;
+        decode_minlz_block(&mut self.decoded, body, dlen, typ, hdr, self.dict.as_ref())?;
         debug_assert_eq!(self.decoded.len(), dlen);
 
         if !self.ignore_crc {
@@ -1118,19 +1111,20 @@ pub(super) fn block_dict(
     }
 }
 
-/// Appends the output of the block of a MinLZ chunk, `body` with its header of `hdr` bytes, of
-/// type `typ` and `dlen` bytes, to `dst`. Blocks of types 3 and 5 use `d`, the stream's
-/// dictionary, whose content `dst` ends with.
+/// Decodes the block of a MinLZ chunk, `body` with its header of `hdr` bytes, of type `typ` and
+/// `dlen` bytes, as the output of `dst`. Blocks of types 3 and 5 use `d`, the stream's
+/// dictionary, whose content `dst` starts with.
 pub(super) fn decode_minlz_block(
-    dst: &mut Vec<u8>,
+    dst: &mut DecBuf,
     body: &[u8],
     dlen: usize,
     typ: u8,
     hdr: usize,
     d: Option<&Dict>,
 ) -> Result<()> {
-    let res = match d.filter(|_| typ != 0) {
-        None => block::append_decoded_chunk_body(dst, body),
+    dst.end = dst.start;
+    let n = match d.filter(|_| typ != 0) {
+        None => block::decode_chunk_body_into(&mut dst.buf, dst.start, body),
         Some(d) => {
             let blk = DictBlock {
                 typ,
@@ -1138,10 +1132,12 @@ pub(super) fn decode_minlz_block(
                 header: body,
                 body: &body[hdr..],
             };
-            block::append_decoded_dict_after_content(dst, d, &blk)
+            block::decode_dict_into(&mut dst.buf, dst.start, d, &blk).map(|()| dlen)
         }
-    };
-    res.map_err(|e| Error::Block(e).into())
+    }
+    .map_err(Error::Block)?;
+    dst.end = dst.start + n;
+    Ok(())
 }
 
 /// Returns the decoded size, the type and the SIMD block of the payload of a SIMD chunk
@@ -1344,9 +1340,14 @@ fn read_exact_or_corrupt<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
 /// is copied once per buffer and dictionary. Derefs to the output of the last block.
 #[derive(Default)]
 pub(super) struct DecBuf {
+    /// The content, the output, then bytes of earlier outputs. Its length only grows, so blocks
+    /// overwrite those bytes, and the zero-fill of decoders that write every byte is only where
+    /// it grows.
     buf: Vec<u8>,
     /// Where the output starts in `buf`: after the content of the dictionary of `tag`, or at 0.
     start: usize,
+    /// Where the output ends in `buf`.
+    end: usize,
     /// The dictionary whose content `buf` starts with, if any.
     tag: Option<DictTag>,
 }
@@ -1362,8 +1363,9 @@ impl DecBuf {
         match sd {
             Some(d) if cl > 0 && cl + n <= limit.max(self.buf.capacity()) => {
                 if !self.tag.as_ref().is_some_and(|t| d.is(t)) {
-                    self.buf.clear();
-                    self.buf.extend_from_slice(d.content().bytes());
+                    let (c, k) = (d.content().bytes(), cl.min(self.buf.len()));
+                    self.buf[..k].copy_from_slice(&c[..k]);
+                    self.buf.extend_from_slice(&c[k..]);
                     self.tag = Some(d.tag());
                 }
                 self.start = cl;
@@ -1373,37 +1375,38 @@ impl DecBuf {
                 self.start = 0;
             }
         }
+        self.end = self.start;
     }
 
     /// The output of a block of `n` bytes. It holds bytes of earlier blocks, for decoders that
     /// write every byte.
     pub(super) fn out_mut(&mut self, n: usize) -> &mut [u8] {
-        self.buf.resize(self.start + n, 0);
-        &mut self.buf[self.start..]
+        self.grow(n);
+        &mut self.buf[self.start..self.end]
     }
 
     /// The content, then the output of a block of `n` bytes, as [`out_mut`](Self::out_mut).
     pub(super) fn with_content_mut(&mut self, n: usize) -> &mut [u8] {
-        self.buf.resize(self.start + n, 0);
-        &mut self.buf
+        self.grow(n);
+        &mut self.buf[..self.end]
     }
 
-    /// The buffer up to the output, for decoders that append it.
-    pub(super) fn head(&mut self) -> &mut Vec<u8> {
-        self.buf.truncate(self.start);
-        &mut self.buf
+    /// Makes the output `n` bytes, zero-filled where the buffer grows.
+    fn grow(&mut self, n: usize) {
+        self.end = self.start + n;
+        if self.buf.len() < self.end {
+            self.buf.resize(self.end, 0);
+        }
     }
 
     /// Drops the output.
     pub(super) fn clear(&mut self) {
-        self.buf.truncate(self.start);
+        self.end = self.start;
     }
 
     /// Drops the output and the content, and keeps the memory.
     pub(super) fn reset(&mut self) {
-        self.buf.clear();
-        self.start = 0;
-        self.tag = None;
+        (self.start, self.end, self.tag) = (0, 0, None);
     }
 }
 
@@ -1411,7 +1414,7 @@ impl Deref for DecBuf {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.buf[self.start..]
+        &self.buf[self.start..self.end]
     }
 }
 

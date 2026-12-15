@@ -378,7 +378,7 @@ fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> 
     let cl = d.content_size();
     let mut buf = vec![0xa5; 7];
     buf.extend_from_slice(d.content().bytes());
-    let res = append_decoded_dict_after_content(&mut buf, d, &blk);
+    let res = decode_dict_into(&mut buf, 7 + cl, d, &blk);
     assert!(buf[7..7 + cl] == *d.content().bytes());
     let after = res.map(|()| buf[7 + cl..].to_vec());
     assert_eq!(after, got, "after the content");
@@ -850,7 +850,7 @@ fn minlz_dict_repeat_26_to_29() {
 }
 
 /// [`Dict::append_decoded`] keeps what `dst` holds, also on error, and
-/// `append_decoded_dict_after_content` copies from the content at the end of `dst`.
+/// `decode_dict_into` copies from the content in front of the output.
 #[test]
 fn minlz_dict_append() {
     let content = b"some content to copy from";
@@ -869,7 +869,7 @@ fn minlz_dict_append() {
 
     let mut dst = [&b"prefix"[..], content].concat();
     let blk = d.block_header(&blk).unwrap().unwrap();
-    append_decoded_dict_after_content(&mut dst, &d, &blk).unwrap();
+    decode_dict_into(&mut dst, 6 + content.len(), &d, &blk).unwrap();
     assert_eq!(dst, [&b"prefix"[..], content, &b.want()].concat());
 }
 

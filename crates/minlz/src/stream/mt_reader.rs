@@ -436,7 +436,7 @@ fn worker_loop(submit_rx: Receiver<DecodeJob>) {
             let (dlen, hdr, typ) = minlz_chunk_header(&body)?;
             let d = block_dict(sd, typ, dlen, max_block)?;
             decoded.room(dlen, sd, max_block);
-            decode_minlz_block(decoded.head(), &body, dlen, typ, hdr, d)?;
+            decode_minlz_block(&mut decoded, &body, dlen, typ, hdr, d)?;
             if !ignore_crc {
                 let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
                     &body[hdr..]

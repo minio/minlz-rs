@@ -2474,3 +2474,35 @@ fn decode_concurrent_callback_panic_returns() {
         "decode_concurrent must unwind, not hang"
     );
 }
+
+/// The decode buffer zero-fills only where it grows: an output overwrites the bytes of earlier
+/// ones, also after a smaller classic block, a dropped output, a reset, and with a content.
+#[test]
+fn dec_buf_overwrites() {
+    use super::{DecBuf, decode_minlz_block};
+    let src = b"bytes of an earlier block, which a later one overwrites; ".repeat(20);
+    let half = &src[..src.len() / 2];
+    let mut body = Vec::new();
+    let n = block::encode_chunk_body(&mut body, 0, half, block::Level::Balanced).unwrap();
+    let check = |b: &mut DecBuf, what: &str| {
+        b.room(src.len(), None, 1 << 20);
+        assert!(b.out_mut(src.len()) == src, "{what}: zero-filled");
+    };
+    let mut b = DecBuf::default();
+    b.room(src.len(), None, 1 << 20);
+    b.out_mut(src.len()).copy_from_slice(&src);
+    b.room(half.len(), None, 1 << 20);
+    decode_minlz_block(&mut b, &body[..n], half.len(), 0, 0, None).unwrap();
+    assert!(*b == *half);
+    check(&mut b, "classic");
+    b.clear();
+    check(&mut b, "clear");
+    b.reset();
+    check(&mut b, "reset");
+    let d = crate::Dict::from_content(&src[..100], None).unwrap();
+    b.room(src.len() - 100, Some(&d), 1 << 20);
+    assert!(
+        b.with_content_mut(src.len() - 100) == src,
+        "content: zero-filled"
+    );
+}
