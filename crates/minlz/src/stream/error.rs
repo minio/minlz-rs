@@ -29,8 +29,10 @@ pub enum Error {
     /// A chunk's checksum did not match its contents: the masked CRC32C, or
     /// the XXH3-64 hash of a SIMD chunk.  Equivalent to Go `ErrCRC`.
     Crc,
-    /// A block's declared or actual uncompressed size exceeds the configured
-    /// [`max_block_size`](super::ReaderBuilder::max_block_size).
+    /// A block's declared or actual uncompressed size, with the content of its dictionary,
+    /// exceeds the configured [`max_block_size`](super::ReaderBuilder::max_block_size), or a
+    /// dictionary that the stream embeds exceeds
+    /// [`max_dict_size`](super::ReaderBuilder::max_dict_size).
     /// Equivalent to Go `ErrTooLarge`.
     TooLarge,
     /// The stream uses a feature the reader cannot handle: a reserved
@@ -57,7 +59,7 @@ impl core::fmt::Display for Error {
         match self {
             Error::Corrupt => f.write_str("minlz: corrupt stream"),
             Error::Crc => f.write_str("minlz: CRC mismatch"),
-            Error::TooLarge => f.write_str("minlz: block too large"),
+            Error::TooLarge => f.write_str("minlz: block or dictionary too large"),
             Error::Unsupported => f.write_str("minlz: unsupported chunk or stream"),
             Error::Block(e) => write!(f, "minlz: block decode failed: {e}"),
             Error::Config(m) => write!(f, "minlz: invalid configuration: {m}"),

@@ -25,7 +25,10 @@ pub enum Error {
     /// for diagnostics — do not match on its exact text. Equivalent to Go's
     /// `ErrCorrupt`.
     Corrupt(&'static str),
-    /// Declared or input length exceeds [`crate::MAX_BLOCK_SIZE`].
+    /// A decoded or input length exceeds [`crate::MAX_BLOCK_SIZE`], with the content of the
+    /// dictionary for blocks that use one, or the content given to
+    /// [`Dict::from_content`](crate::Dict::from_content) exceeds
+    /// [`MAX_DICT_CONTENT_SIZE`](crate::MAX_DICT_CONTENT_SIZE).
     ///
     /// Equivalent to Go's `ErrTooLarge`.
     TooLarge,
@@ -52,7 +55,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Corrupt(reason) => write!(f, "minlz: corrupt input: {reason}"),
-            Error::TooLarge => f.write_str("minlz: decoded block is too large"),
+            Error::TooLarge => f.write_str("minlz: block or dictionary content too large"),
             Error::InvalidLevel => f.write_str("minlz: invalid compression level"),
             Error::Unsupported => f.write_str("minlz: unsupported input"),
             Error::DictMissing => f.write_str("minlz: dictionary missing"),
