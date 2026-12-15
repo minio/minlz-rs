@@ -50,8 +50,7 @@
 //!   for when the SIMD levels pay off and who can read them.
 //! * SIMD decoding with AVX-512 or AVX2 on x86-64 and NEON on aarch64,
 //!   picked at runtime by CPU feature detection, with portable code
-//!   everywhere else.  The SIMD encoders and both ultra levels write the
-//!   same bytes as Go's.
+//!   everywhere else.
 //! * Dictionaries — [`Dict`] gives small blocks of similar data, such as
 //!   records, shared data to start from, in blocks and in streams;
 //!   [`DictBuilder`](dict::DictBuilder) builds them from samples.  See

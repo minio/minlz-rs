@@ -30,8 +30,7 @@ for random access).  The format is specified in the Go repository's
   [SIMD blocks](#simd-blocks) and [Ultra levels](#ultra-levels).
 - **SIMD decoding** — AVX-512 or AVX2 on x86-64 and NEON on aarch64,
   picked at runtime by CPU feature detection, with portable code on
-  every other target.  The SIMD encoders and both ultra levels write the
-  same bytes as the Go encoders on every CPU.
+  every other target.
 - **Block codec** — `encode` / `decode` / `try_encode` / `append_encoded`
   / `append_decoded` / `decoded_len` / `is_minlz` / `max_encoded_len`.
   Blocks are capped at 8 MiB per the spec.  The decoders read classic
@@ -267,8 +266,8 @@ fn main() -> Result<(), minlz::Error> {
 blocks.  They search much harder for matches than `Smallest`, and pick
 the combination of matches and literals that codes smallest, as zstd's
 btultra2 does.  They are meant for data that is compressed once and
-decompressed many times.  They write the same bytes as Go's
-`LevelUltra` and `LevelUltraSIMD`, whose measurements these are:
+decompressed many times.  They are ports of Go's `LevelUltra` and
+`LevelUltraSIMD`, whose measurements these are:
 
 - Output is on average 1–13 % smaller than `Smallest` of the same block
   type, and the gain grows with the block size: matches can reach back
