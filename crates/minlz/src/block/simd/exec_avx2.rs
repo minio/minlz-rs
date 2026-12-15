@@ -450,8 +450,8 @@ unsafe fn gather(buf: &mut [u8; 64], s: *const u8, x: usize, out: *const u8) {
 /// the loop and copy 64 bytes from book. With RELOC, the content of cl bytes stays at cont,
 /// with 64 readable bytes after it, and out, the output, starts at position cl: copies that
 /// reach the content read it there, and those that also need bytes of the output gather them
-/// in a buffer or byte by byte, out of the loop. DELTA and FLAT as for [`exec`]. Escaped lengths
-/// end exactly.
+/// in a buffer or byte by byte, out of the loop. DELTA and FLAT as for [`exec`]. Escaped matches
+/// end exactly, and escaped literals run only where they and 64 bytes after them stay before end.
 ///
 /// One difference from Go, for the memory rules: literal lengths from 33 up take an escape, as
 /// [`exec_ent`](super::exec::exec_ent) does, where Go's take exactly 33. Valid streams have
@@ -482,7 +482,8 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
     cl: usize,
 ) -> usize {
     let escp = &raw mut esc;
-    // Position p is at dst + p: with the content in place, from position cl on.
+    // Position p is at dst + p: with the content in place, from position cl on, so dst is
+    // before the output's allocation, and offsets from it wrap.
     let dst = out.wrapping_sub(cl);
     let rl = Reloc::new(dst, cont, cl);
     // An operation writes 32 literals, and up to 64 bytes after up to 32 literals.
@@ -497,8 +498,9 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
         }
         // SAFETY: the memory rules of the entry loops (see super::exec). tok is below its n
         // values. The operation starts at most 96 bytes before end, and writes up to 32
-        // literals and 64 bytes after up to 32 literals; longer literals and matches check
-        // their end, and end exactly. Literals are read 32 bytes at a time, at most to the end
+        // literals and 64 bytes after up to 32 literals; longer literals check that they and
+        // 64 bytes after them stay before end, and longer matches check their end and end
+        // exactly. Literals are read 32 bytes at a time, at most to the end
         // of those used plus 31. Matches and references read from offsets clamped to the
         // position, so from position 0 on, and relocated into the content when they start
         // before the output: the content has 64 bytes after it, and copies that need more of
@@ -541,11 +543,11 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                     cold();
                     pattern(dr, dst, rs)
                 } else {
-                    load(dst.add(rs))
+                    load(dst.wrapping_add(rs))
                 };
                 lv = _mm256_add_epi8(rv, lv);
             }
-            store(dst.add(d), lv);
+            store(dst.wrapping_add(d), lv);
             let f = (t >> 1) & 1;
             let mut llv = *ll as usize & f.wrapping_neg();
             ll = pin_ptr(ll.add(f));
@@ -562,7 +564,7 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                 escp.write_volatile(e.add(1));
                 llv = x + MAX_LEN + 1;
                 // 32-byte steps after the first: (ll-32+31)>>5 = (escape+32)>>5.
-                let (s, o) = (pin_ptr(litp), pin_ptr(dst.add(d)).cast_mut());
+                let (s, o) = (pin_ptr(litp), pin_ptr(dst.wrapping_add(d)).cast_mut());
                 let mut i = 32;
                 loop {
                     store(o.add(i), load(s.add(i)));
@@ -587,8 +589,8 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                 pos += nb;
                 let e = *dir.add(((1 << nb) - 1 + v) & mask) as usize;
                 let p = book.add(e & 0xffffff);
-                store(dst.add(d), load(p));
-                store(dst.add(d + 32), load(p.add(32)));
+                store(dst.wrapping_add(d), load(p));
+                store(dst.wrapping_add(d + 32), load(p.add(32)));
                 d += e >> 24;
             } else {
                 // The next offset symbol and its raw bits (Go `simdOffset`).
@@ -646,20 +648,20 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                             } else {
                                 load(buf.as_ptr())
                             };
-                            store(dst.add(d), v);
+                            store(dst.wrapping_add(d), v);
                         }
                     } else if !FLAT && r < ml {
                         cold();
-                        store(dst.add(d), pattern(r, sp, 0));
+                        store(dst.wrapping_add(d), pattern(r, sp, 0));
                     } else {
-                        store(dst.add(d), load(sp));
+                        store(dst.wrapping_add(d), load(sp));
                     }
                 } else if !FLAT && r < ml {
                     // The clamped offset is below min(ml, 33). Row 32 is a plain copy.
                     cold();
-                    store(dst.add(d), pattern(r, dst, src));
+                    store(dst.wrapping_add(d), pattern(r, dst, src));
                 } else {
-                    store(dst.add(d), load(dst.add(src)));
+                    store(dst.wrapping_add(d), load(dst.wrapping_add(src)));
                 }
                 if ml == MAX_LEN + 1 {
                     cold();
@@ -675,7 +677,7 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                         st[3] = 1;
                         break;
                     }
-                    let o = dst.add(d);
+                    let o = dst.wrapping_add(d);
                     if RELOC && (cross || x < ml) {
                         // Byte by byte: the bytes left in the content, then the output from
                         // its start.
@@ -693,7 +695,7 @@ unsafe fn exec_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
                         // 32-byte steps after the first 32 bytes, then the last 32 bytes, which
                         // the offset of at least 32 makes valid.
                         if !RELOC {
-                            sp = dst.add(src);
+                            sp = dst.wrapping_add(src);
                         }
                         let (sp, o) = (pin_ptr(sp), pin_ptr(o).cast_mut());
                         let mut i = 32;

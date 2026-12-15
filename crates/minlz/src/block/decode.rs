@@ -779,7 +779,7 @@ unsafe fn read_u32_le(p: *const u8) -> u32 {
 mod tests {
     use super::*;
 
-    /// The decoders that [`page_align`] aligns start a page.
+    /// The decoders and SIMD loops that [`page_align`] aligns start a page.
     #[test]
     #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
     fn page_aligned() {
@@ -790,7 +790,11 @@ mod tests {
             decode_dict::<true, false> as *const (),
             decode_dict::<true, true> as *const (),
         ];
-        for (i, f) in fns.into_iter().enumerate() {
+        for (i, f) in fns
+            .into_iter()
+            .chain(crate::block::simd::page_aligned())
+            .enumerate()
+        {
             assert!((f as usize).is_multiple_of(4096), "decoder {i} at {f:p}");
         }
     }

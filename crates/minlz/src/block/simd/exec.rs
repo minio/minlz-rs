@@ -72,12 +72,14 @@
 //! relocating, chunks of blocks whose content stays in place, as [`exec_ent`] does. Entries
 //! copy 64 bytes from the phrase book ([`Book`]), and copies from the content read up to
 //! [`PAD`] bytes past it, which [`Ctx::cont`](super::decode::Ctx) holds. The
-//! loops stop before an operation that could write at position `end` or later, and their copies
-//! of escaped lengths end exactly; [`Chunk::run_ent`] gives them `end` or, where the chunk's
-//! output is known to end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read
-//! the streams as the rules above say, and no more than [`exec_ent`] would: literal lengths
-//! from 33 up take an escape, tokens from 136 up are entries, and entry numbers index the
-//! directory under its mask, so any token byte stays inside it.
+//! loops stop before an operation that could write at position `end` or later; their escaped
+//! matches end exactly, and escaped literals run only where they and 64 bytes after them stay
+//! before `end`. [`Chunk::run_ent`] gives them `end` or, where the chunk's output is known to
+//! end [`SLACK`] bytes before dst does, an unlimited one (rule 1). They read the streams as the
+//! rules above say, and no more than [`exec_ent`] would: literal lengths from 33 up take an
+//! escape (in the AVX-512 loops only 33 does, and longer ones stay shorter than [`exec_ent`]
+//! makes them), tokens from 136 up are entries, and entry numbers index the directory under its
+//! mask, so any token byte stays inside it.
 
 use super::decode::{Chunk, Ctx};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -337,7 +339,8 @@ pub(super) type ExecFlatRawFn = unsafe fn(
 /// The CPU has the features of the loop's tier; the pointers come from dst, lits, the streams of
 /// a [`Chunk`] and a [`Book`], and keep the [memory rules](self) of the entry loops for these
 /// operations: their writes stay below position end, or with an end past dst, the operations
-/// end [`SLACK`] bytes before it.
+/// end [`SLACK`] bytes before it. With the no-overlap flag, they start at position [`MAX_LEN`]
+/// or later.
 pub(super) type EntFn = unsafe fn(
     dst: *mut u8,
     lits: *const u8,
@@ -363,7 +366,9 @@ pub(super) type EntFn = unsafe fn(
 ///
 /// # Safety
 ///
-/// As for [`EntFn`].
+/// As for [`EntFn`]. The batches without checks raise the offsets of runs with the no-overlap
+/// flag to 32 and don't clamp them to the position, so those runs must start at [`MAX_LEN`] or
+/// later.
 pub(super) type EntRawFn = unsafe fn(
     dst: *mut u8,
     lits: *const u8,
@@ -534,7 +539,12 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             Tier::Avx2 => exec_go(dst, lits, c, n, st),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: ExecFn = match (self, c.delta) {
@@ -546,7 +556,12 @@ impl Tier {
                 // SAFETY: as for Avx512.
                 unsafe { exec_vec(f, dst, lits, c, n, st) }
             }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            )))]
             Tier::NeonBatch | Tier::Neon => exec_go(dst, lits, c, n, st),
             Tier::Go => exec_go(dst, lits, c, n, st),
         }
@@ -600,7 +615,12 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             Tier::Avx2 => exec_flat_go(dst, lits, c, k0, k, cur, st),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: ExecFlatFn = match (self, c.delta) {
@@ -612,7 +632,12 @@ impl Tier {
                 // SAFETY: as in exec.
                 unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }
             }
-            #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            )))]
             Tier::NeonBatch | Tier::Neon => exec_flat_go(dst, lits, c, k0, k, cur, st),
             Tier::Go => exec_flat_go(dst, lits, c, k0, k, cur, st),
         }
@@ -643,7 +668,12 @@ impl Tier {
                 (out, lit >> 1, rep, esc >> 2, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, 0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _tok.len() & !15;
                 // SAFETY: the guard checked the CPU features.
@@ -677,7 +707,12 @@ impl Tier {
                 (sum, n_esc, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _ll.len() & !15;
                 // SAFETY: as in tok_stats_asm.
@@ -710,7 +745,12 @@ impl Tier {
                 (sum + zeros - n, n, ok)
             }
             Tier::Avx2 | Tier::Avx512 | Tier::Avx512Esc => (0, 0, true),
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() => {
                 let n = _offc.len() & !15;
                 // SAFETY: as in tok_stats_asm.
@@ -743,7 +783,12 @@ impl Tier {
                 // SAFETY: the guard checked the CPU features, AVX2 and BMI2.
                 Some((n, unsafe { super::exec_avx2::ent_stats_avx2(&_tok[..n]) }))
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon if self.usable() && _tok.len() >= 16 => {
                 let n = _tok.len() & !15;
                 // SAFETY: the guard checked the CPU features.
@@ -782,7 +827,8 @@ impl Tier {
     /// stats count them), cur are the stream positions after its first k operations, and the
     /// operations keep the memory rules of the entry loops (see the [module docs](self)): lits
     /// is readable [`SLACK`] bytes past their literals, and their writes stay below position end,
-    /// or with an end past dst, they end [`SLACK`] bytes before it.
+    /// or with an end past dst, they end [`SLACK`] bytes before it. Chunks with the no-overlap
+    /// flag run from position [`MAX_LEN`] on ([`Chunk::run_ent`] runs the head in [`exec_ent`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn exec_ent_asm(
         self,
@@ -829,7 +875,12 @@ impl Tier {
                 // SAFETY: as above. AVX-512 CPUs have AVX2 and BMI2.
                 k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
             }
-            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(miri)
+            ))]
             Tier::NeonBatch | Tier::Neon => {
                 use super::exec_neon::*;
                 let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {
@@ -868,6 +919,8 @@ fn ent_check<'a>(
     assert!(cur[0] <= c.n_ll && cur[1] <= c.n_off && cur[2] <= c.n_esc && cur[3] <= c.bits);
     // The loops start at position 1 or later, and with the content in place, after it.
     assert!(st[0] > 0 && st[0] >= o && st[0] - o <= dst.len());
+    // The AVX-512 loops raise the offsets of flat runs to 32 without clamping them.
+    assert!(!c.flat || st[0] >= MAX_LEN);
     assert!(cx.cont.is_none_or(|b| o > 0 && b.len() >= o + PAD));
     let b = cx.book.unwrap_or(Book::EMPTY);
     debug_assert!(b.dir.len() == b.mask + 1 && b.buf.len() >= PAD);

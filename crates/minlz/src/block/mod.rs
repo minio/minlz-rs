@@ -35,7 +35,7 @@
 //! * Decoders for format v1.0 cannot read SIMD blocks. Use the classic levels for data that every
 //!   MinLZ decoder must read.
 //! * The decoder picks its tier once: AVX-512 on x86-64 CPUs with AVX-512 (F, BW, VL, VBMI,
-//!   VBMI2), POPCNT, AVX2 and BMI2; AVX2 on CPUs with AVX2 and BMI2; NEON on little-endian
+//!   VBMI2), POPCNT, AVX2 and BMI2; AVX2 on CPUs with AVX2 and BMI2; NEON on 64-bit little-endian
 //!   aarch64. Other targets, and Miri, run portable code. The encoders' output does not depend on
 //!   the tier, and is the same as the Go encoders'.
 //!

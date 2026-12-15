@@ -348,9 +348,9 @@ fn simd_exec_random() {
     }
 }
 
-/// The vector loops stay inside the raw bits on chunks with offset symbols that the stats reject
-/// (0 and 176 and above), to which the AVX-512 expansion gives up to 30 raw bits each: raw ends
-/// at a guard page where memory rule 3 puts its end for the bits `OFF_TAB` counts, none for them.
+/// The vector loops stay inside the raw bits on chunks with offset symbols that the stats reject:
+/// 0, and 176 and above, to which the AVX-512 expansion gives 21 to 30 raw bits each. raw ends at
+/// a guard page where memory rule 3 puts its end for the bits `OFF_TAB` counts, none for them.
 #[test]
 #[cfg_attr(miri, ignore = "guard pages")]
 fn simd_exec_invalid_offsets() {

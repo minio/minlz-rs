@@ -25,7 +25,12 @@ mod exec;
 mod exec_avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod exec_avx512;
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(miri)
+))]
 mod exec_neon;
 
 pub(crate) use decode::{
@@ -33,6 +38,8 @@ pub(crate) use decode::{
 };
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
+#[cfg(all(test, target_arch = "x86_64", not(miri)))]
+pub(super) use exec_avx512::page_aligned;
 
 use super::format::get_uvarint;
 use crate::Error;
