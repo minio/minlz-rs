@@ -41,7 +41,9 @@ mod cover;
 mod phrases;
 mod samples;
 mod tables;
-#[cfg(test)]
+// Full builds take Miri hours, and the builder has no unsafe code: the encoders it runs are
+// tested under Miri on their own.
+#[cfg(all(test, not(miri)))]
 mod tests;
 
 pub use samples::ReadAt;

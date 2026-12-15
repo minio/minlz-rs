@@ -888,5 +888,7 @@ pub(super) fn with_tables(d: &Dict, b: Option<&[u8]>) -> Result<Dict, crate::Err
     super::super::parse(out.into())
 }
 
-#[cfg(test)]
+// Full builds take Miri hours, and the builder has no unsafe code: the encoders it runs are
+// tested under Miri on their own.
+#[cfg(all(test, not(miri)))]
 mod tests;

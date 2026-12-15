@@ -808,5 +808,7 @@ fn store_small(b: &[u8]) -> Vec<u8> {
     if blk.len() < best.len() { blk } else { best }
 }
 
-#[cfg(test)]
+// Full builds take Miri hours, and the builder has no unsafe code: the encoders it runs are
+// tested under Miri on their own.
+#[cfg(all(test, not(miri)))]
 mod tests;
