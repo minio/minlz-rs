@@ -2126,8 +2126,8 @@ fn unchanged_input(kind: u8, n: usize) -> Vec<u8> {
         if kind == 1 && r % 7 == 0 {
             b.extend((0..r % 300).map(|_| next() as u8));
         } else if kind == 1 && r % 11 == 0 && b.len() > 100 << 10 {
-            let from = b.len() - (70 << 10) - (r as usize >> 40) % 1000;
-            b.extend_from_within(from..from + 200 + (r as usize >> 20) % 400);
+            let from = b.len() - (70 << 10) - ((r >> 40) % 1000) as usize;
+            b.extend_from_within(from..from + 200 + ((r >> 20) % 400) as usize);
         } else {
             let w = |i: u64| WORDS[(i % WORDS.len() as u64) as usize];
             b.extend_from_slice(

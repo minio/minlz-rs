@@ -775,13 +775,12 @@ unsafe fn read_u32_le(p: *const u8) -> u32 {
     unsafe { ptr::read_unaligned(p as *const u32).to_le() }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
 mod tests {
     use super::*;
 
     /// The decoders and SIMD loops that [`page_align`] aligns start a page.
     #[test]
-    #[cfg(all(target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
     fn page_aligned() {
         let fns = [
             minlz_decode as *const (),
