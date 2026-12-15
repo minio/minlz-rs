@@ -597,13 +597,15 @@ fn read_at() {
     let path = std::env::temp_dir().join(format!("minlz-readat-{}", std::process::id()));
     std::fs::write(&path, &data).unwrap();
     let file = std::fs::File::open(&path).unwrap();
-    let readers: [&dyn ReadAt; 3] = [&&data[..], &data, &file];
+    let boxed = data.clone().into_boxed_slice();
+    let arc = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
+    let readers: [&dyn ReadAt; 5] = [&&data[..], &data, &boxed, &file, &arc];
     for (i, r) in readers.into_iter().enumerate() {
         let mut buf = [0; 16];
         r.read_exact_at(&mut buf, 240).unwrap();
         assert_eq!(buf[..], data[240..]);
         r.read_exact_at(&mut buf[..0], 256).unwrap();
-        let offs: &[u64] = if i < 2 {
+        let offs: &[u64] = if i < 3 {
             &[241, 1 << 40, u64::MAX]
         } else {
             &[241, 1 << 40]
@@ -617,7 +619,7 @@ fn read_at() {
             );
         }
     }
-    drop(file);
+    drop((file, arc));
     std::fs::remove_file(&path).unwrap();
 }
 

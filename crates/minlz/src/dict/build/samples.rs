@@ -35,7 +35,7 @@ pub(super) const PIECE_MIN: u64 = 64;
 /// reads a stream, several times.
 ///
 /// Implemented for byte slices, `Vec<u8>` and [`std::fs::File`] (on Unix and Windows), and for
-/// references to them. On Windows, reading a `File` moves its cursor.
+/// references, `Box`es and `Arc`s of them. On Windows, reading a `File` moves its cursor.
 pub trait ReadAt {
     /// Fills `buf` with the bytes from `offset`, or returns an error, of the kind
     /// [`io::ErrorKind::UnexpectedEof`] if fewer bytes are there.
@@ -60,6 +60,20 @@ impl ReadAt for Vec<u8> {
 }
 
 impl<T: ReadAt + ?Sized> ReadAt for &T {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        (**self).read_exact_at(buf, offset)
+    }
+}
+
+// Now or never for Box: users may implement ReadAt for Box<TheirType>, which a later blanket
+// impl would conflict with.
+impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        (**self).read_exact_at(buf, offset)
+    }
+}
+
+impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         (**self).read_exact_at(buf, offset)
     }
