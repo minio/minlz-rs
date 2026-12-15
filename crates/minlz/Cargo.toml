@@ -1,7 +1,7 @@
 [package]
 name = "minio-minlz"
 version = "1.3.0"
-description = "Fast MinLZ block and stream compression, with SIMD blocks"
+description = "Fast MinLZ block and stream compression, with SIMD blocks and dictionaries"
 readme = "../../README.md"
 keywords = ["minlz", "compression", "lz77", "simd", "decompression"]
 categories = ["compression"]

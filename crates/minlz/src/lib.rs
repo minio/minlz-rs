@@ -14,10 +14,10 @@
 
 //! MinLZ: fast LZ77-style block and stream compression.
 //!
-//! Implements the MinLZ v1.1 specification: the v1.0 block and stream
-//! formats plus SIMD blocks.  See [`SPEC.md`] §1–§4 and [`SPEC_SIMD.md`]
-//! in the repository of the Go implementation (`github.com/minio/minlz`)
-//! for the wire format.
+//! Implements the MinLZ v1.2 specification: the v1.0 block and stream
+//! formats, SIMD blocks (v1.1) and dictionaries (v1.2).  See [`SPEC.md`]
+//! §1–§4, [`SPEC_SIMD.md`] and [`SPEC_DICT.md`] in the repository of the Go
+//! implementation (`github.com/minio/minlz`) for the wire format.
 //!
 //! # Example
 //!
@@ -52,6 +52,10 @@
 //!   picked at runtime by CPU feature detection, with portable code
 //!   everywhere else.  The SIMD encoders and both ultra levels write the
 //!   same bytes as Go's.
+//! * Dictionaries — [`Dict`] gives small blocks of similar data, such as
+//!   records, shared data to start from, in blocks and in streams;
+//!   [`DictBuilder`](dict::DictBuilder) builds them from samples.  See
+//!   [`mod@dict`].
 //! * Streaming codec — [`stream::Reader`] / [`stream::Writer`] over any
 //!   [`Read`](std::io::Read) / [`Write`](std::io::Write), with a
 //!   multi-threaded variant ([`stream::MtWriter`],
@@ -66,12 +70,13 @@
 //!
 //! # What's *not* here
 //!
-//! Dictionaries, LZ4 conversion, and the Snappy/S2 fallback decoder paths
-//! are explicitly out of scope.  Block search tables (`SPEC.md` §4.13) are
-//! not implemented in this crate.
+//! LZ4 conversion and the Snappy/S2 fallback decoder paths are explicitly
+//! out of scope.  Block search tables (`SPEC.md` §4.13) are not
+//! implemented in this crate.
 //!
 //! [`SPEC.md`]: https://github.com/minio/minlz/blob/main/SPEC.md
 //! [`SPEC_SIMD.md`]: https://github.com/minio/minlz/blob/main/SPEC_SIMD.md
+//! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 //!
 //! # Endianness
 //!
