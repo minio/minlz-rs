@@ -382,9 +382,9 @@ fn line(case: &str, effort: usize, b: &DictBuild) -> String {
         b.level as i32,
         b.dict.id(),
         b.dict.as_bytes().len(),
-        b.without,
-        b.content,
-        b.phrases,
+        b.size_without,
+        b.size_content,
+        b.size_phrases,
         b.size,
         b.stored_content,
         b.stored_phrases,
@@ -399,7 +399,7 @@ fn line(case: &str, effort: usize, b: &DictBuild) -> String {
 fn rust_builds(c: &Case, effort: usize, concurrency: usize) -> Vec<DictBuild> {
     let o = c.opts;
     let mut b = DictBuilder::new(c.levels)
-        .content_size(c.content)
+        .max_content_size(c.content)
         .effort(effort)
         .concurrency(concurrency)
         .phrases_any_level(o.any_level);
@@ -407,16 +407,16 @@ fn rust_builds(c: &Case, effort: usize, concurrency: usize) -> Vec<DictBuild> {
         b = b.memory(m);
     }
     if let Some(n) = o.phrases {
-        b = b.phrases(n);
+        b = b.max_phrases(n);
     }
     if let Some(n) = o.tables {
-        b = b.tables(n);
+        b = b.max_tables(n);
     }
     if let Some(s) = o.share {
-        b = b.phrase_min_share(s);
+        b = b.min_phrase_share(s);
     }
     if let Some(n) = o.phrase_size {
-        b = b.phrase_max_size(n);
+        b = b.max_phrase_book_size(n);
     }
     match &c.input {
         Input::Samples(s) => b.build(s),

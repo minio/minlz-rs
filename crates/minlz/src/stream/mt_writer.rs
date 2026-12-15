@@ -312,8 +312,8 @@ impl MtWriterBuilder {
     }
 
     /// Encode blocks with the dictionary `d`, which the stream names by its ID (chunk 0x22).
-    /// Matches [`WriterBuilder::dict_id`](super::WriterBuilder::dict_id).
-    pub fn dict_id(mut self, d: Dict) -> Self {
+    /// Matches [`WriterBuilder::dict_by_id`](super::WriterBuilder::dict_by_id).
+    pub fn dict_by_id(mut self, d: Dict) -> Self {
         self.dict = Some(StreamDict {
             dict: d,
             by_id: true,

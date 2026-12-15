@@ -350,7 +350,7 @@ impl Cfg {
             };
             if let Some(d) = &self.dict {
                 b = if self.by_id {
-                    b.dict_id(d.clone())
+                    b.dict_by_id(d.clone())
                 } else {
                     b.dict(d.clone())
                 };
@@ -373,7 +373,7 @@ impl Cfg {
         };
         if let Some(d) = &self.dict {
             b = if self.by_id {
-                b.dict_id(d.clone())
+                b.dict_by_id(d.clone())
             } else {
                 b.dict(d.clone())
             };
@@ -713,6 +713,26 @@ fn dict_missing() {
         got == want && calls.load(Ordering::Relaxed) == 1,
         "resolver"
     );
+    // The reader keeps what the resolver gives, so streams that name the same dictionary call it
+    // once.
+    let twice = [&s[..], &s[..]].concat();
+    for concurrent in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut r = ReaderBuilder::new()
+            .dict_resolver(resolver(all.clone(), calls.clone()))
+            .build(&twice[..])
+            .unwrap();
+        let mut got = Vec::new();
+        if concurrent {
+            r.decode_concurrent(&mut got, 3).unwrap();
+        } else {
+            r.read_to_end(&mut got).unwrap();
+        }
+        assert!(
+            got == [&want[..], &want[..]].concat() && calls.load(Ordering::Relaxed) == 1,
+            "resolver once, concurrent {concurrent}"
+        );
+    }
     check_err(
         "resolver none",
         &s,
@@ -1053,7 +1073,7 @@ fn dict_writer_options() {
         assert_eq!(e.err().unwrap().kind(), io::ErrorKind::InvalidInput);
         let e = MtWriterBuilder::new()
             .block_size(bs)
-            .dict_id(d.clone())
+            .dict_by_id(d.clone())
             .build(Vec::new());
         assert_eq!(e.err().unwrap().kind(), io::ErrorKind::InvalidInput);
     }
@@ -1064,7 +1084,7 @@ fn dict_writer_options() {
             let s = if conc == 0 {
                 let b = WriterBuilder::new().block_size(32 << 10);
                 let b = if by_id {
-                    b.dict_id(d.clone())
+                    b.dict_by_id(d.clone())
                 } else {
                     b.dict(d.clone())
                 };
@@ -1077,7 +1097,7 @@ fn dict_writer_options() {
                     .block_size(32 << 10)
                     .concurrency(conc);
                 let b = if by_id {
-                    b.dict_id(d.clone())
+                    b.dict_by_id(d.clone())
                 } else {
                     b.dict(d.clone())
                 };
@@ -1189,7 +1209,7 @@ fn dict_index() {
                 .padding(pad)
                 .append_index();
             let b = if by_id {
-                b.dict_id(d.clone())
+                b.dict_by_id(d.clone())
             } else {
                 b.dict(d.clone())
             };
@@ -1203,7 +1223,7 @@ fn dict_index() {
                 .append_index();
             let b = b.concurrency(conc);
             let b = if by_id {
-                b.dict_id(d.clone())
+                b.dict_by_id(d.clone())
             } else {
                 b.dict(d.clone())
             };
@@ -1310,7 +1330,7 @@ fn write_fuzz_seeds() {
                 .block_size(32 << 10)
                 .level(level.unwrap());
             let b = match d {
-                Some(d) if by_id => b.dict_id(d.clone()),
+                Some(d) if by_id => b.dict_by_id(d.clone()),
                 Some(d) => b.dict(d.clone()),
                 None => b,
             };

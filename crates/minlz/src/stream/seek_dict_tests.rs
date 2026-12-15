@@ -673,7 +673,7 @@ fn seek_dict_alternating() {
                 .concurrency(4)
                 .append_index();
             w = if by_id {
-                w.dict_id(d_ac.clone())
+                w.dict_by_id(d_ac.clone())
             } else {
                 w.dict(d_ac.clone())
             };

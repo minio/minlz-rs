@@ -106,7 +106,7 @@ fn fail(c: &mut Command, want: &str) {
 fn stream(data: &[u8], d: &Dict, by_id: bool) -> Vec<u8> {
     let b = WriterBuilder::new().block_size(64 << 10).append_index();
     let b = if by_id {
-        b.dict_id(d.clone())
+        b.dict_by_id(d.clone())
     } else {
         b.dict(d.clone())
     };

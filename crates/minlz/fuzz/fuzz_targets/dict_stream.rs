@@ -284,7 +284,7 @@ fn round_trip(flags: u8, sel: &[u8; 4], data: &[u8]) {
             None => b.uncompressed(),
         };
         let b = if by_id {
-            b.dict_id(d.clone())
+            b.dict_by_id(d.clone())
         } else {
             b.dict(d.clone())
         };
@@ -303,7 +303,7 @@ fn round_trip(flags: u8, sel: &[u8; 4], data: &[u8]) {
             None => b.uncompressed(),
         };
         let b = if by_id {
-            b.dict_id(d.clone())
+            b.dict_by_id(d.clone())
         } else {
             b.dict(d.clone())
         };

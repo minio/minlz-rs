@@ -99,13 +99,15 @@ fn check_builds(builds: &[DictBuild], levels: &[Level], test: &[&[u8]]) {
         );
         let entries = level != Level::SuperFast;
         assert!(entries || info.phrase_entries.is_none(), "{level:?}");
-        assert!(n > 0 || r.size == r.phrases, "{level:?}");
+        assert!(n > 0 || r.size == r.size_phrases, "{level:?}");
         assert!(
-            r.size <= r.phrases && r.phrases <= r.content && r.content < r.without,
+            r.size <= r.size_phrases
+                && r.size_phrases <= r.size_content
+                && r.size_content < r.size_without,
             "{level:?}: without {}, content {}, phrases {}, size {}",
-            r.without,
-            r.content,
-            r.phrases,
+            r.size_without,
+            r.size_content,
+            r.size_phrases,
             r.size
         );
         let size: usize = test.iter().map(|t| round_trip(&r.dict, t, level)).sum();
@@ -123,8 +125,8 @@ fn same(a: &[DictBuild], b: &[DictBuild]) {
     for (a, b) in a.iter().zip(b) {
         assert_eq!(a.dict.as_bytes(), b.dict.as_bytes(), "{:?}", a.level);
         assert_eq!(
-            (a.without, a.content, a.size),
-            (b.without, b.content, b.size)
+            (a.size_without, a.size_content, a.size),
+            (b.size_without, b.size_content, b.size)
         );
     }
 }
@@ -151,24 +153,24 @@ fn err_text<T>(r: io::Result<T>) -> String {
 fn options() {
     let recs: Vec<Vec<u8>> = (0..60).map(|i| records(9 + i, 150)).collect();
     let stream = recs.concat();
-    let small = DictBuilder::new(&[Level::Fastest]).content_size(256);
+    let small = DictBuilder::new(&[Level::Fastest]).max_content_size(256);
     let max = super::super::MAX_DICT_CONTENT_SIZE;
     let bad = [
-        small.clone().content_size(0),
-        small.clone().content_size(63),
-        small.clone().content_size(max + 1),
-        small.clone().phrases(65536),
-        small.clone().phrase_min_share(-0.1),
-        small.clone().phrase_min_share(1.01),
-        small.clone().phrase_min_share(4e-7),
-        small.clone().phrase_min_share(0.999_999_9e-6),
-        small.clone().phrase_min_share(f64::NAN),
-        small.clone().tables(5),
+        small.clone().max_content_size(0),
+        small.clone().max_content_size(63),
+        small.clone().max_content_size(max + 1),
+        small.clone().max_phrases(65536),
+        small.clone().min_phrase_share(-0.1),
+        small.clone().min_phrase_share(1.01),
+        small.clone().min_phrase_share(4e-7),
+        small.clone().min_phrase_share(0.999_999_9e-6),
+        small.clone().min_phrase_share(f64::NAN),
+        small.clone().max_tables(5),
         small.clone().effort(0),
         small.clone().effort(4),
         small.clone().memory(0),
-        DictBuilder::new(&[]).content_size(256),
-        DictBuilder::new(&[Level::Fastest, Level::Balanced, Level::Fastest]).content_size(256),
+        DictBuilder::new(&[]).max_content_size(256),
+        DictBuilder::new(&[Level::Fastest, Level::Balanced, Level::Fastest]).max_content_size(256),
     ];
     for (i, b) in bad.iter().enumerate() {
         let e = err_text(b.build(&recs));
@@ -177,12 +179,12 @@ fn options() {
         assert!(e.starts_with("minlz: "), "option {i}, stream: {e}");
     }
     for b in [
-        small.clone().content_size(max).phrases(0),
-        small.clone().phrases(65535),
-        small.clone().phrase_min_share(1e-6),
-        small.clone().phrase_min_share(1.0),
-        small.clone().tables(0),
-        small.clone().tables(4),
+        small.clone().max_content_size(max).max_phrases(0),
+        small.clone().max_phrases(65535),
+        small.clone().min_phrase_share(1e-6),
+        small.clone().min_phrase_share(1.0),
+        small.clone().max_tables(0),
+        small.clone().max_tables(4),
         small.clone().effort(1),
         small.clone().memory(1 << 40),
         small.clone().concurrency(1),
@@ -233,7 +235,7 @@ fn options() {
         );
     }
     // The ends of the ranges: 2 samples, one of the most bytes, and a stream of 2 blocks.
-    let none = small.clone().phrases(0);
+    let none = small.clone().max_phrases(0);
     none.build(&[recs[0].clone(), vec![0; MAX_BLOCK_SIZE - 256]])
         .unwrap();
     none.build_stream(&stream, size, size as usize + 255)
@@ -241,7 +243,7 @@ fn options() {
     // 2 samples or blocks of n bytes train on n bytes, and need 8.
     for n in [7, 8] {
         let s = &b"abcdefghabcdefgh"[..2 * n];
-        let b = DictBuilder::new(&[Level::Fastest]).content_size(64);
+        let b = DictBuilder::new(&[Level::Fastest]).max_content_size(64);
         for r in [
             b.build(&[&s[..n], &s[n..]]),
             b.build_stream(s, s.len() as u64, 64 + n),
@@ -254,7 +256,7 @@ fn options() {
     // cost more than it saves, so unlike check_builds, this doesn't require it to gain.
     let samples = record_samples(16, 4 << 10);
     let both = [Level::Fastest, Level::FastestSimd];
-    let b = DictBuilder::new(&both).content_size(64);
+    let b = DictBuilder::new(&both).max_content_size(64);
     for builds in [
         b.build(&samples).unwrap(),
         b.build_stream(&stream, size, 1024).unwrap(),
@@ -279,7 +281,7 @@ fn build_samples() {
     let levels = [Level::Fastest, Level::FastestSimd];
     for effort in [3, 1] {
         let b = DictBuilder::new(&levels)
-            .content_size(1 << 10)
+            .max_content_size(1 << 10)
             .effort(effort);
         let builds = b.clone().concurrency(4).build(&samples).unwrap();
         check_builds(&builds, &levels, &test_of(&refs, u64::MAX));
@@ -292,7 +294,7 @@ fn build_samples() {
     let spread = samples::spread(&refs, memory);
     assert!(spread.len() < refs.len() && samples::bytes(&spread) <= memory);
     let builds = DictBuilder::new(&levels[..1])
-        .content_size(1 << 10)
+        .max_content_size(1 << 10)
         .effort(1)
         .memory(memory)
         .build(&samples)
@@ -334,7 +336,7 @@ fn degenerate_samples() {
         let refs: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
         let test = test_of(&refs, u64::MAX);
         let builds = DictBuilder::new(&levels)
-            .content_size(1 << 10)
+            .max_content_size(1 << 10)
             .build(samples)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         for b in &builds {
@@ -350,11 +352,11 @@ fn degenerate_samples() {
             );
             assert!(info.content_size <= 1 << 10, "{name}, {:?}", b.level);
             assert!(
-                b.size <= b.without,
+                b.size <= b.size_without,
                 "{name}, {:?}: {} bytes, {} without",
                 b.level,
                 b.size,
-                b.without
+                b.size_without
             );
             let size: usize = test.iter().map(|t| round_trip(&b.dict, t, b.level)).sum();
             assert_eq!(size as u64, b.size, "{name}, {:?}", b.level);
@@ -413,7 +415,7 @@ fn build_stream() {
     let mut super_fast: Option<Vec<DictBuild>> = None;
     for effort in [3, 1] {
         let b = DictBuilder::new(&levels)
-            .content_size(content)
+            .max_content_size(content)
             .effort(effort);
         let r = Reader::new(&data);
         let builds = b
@@ -455,7 +457,7 @@ fn build_stream() {
         // builds as effort 1.
         let r = Reader::new(&data);
         let b = DictBuilder::new(&[Level::SuperFast])
-            .content_size(content)
+            .max_content_size(content)
             .effort(effort);
         let builds = b.build_stream(&r, size as u64, block + content).unwrap();
         assert_eq!(r.read.get(), size as u64);
@@ -467,7 +469,7 @@ fn build_stream() {
 
     // Streams shorter than their size fail the build, with UnexpectedEof.
     let b = DictBuilder::new(&levels[..1])
-        .content_size(content)
+        .max_content_size(content)
         .effort(1);
     for short in [&data[..size / 2], &data[..size - 10]] {
         let e = b

@@ -183,9 +183,9 @@ fn any_level_keeps_slots() {
         Level::BalancedSimd,
     ] {
         let b = DictBuilder::new(&[level])
-            .content_size(content)
+            .max_content_size(content)
             .effort(1)
-            .tables(0);
+            .max_tables(0);
         let own = b.clone().build(&samples).unwrap().remove(0);
         let any = b.phrases_any_level(true).build(&samples).unwrap().remove(0);
         let k = keys(level, size, own.dict.content_size()).unwrap();
@@ -202,10 +202,10 @@ fn any_level_keeps_slots() {
                 .collect()
         };
         let lost = held(&own.dict).difference(&held(&any.dict)).count();
-        if lost > 0 || any.phrases > own.phrases {
+        if lost > 0 || any.size_phrases > own.size_phrases {
             fails.push(format!(
                 "{level:?}: {lost} own entries lost their slots, test samples {} -> {} bytes",
-                own.phrases, any.phrases
+                own.size_phrases, any.size_phrases
             ));
         }
     }

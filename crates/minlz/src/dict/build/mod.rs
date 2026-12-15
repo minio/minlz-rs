@@ -73,11 +73,11 @@ pub struct DictBuild {
     /// The dictionary.
     pub dict: Dict,
     /// The size of the test samples compressed without a dictionary.
-    pub without: u64,
+    pub size_without: u64,
     /// The size of the test samples compressed with the content alone.
-    pub content: u64,
+    pub size_content: u64,
     /// The size of the test samples compressed with the content and the phrase book.
-    pub phrases: u64,
+    pub size_phrases: u64,
     /// The size of the test samples compressed with the whole dictionary.
     pub size: u64,
     /// The bytes that the content takes in the dictionary.
@@ -117,7 +117,7 @@ pub struct DictBuild {
 ///     .map(|i| format!(r#"{{"id":{i},"user":"user{}","active":{}}}"#, i * 7 % 13, i % 3 == 0))
 ///     .collect();
 /// let builds = DictBuilder::new(&[Level::Balanced])
-///     .content_size(1 << 10)
+///     .max_content_size(1 << 10)
 ///     .build(&records)
 ///     .unwrap();
 /// let d = &builds[0].dict;
@@ -164,7 +164,7 @@ impl DictBuilder {
     /// Sets the most bytes of content of the dictionaries, from 64 to
     /// [`MAX_DICT_CONTENT_SIZE`](super::MAX_DICT_CONTENT_SIZE). The default is 64 KiB. Blocks of
     /// streams hold the block size minus the content.
-    pub fn content_size(mut self, n: usize) -> Self {
+    pub fn max_content_size(mut self, n: usize) -> Self {
         self.content = n;
         self
     }
@@ -179,10 +179,10 @@ impl DictBuilder {
     /// take the fewest entries within 0.5% of that, as each entry costs them time, and none unless
     /// the entries save at least 3% ([`Level::SuperFastSimd`]), 1.5% ([`Level::Fastest`]), 0.8%
     /// ([`Level::FastestSimd`]) or 0.3% ([`Level::Balanced`] and [`Level::BalancedSimd`]) against
-    /// the content alone. With [`phrase_min_share`](Self::phrase_min_share) or
-    /// [`phrase_max_size`](Self::phrase_max_size), a level keeps the entries that they leave
+    /// the content alone. With [`min_phrase_share`](Self::min_phrase_share) or
+    /// [`max_phrase_book_size`](Self::max_phrase_book_size), a level keeps the entries that they leave
     /// instead of a cut, or none, by the same rules.
-    pub fn phrases(mut self, max: usize) -> Self {
+    pub fn max_phrases(mut self, max: usize) -> Self {
         self.phrases = max;
         self
     }
@@ -191,16 +191,16 @@ impl DictBuilder {
     /// their entry uses: 0.001 leaves out those below 0.1%. Shares below 0.000001 can't be set.
     /// The default, 0, leaves out none. Smaller phrase books suit dictionaries that streams
     /// include. A level keeps no phrase book if the entries left don't save enough, as
-    /// [`phrases`](Self::phrases) says.
-    pub fn phrase_min_share(mut self, share: f64) -> Self {
+    /// [`max_phrases`](Self::max_phrases) says.
+    pub fn min_phrase_share(mut self, share: f64) -> Self {
         self.phrase_share = share;
         self
     }
 
     /// Keeps the entries of phrase books that the training samples use most for their size, that
     /// fit in `n` bytes of the dictionary. The default, 0, sets no limit. A level keeps no phrase
-    /// book if those entries don't save enough, as [`phrases`](Self::phrases) says.
-    pub fn phrase_max_size(mut self, n: usize) -> Self {
+    /// book if those entries don't save enough, as [`max_phrases`](Self::max_phrases) says.
+    pub fn max_phrase_book_size(mut self, n: usize) -> Self {
         self.phrase_size = n;
         self
     }
@@ -224,7 +224,7 @@ impl DictBuilder {
     /// saves decoders building a table for each block. Tables are built for the SIMD levels. Each
     /// stream keeps the tables that leave the test samples the fewest tables to build, of those
     /// that don't make them larger, or none.
-    pub fn tables(mut self, max: usize) -> Self {
+    pub fn max_tables(mut self, max: usize) -> Self {
         self.tables = max;
         self
     }
@@ -279,7 +279,7 @@ impl DictBuilder {
     ///
     /// A quarter of the samples, rounded up, is kept apart to test the dictionaries. They give no
     /// content, phrases or tables, but the builder chooses between options on them, such as how
-    /// many phrases to keep, and [`phrase_min_share`](Self::phrase_min_share) counts phrase uses on
+    /// many phrases to keep, and [`min_phrase_share`](Self::min_phrase_share) counts phrase uses on
     /// them. So their sizes estimate what to expect on other data. A generator with a fixed seed
     /// picks them, so samples in any order test fairly, and the same samples in the same order
     /// give the same dictionaries. Samples should be like the blocks that the dictionaries will
@@ -318,7 +318,7 @@ impl DictBuilder {
     /// `block_size` minus the content size. Writers take block sizes of 4 KiB or more;
     /// dictionaries built for smaller blocks suit blocks of that size that
     /// [`Dict::encode`] encodes. The build cuts the stream as if the content takes the most bytes
-    /// that [`content_size`](Self::content_size) allows. Where the samples hold too little to fill
+    /// that [`max_content_size`](Self::max_content_size) allows. Where the samples hold too little to fill
     /// that, as on repetitive data, the content is smaller, so the writer writes larger blocks than
     /// those the build sampled and tested.
     ///
@@ -534,9 +534,9 @@ impl DictBuilder {
             builds.push(DictBuild {
                 level,
                 dict,
-                without,
-                content: with_content,
-                phrases: phrases.unwrap_or(size),
+                size_without: without,
+                size_content: with_content,
+                size_phrases: phrases.unwrap_or(size),
                 size,
                 stored_content,
                 stored_phrases,

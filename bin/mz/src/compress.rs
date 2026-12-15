@@ -119,7 +119,7 @@ fn compress_stream_st(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::
     }
     if let Some(d) = dict {
         builder = if opts.dict_id {
-            builder.dict_id(d.clone())
+            builder.dict_by_id(d.clone())
         } else {
             builder.dict(d.clone())
         };
@@ -176,7 +176,7 @@ fn compress_stream_mt(
     }
     if let Some(d) = dict {
         builder = if opts.dict_id {
-            builder.dict_id(d.clone())
+            builder.dict_by_id(d.clone())
         } else {
             builder.dict(d.clone())
         };

@@ -316,7 +316,7 @@ fn main() -> std::io::Result<()> {
         .map(|i| format!(r#"{{"id":{i},"user":"user{}","active":{}}}"#, i * 7 % 13, i % 3 == 0))
         .collect();
     let builds = DictBuilder::new(&[Level::Balanced])
-        .content_size(1 << 10)
+        .max_content_size(1 << 10)
         .build(&records)?;
     let d = &builds[0].dict;
 
@@ -334,7 +334,7 @@ fn main() -> std::io::Result<()> {
   blocks.  Blocks don't name their dictionary: decode them with the one
   they were encoded with.
 - **Streams.** `WriterBuilder::dict` includes the dictionary in the
-  stream, so readers need nothing else; `WriterBuilder::dict_id` only
+  stream, so readers need nothing else; `WriterBuilder::dict_by_id` only
   names it by its ID, and readers get it from `ReaderBuilder::dicts` or
   `ReaderBuilder::dict_resolver`.  Blocks hold the block size less the
   content of the dictionary.

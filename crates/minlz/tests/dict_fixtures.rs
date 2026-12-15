@@ -798,7 +798,7 @@ fn go_mz_dict_streams() {
             let go_stored = go_mz(&go, &[&args[..], &["-"]].concat(), data);
             let b = WriterBuilder::new().block_size(256 << 10).uncompressed();
             let b = if by_id {
-                b.dict_id(d.clone())
+                b.dict_by_id(d.clone())
             } else {
                 b.dict(d.clone())
             };
@@ -853,7 +853,7 @@ fn go_mz_dict_streams() {
                     use std::io::Write;
                     let b = WriterBuilder::new().block_size(256 << 10).level(level);
                     let b = if by_id {
-                        b.dict_id(d.clone())
+                        b.dict_by_id(d.clone())
                     } else {
                         b.dict(d.clone())
                     };
@@ -868,7 +868,7 @@ fn go_mz_dict_streams() {
                         .level(level)
                         .concurrency(3);
                     let b = if by_id {
-                        b.dict_id(d.clone())
+                        b.dict_by_id(d.clone())
                     } else {
                         b.dict(d.clone())
                     };

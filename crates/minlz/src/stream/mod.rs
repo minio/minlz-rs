@@ -38,7 +38,7 @@
 //! # Dictionaries
 //!
 //! With a [`Dict`](crate::Dict), [`WriterBuilder::dict`] embeds the dictionary in the stream
-//! (chunk 0x21) and [`WriterBuilder::dict_id`] names it by its ID (chunk 0x22), right after the
+//! (chunk 0x21) and [`WriterBuilder::dict_by_id`] names it by its ID (chunk 0x22), right after the
 //! stream identifier, whose extension byte flags it (`SPEC_DICT.md` 3). Blocks hold the block
 //! size less the content of the dictionary. Readers find embedded dictionaries in the stream, and
 //! those named by ID in [`ReaderBuilder::dicts`] or from [`ReaderBuilder::dict_resolver`]; each

@@ -182,7 +182,7 @@ impl ReaderBuilder {
     }
 
     /// Give the reader dictionaries that streams name by their ID (chunk 0x22, see
-    /// [`WriterBuilder::dict_id`](super::WriterBuilder::dict_id)). Streams that embed their
+    /// [`WriterBuilder::dict_by_id`](super::WriterBuilder::dict_by_id)). Streams that embed their
     /// dictionary (chunk 0x21) don't need them. Adds to the dictionaries of earlier calls.
     /// Equivalent to Go's `ReaderDicts`.
     ///
@@ -199,7 +199,8 @@ impl ReaderBuilder {
     /// Give the reader `f`, which returns the dictionary with an ID that a stream names when
     /// [`dicts`](Self::dicts) doesn't have it, or `None` if it has none, which the reader reports
     /// as [`Error::DictMissing`]. An error from `f`, or a dictionary with another ID, stops the
-    /// reader. Equivalent to Go's `ReaderDictResolver`.
+    /// reader. The reader keeps the dictionaries `f` returns, so `f` is called once for each ID it
+    /// has. Equivalent to Go's `ReaderDictResolver`, which Go calls for each stream and seek.
     pub fn dict_resolver<F>(mut self, f: F) -> Self
     where
         F: Fn(u64) -> io::Result<Option<Dict>> + Send + Sync + 'static,
@@ -1041,15 +1042,20 @@ impl<R: Read> Reader<R> {
     }
 
     /// Returns the application's dictionary with ID `id`, from [`ReaderBuilder::dicts`] or else
-    /// the resolver, or [`Error::DictMissing`]. A 0x22 chunk resolves to no other dictionary, as
-    /// streams are independent (`SPEC_DICT.md` 3.2).
-    pub(super) fn app_dict(&self, id: u64) -> Result<Dict> {
+    /// the resolver, which joins them, or [`Error::DictMissing`]. A 0x22 chunk resolves to no other
+    /// dictionary, as streams are independent (`SPEC_DICT.md` 3.2).
+    pub(super) fn app_dict(&mut self, id: u64) -> Result<Dict> {
         if let Some(d) = self.dicts.iter().find(|d| d.id() == id) {
             return Ok(d.clone());
         }
         let res = self.resolver.as_ref().map(|f| f(id).map_err(app_err));
         match res.transpose()?.flatten() {
-            Some(d) if d.id() == id => Ok(d),
+            Some(d) if d.id() == id => {
+                // A resolver can read and parse a file for each call, and streams of one file
+                // often name the same dictionary.
+                self.dicts.push(d.clone());
+                Ok(d)
+            }
             Some(d) => Err(io::Error::other(format!(
                 "minlz: dictionary resolver gave dictionary {} for {}",
                 IdDisplay(d.id()),

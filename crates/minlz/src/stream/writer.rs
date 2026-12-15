@@ -116,7 +116,7 @@ impl WriterBuilder {
     /// Like [`dict`](Self::dict), but the stream only names the dictionary by its ID (chunk 0x22),
     /// so readers must be given it, see [`ReaderBuilder::dicts`](super::ReaderBuilder::dicts),
     /// also when an earlier stream in the same file embeds it. Equivalent to Go's `WriterDictID`.
-    pub fn dict_id(mut self, d: Dict) -> Self {
+    pub fn dict_by_id(mut self, d: Dict) -> Self {
         self.dict = Some(StreamDict {
             dict: d,
             by_id: true,
