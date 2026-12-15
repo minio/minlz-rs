@@ -22,7 +22,7 @@
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 use crate::Error;
@@ -542,9 +542,6 @@ struct Tabs {
 
 /// The encoder state of a dictionary, built at first use. Go's `dictEnc`.
 pub(crate) struct DictEnc {
-    /// The idle entries each pool keeps, shared with the Ultra snapshots (see
-    /// [`Dict::set_max_idle_tables`]).
-    keep: Arc<AtomicUsize>,
     /// Buffers of the content followed by a block.
     bufs: Mutex<Vec<Vec<u8>>>,
     /// The content tables of setup B, short and long.
@@ -557,7 +554,6 @@ pub(crate) struct DictEnc {
 impl DictEnc {
     pub(crate) fn new() -> DictEnc {
         DictEnc {
-            keep: Arc::new(AtomicUsize::new(default_keep())),
             bufs: Mutex::default(),
             b_tabs: Default::default(),
             tabs: Default::default(),
@@ -575,7 +571,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// once, so encodes on every core reuse their tables. Go's garbage collector empties idle pools;
 /// Rust has none, so a pool keeps what it holds until the dictionary is dropped or its limit is
 /// lowered.
-fn default_keep() -> usize {
+pub(super) fn default_keep() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
@@ -637,10 +633,13 @@ impl Dict {
     /// copy makes one from the dictionary's master tables, which costs about as much as copying
     /// them. A lower limit bounds the memory a dictionary keeps after a burst of concurrent
     /// encodes, at the cost of those copies. Lowering it frees the copies above it at once. It
-    /// applies to every clone of the dictionary.
+    /// applies to every clone of the dictionary, and builds nothing for a dictionary that has not
+    /// encoded yet.
     pub fn set_max_idle_tables(&self, n: usize) {
-        let enc = self.encoder();
-        enc.keep.store(n, Relaxed);
+        self.inner.keep.store(n, Relaxed);
+        let Some(enc) = self.inner.enc.get() else {
+            return;
+        };
         pool_trim(&enc.bufs, n);
         for t in &enc.tabs {
             pool_trim(&t.work, n);
@@ -654,7 +653,7 @@ impl Dict {
     /// Returns a buffer from the pool of the dictionary with the content followed by src.
     fn block_buf(&self, src: &[u8]) -> BlockBuf<'_> {
         let enc = self.encoder();
-        let (pool, keep) = (&enc.bufs, &*enc.keep);
+        let (pool, keep) = (&enc.bufs, &*self.inner.keep);
         let content = self.content().bytes();
         let need = content.len() + src.len();
         // The content is copied once per buffer.
@@ -722,7 +721,7 @@ impl Dict {
                 w.load(self.dict_master(c));
             }
         }
-        pool_put(pool, w, &self.encoder().keep);
+        pool_put(pool, w, &self.inner.keep);
         r
     }
 
@@ -777,9 +776,8 @@ impl Dict {
             return (None, false);
         }
         let bits = block::ultra_hash_bits(buf.len());
-        let s = self.encoder().ultra[bits as usize].get_or_init(|| {
-            UltraSnap::new(self.content().bytes(), bits, self.encoder().keep.clone())
-        });
+        let s = self.encoder().ultra[bits as usize]
+            .get_or_init(|| UltraSnap::new(self.content().bytes(), bits, self.inner.keep.clone()));
         (Some(s), setup == Setup::F && n <= 1 << bits >> 6)
     }
 }

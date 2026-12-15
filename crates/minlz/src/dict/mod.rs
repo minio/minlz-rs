@@ -25,7 +25,7 @@
 //! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::block::format::{get_uvarint, put_uvarint};
@@ -113,6 +113,9 @@ struct Inner {
     phrases: Option<Phrases>,
     /// The tables and buffers of the encoders, built at first use.
     enc: OnceLock<Box<encode::DictEnc>>,
+    /// The idle entries each pool of `enc` keeps, shared with the Ultra snapshots (see
+    /// [`Dict::set_max_idle_tables`]). Outside `enc`, so setting it builds no encoder state.
+    keep: Arc<AtomicUsize>,
 }
 
 /// Decoded bytes followed by [`PAD`] zero bytes.
@@ -555,6 +558,7 @@ fn parse(stored: Box<[u8]>) -> Result<Dict, Error> {
         phrases,
         stored,
         enc: OnceLock::new(),
+        keep: Arc::new(AtomicUsize::new(encode::default_keep())),
     };
     Ok(Dict { inner: Arc::new(d) })
 }

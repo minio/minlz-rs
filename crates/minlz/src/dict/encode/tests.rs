@@ -347,6 +347,14 @@ fn small_blocks() {
     }
 }
 
+/// A limit set before the first encode builds no encoder state.
+#[test]
+fn limit_before_encoding() {
+    let d = new_dict(&records(1, 4 << 10), Some(100));
+    d.set_max_idle_tables(0);
+    assert!(d.inner.enc.get().is_none());
+}
+
 /// TestDictEncodeConcurrent: threads that share a dictionary encode as one does.
 #[test]
 #[cfg_attr(miri, ignore = "threads")]
@@ -382,7 +390,7 @@ fn encode_concurrent() {
         }
         n
     };
-    assert!(held(&d) <= d.encoder().keep.load(Relaxed));
+    assert!(held(&d) <= d.inner.keep.load(Relaxed));
     let c = d.clone();
     for keep in [1, 0] {
         c.set_max_idle_tables(keep);
