@@ -1105,7 +1105,8 @@ fn listed_stream_past_end() {
         assert_eq!(ix.streams().len(), 2);
         let ix = Arc::new(ix);
         let cut = &file[..sa.len()];
-        for off in [0, 1000] {
+        // At entries: decode_concurrent refuses a reader in a decoded block.
+        for off in [0, ix.offsets()[1].uncompressed] {
             let r = || {
                 ReaderBuilder::new()
                     .build_at(Cursor::new(cut), ix.clone(), off)
