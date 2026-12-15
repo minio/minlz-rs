@@ -84,6 +84,7 @@ impl Dicts {
             .map(|s| load(Path::new(s)))
             .collect::<io::Result<_>>()?;
         if let Some(d) = &opts.dict_dir
+            && !d.as_os_str().is_empty()
             && !d.is_dir()
         {
             return Err(io::Error::other(format!(

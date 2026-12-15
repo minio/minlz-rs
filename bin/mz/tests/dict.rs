@@ -528,9 +528,26 @@ fn dict_refusals() {
         ),
         (&["c", "--dict", "x", "x"], "dictionary x: minlz: "),
         (&["c", "--dict", "nofile", "x"], "dictionary nofile: "),
+        // Go's mz has no -dict.dir to compress and no -dict.id to decompress.
+        (&["c", "--dict.dir", ".", "x"], "--dict.dir: "),
+        (
+            &["d", "--dict", "d.mzd", "--dict.id", "s.mz"],
+            "--dict.id: ",
+        ),
+        (
+            &["c", "--dict", "", "--dict.id", "x"],
+            "--dict.id: requires --dict",
+        ),
     ] {
         fail(&mut mz(&dir, args), want);
     }
+    // Empty values are none, as in Go.
+    let s = ok(&mut mz(&dir, &["c", "--dict", "", "-c", "x"]));
+    let mut got = Vec::new();
+    Reader::new(&s[..]).read_to_end(&mut got).unwrap();
+    assert!(got == data, "--dict \"\"");
+    let args = ["cat", "--dict", "d.mzd", "--dict.dir", "", "s.mz"];
+    assert!(ok(&mut mz(&dir, &args)) == data, "--dict.dir \"\"");
 }
 
 /// Go's mz (`MINLZ_GO_CMD`) decodes what Rust's writes with a dictionary, embedded or named,
