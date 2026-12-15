@@ -775,7 +775,8 @@ impl<'a> EntLoop<'a> {
     unsafe fn copy<const FLAT: bool, const RELOC: bool>(&mut self, ml: usize) -> bool {
         // SAFETY: the source is at position 0 or later, in the content with its padding or in
         // dst, and its 32 bytes end at most at dp + 32; the operation's stores are before end.
-        // A raised offset is at most 32, and FLAT operations start at 32 or later.
+        // A raised offset is at most 32, and FLAT operations start at 32 or later. A source
+        // before the output is only an address, which reloc maps into the content.
         unsafe {
             // The source, after raising and clamping. Its offset is LAST unless it was raised
             // or clamped, and the cold paths take it again from the source, as Go does, so it
@@ -785,13 +786,13 @@ impl<'a> EntLoop<'a> {
                 // raise: to min(ml, 32), which d covers; an escape keeps a LAST from 32 on.
                 cold();
                 let d = self.dp.addr() - self.dst.addr();
-                (src, clamped) = (self.dp.sub(self.last.max(ml.min(32)).min(d)), true);
+                (src, clamped) = (self.dp.wrapping_sub(self.last.max(ml.min(32)).min(d)), true);
             } else if self.clamp() {
                 // clamp
                 cold();
                 (src, clamped) = (self.dst, true);
             } else {
-                (src, clamped) = (self.dp.sub(self.last), false);
+                (src, clamped) = (self.dp.wrapping_sub(self.last), false);
             }
             let (mut a, mut x) = (src, usize::MAX);
             if RELOC {
