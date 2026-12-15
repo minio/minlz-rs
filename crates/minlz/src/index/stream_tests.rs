@@ -88,7 +88,6 @@ fn end_chunk(mut b: Vec<u8>) -> Vec<u8> {
 fn index41(csize: i64, ss: &[Raw], cs: &[u64]) -> Vec<u8> {
     let mut ix = Index {
         est_block_uncomp: 1 << 20,
-        list_streams: true,
         ..Index::default()
     };
     for (k, &c) in cs.iter().enumerate() {
@@ -100,7 +99,11 @@ fn index41(csize: i64, ss: &[Raw], cs: &[u64]) -> Vec<u8> {
     let mut b = Vec::new();
     ix.append_to(&mut b, Some((cs.len() as u64) << 20), wire_to_opt(csize))
         .unwrap();
-    end_chunk(with_list(&b, &stream_list(ss)))
+    // A 0x41 chunk without streams has no entries, so the 0x40 chunk takes its header.
+    b[0] = CHUNK_TYPE_INDEX_DICT;
+    b[4..][..INDEX_DICT_HEADER.len()].copy_from_slice(INDEX_DICT_HEADER);
+    let end = b.len() - 4 - INDEX_TRAILER.len();
+    end_chunk([&b[..end], &stream_list(ss)].concat())
 }
 
 fn hex(s: &str) -> Vec<u8> {
