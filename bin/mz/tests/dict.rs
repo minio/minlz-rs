@@ -278,6 +278,15 @@ fn dict_missing_and_found() {
             fs::remove_file(f).unwrap();
         }
     }
+    // Only regular files are dictionaries: another file by the name, such as a directory, or a
+    // FIFO, whose opening would block, is skipped.
+    fs::create_dir(dir.join("in").join(&file)).unwrap();
+    fs::write(dir.join("dicts").join(&file), d.as_bytes()).unwrap();
+    let got = ok(&mut mz(&dir, &["cat", "--dict.dir", "dicts", "in/s.mz"]));
+    assert!(got == data, "skipping a directory");
+    fs::remove_dir(dir.join("in").join(&file)).unwrap();
+    fs::remove_file(dir.join("dicts").join(&file)).unwrap();
+
     // An absolute input path, and a relative one in the current directory.
     fs::write(dir.join("in").join(&file), d.as_bytes()).unwrap();
     let abs = dir.join("in/s.mz");
