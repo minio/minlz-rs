@@ -570,10 +570,15 @@ impl<R: Read + Seek> ReadSeeker<R> {
         };
 
         // Inside the current block, or at its end where the source already is. Before the reader
-        // has read from the source, the source may be anywhere.
+        // has read from the source, the source may be anywhere: with `ignore_stream_id` it has
+        // `header_read` from the start, so it also needs a decoded block.
         let block_start = self.reader.block_start;
         let block_end = block_start + self.reader.decoded.len() as u64;
-        if in_block && self.reader.header_read && (block_start..=block_end).contains(&abs_off) {
+        if in_block
+            && self.reader.header_read
+            && !self.reader.decoded.is_empty()
+            && (block_start..=block_end).contains(&abs_off)
+        {
             self.reader.decoded_pos = (abs_off - block_start) as usize;
             return Ok(abs_off);
         }
