@@ -328,7 +328,7 @@ enum Kind {
 
 /// The hash tables of an encoder size class. Go's `dictClass`.
 struct Class {
-    /// The bits and the hashed bytes of each table. A class with one table has bits 0 in tabs[1].
+    /// The bits and the hashed bytes of each table. A class with one table has bits 0 in `tabs[1]`.
     tabs: [(u8, u8); 2],
     kind: Kind,
     /// The largest block whose slots setup F restores one by one. Larger blocks copy the masters.
