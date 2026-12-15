@@ -1239,9 +1239,10 @@ fn read_full_or_eof<R: Read>(
     Ok(ReadOutcome::Ok)
 }
 
-/// Returns `e`, the error of a resolver or a chunk callback, with another kind if it is
-/// `Interrupted`, as Go passes on a resolver's `io.EOF` as `io.ErrUnexpectedEOF`: the reader keeps
-/// the error for later calls, and callers such as `read_to_end` retry `Interrupted` forever.
+/// Returns `e`, the error of a resolver, a chunk callback or a seek back that stops the reader,
+/// with another kind if it is `Interrupted`, as Go passes on a resolver's `io.EOF` as
+/// `io.ErrUnexpectedEOF`: the reader keeps the error for later calls, and callers such as
+/// `read_to_end` retry `Interrupted` forever.
 pub(super) fn app_err(e: io::Error) -> io::Error {
     match e.kind() {
         io::ErrorKind::Interrupted => io::Error::other(e),

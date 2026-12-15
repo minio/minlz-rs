@@ -35,7 +35,7 @@ use super::format::{
     CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_STREAM_IDENTIFIER,
     MAGIC_BODY, read_chunk_len,
 };
-use super::reader::clone_io_err;
+use super::reader::{app_err, clone_io_err};
 use super::{Reader, ReaderBuilder};
 
 /// Header expected at offset 4 of a fully-framed `0x40` / `0x99` index
@@ -336,6 +336,7 @@ impl<R: Read + Seek> Reader<R> {
                 _ => e,
             });
         if let Err(e) = self.r.seek(SeekFrom::Start(pos)) {
+            let e = app_err(e);
             self.err = Some(clone_io_err(&e));
             return res.and(Err(e));
         }
