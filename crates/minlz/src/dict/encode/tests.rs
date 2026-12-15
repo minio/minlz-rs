@@ -56,6 +56,20 @@ const ALL_LEVELS: [Level; 13] = {
     l
 };
 
+/// The levels of the tests that also run under Miri, which leaves out the large tables of the
+/// Smallest and Ultra levels.
+fn test_levels() -> &'static [Level] {
+    const MIRI: [Level; 6] = [
+        Level::SuperFast,
+        Level::Fastest,
+        Level::Balanced,
+        Level::SuperFastSimd,
+        Level::FastestSimd,
+        Level::BalancedSimd,
+    ];
+    if cfg!(miri) { &MIRI } else { &ALL_LEVELS }
+}
+
 fn is_ultra(level: Level) -> bool {
     level == Level::Ultra || level == Level::UltraSimd
 }
@@ -408,23 +422,27 @@ fn encode_concurrent() {
 /// Threads encode as one does while another changes the limit of idle tables, which the pools
 /// keep to once it stays put.
 #[test]
-#[cfg_attr(miri, ignore = "threads")]
 fn encode_while_limit_changes() {
-    let d = new_dict(&records(1, 32 << 10), Some(1000));
-    let recs = records(2, 8 << 10);
+    let (levels, miri) = (test_levels(), cfg!(miri));
+    let (threads, rounds) = if miri { (2, 1) } else { (8, 10) };
+    let d = new_dict(
+        &records(1, if miri { 4 << 10 } else { 32 << 10 }),
+        Some(1000),
+    );
+    let recs = records(2, if miri { 1 << 10 } else { 8 << 10 });
     let srcs = [&recs[..100], &recs[100..]];
-    let want: Vec<Vec<u8>> = ALL_LEVELS
+    let want: Vec<Vec<u8>> = levels
         .iter()
         .flat_map(|&l| srcs.iter().map(move |s| (l, s)))
         .map(|(l, s)| encode(&d, s, l))
         .collect();
     let done = AtomicUsize::new(0);
     std::thread::scope(|sc| {
-        for _ in 0..8 {
+        for _ in 0..threads {
             sc.spawn(|| {
-                for _ in 0..10 {
+                for _ in 0..rounds {
                     for (i, w) in want.iter().enumerate() {
-                        let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+                        let (l, s) = (levels[i / srcs.len()], srcs[i % srcs.len()]);
                         assert!(encode(&d, s, l) == *w, "{l:?}, block {}", i % srcs.len());
                     }
                 }
@@ -434,7 +452,7 @@ fn encode_while_limit_changes() {
         let (c, done) = (d.clone(), &done);
         sc.spawn(move || {
             for keep in [0, 4].into_iter().cycle() {
-                if done.load(Relaxed) == 8 {
+                if done.load(Relaxed) == threads {
                     break;
                 }
                 c.set_max_idle_tables(keep);
@@ -445,7 +463,7 @@ fn encode_while_limit_changes() {
     d.set_max_idle_tables(1);
     assert!(held(&d) <= 1);
     for (i, w) in want.iter().enumerate() {
-        let (l, s) = (ALL_LEVELS[i / srcs.len()], srcs[i % srcs.len()]);
+        let (l, s) = (levels[i / srcs.len()], srcs[i % srcs.len()]);
         assert!(encode(&d, s, l) == *w, "after: {l:?}");
     }
     assert!(held(&d) <= 1, "after encoding");
@@ -453,13 +471,12 @@ fn encode_while_limit_changes() {
 
 /// A limit set before the first encode builds no encoder state, and the pools keep to it.
 #[test]
-#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
 fn limit_before_encoding() {
     let d = new_dict(&records(1, 4 << 10), Some(100));
     d.set_max_idle_tables(0);
     assert!(d.inner.enc.get().is_none());
     let src = records(2, 1000);
-    for level in ALL_LEVELS {
+    for &level in test_levels() {
         encode(&d, &src, level);
     }
     assert_eq!(held(&d), 0);
@@ -467,23 +484,27 @@ fn limit_before_encoding() {
 
 /// Contents shorter than the hashes of the encoders, which read 8 bytes at a position, and than
 /// the last positions that setups insert, with and without a phrase book, at every level and
-/// setup; blocks of over 64 KiB only with optimizations.
+/// setup; blocks of over 64 KiB only with optimizations, and fewer under Miri.
 #[test]
-#[cfg_attr(miri, ignore = "the tables of Smallest and Ultra")]
 fn small_contents() {
-    let recs = records(1, 70000 + 9);
+    let (contents, sizes): (Vec<usize>, &[usize]) = if cfg!(miri) {
+        (vec![0, 1, 7, 8], &[17, 65])
+    } else {
+        ((0..=9).collect(), &[16, 17, 65, 1000, 70000])
+    };
+    let recs = records(1, sizes[sizes.len() - 1] + 9);
     let ents = record_entries();
-    for cl in 0..=9 {
+    for cl in contents {
         let content = &recs[..cl];
         for d in [new_dict(content, None), phrase_dict(content, None, &ents)] {
             let rd = ref_dict(&d);
             // Blocks of over 64 KiB take tables of 32 bit entries.
-            for n in [16, 17, 65, 1000, 70000] {
+            for &n in sizes {
                 if SLOW && n > 64 << 10 {
                     continue;
                 }
                 let src = &recs[cl..cl + n];
-                for level in ALL_LEVELS {
+                for &level in test_levels() {
                     let setups = if is_ultra(level) {
                         &SETUPS[..4]
                     } else {
