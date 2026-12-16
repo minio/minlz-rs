@@ -154,52 +154,78 @@ impl<'a> PhraseBuilder<'a> {
     }
 
     /// Returns the candidates that the training blocks use at level with content, most used first,
-    /// and their uses, or none if the options or the level want no phrase book (Go `start`, but
-    /// for the sizes of the test blocks).
-    pub(super) fn book(&self, content: &[u8], level: Level) -> io::Result<Book<'_>> {
+    /// and their uses, or none if the options or the level want no phrase book. With any_level, at
+    /// a level with phrase tables, it also returns the candidates that Smallest uses, most used
+    /// first, for [`PhraseBuilder::finish`] (Go `start`, but for the sizes of the test blocks).
+    pub(super) fn book(&self, content: &[u8], level: Level) -> io::Result<(Book<'_>, Vec<&[u8]>)> {
         if self.entries == 0 || !uses_entries(level)? {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Default::default());
         }
         let cands = self.candidates()?;
         let refs: Vec<&[u8]> = cands.iter().map(|c| &c[..]).collect();
-        let (ents, uses) = self.refine_level(content, &refs, level)?;
+        let book = self.refine_level(content, &refs, level)?;
         if !self.any_level || keys(level, self.block, content.len()).is_none() {
-            return Ok((ents, uses));
+            return Ok((book, Vec::new()));
         }
-        // The entries that Smallest uses follow, unused at level.
         let all = self.uses(&self.train, Level::Smallest, content, &refs)?;
-        let have: HashSet<&[u8]> = ents.iter().copied().collect();
-        let (mut ents, mut uses) = (ents, uses);
-        for e in by_uses(&refs, &all).0 {
-            if !have.contains(e) {
-                ents.push(e);
-                uses.push(0);
-            }
-        }
-        Ok((ents, uses))
+        Ok((book, by_uses(&refs, &all).0))
     }
 
     /// Returns a dictionary of content with a phrase book of the entries of ents, ordered by their
     /// uses, that the options keep (see [`PhraseBuilder::trim`]), or of content alone if none is
-    /// kept. Its content and phrase book are each stored in the smallest block of several
-    /// (`SPEC_DICT.md` 1.6), so unlike [`Dict::from_content`], the same content can get another
-    /// ID. It returns the dictionary and the bytes that the content and the phrase book take in
-    /// it. content_size is the size of the test blocks with the content alone (Go `finish`).
+    /// kept. The entries of others that those leave out follow, in order, as many as the limits on
+    /// entries and size allow. Its content and phrase book are each stored in the smallest block
+    /// of several (`SPEC_DICT.md` 1.6), so unlike [`Dict::from_content`], the same content can get
+    /// another ID. It returns the dictionary and the bytes that the content and the phrase book
+    /// take in it. content_size is the size of the test blocks with the content alone (Go
+    /// `finish`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &self,
         content: &[u8],
         ents: &[&[u8]],
         uses: &[u64],
+        others: &[&[u8]],
         level: Level,
         scale: u64,
         content_size: u64,
     ) -> io::Result<(Dict, usize, usize)> {
-        let ents = if ents.is_empty() {
+        let mut ents = if ents.is_empty() {
             Vec::new()
         } else {
             self.trim(content, ents, uses, level, content_size, scale)?
         };
-        let book = (!ents.is_empty()).then(|| section(&layout(&ents, level), store_smallest));
+        let own = ents.len();
+        if !others.is_empty() {
+            let have: HashSet<&[u8]> = ents.iter().copied().collect();
+            for &e in others {
+                if ents.len() == self.entries {
+                    break;
+                }
+                if !have.contains(e) {
+                    ents.push(e);
+                }
+            }
+            if self.size > 0 {
+                // trim kept the level's entries within the size. The others are added by
+                // bisection, as by_size does, probing as Go's sort.Search does.
+                let over = |m: usize| {
+                    section(&layout(&ents[..own + m + 1], level, own), store_small).len()
+                        > self.size
+                };
+                let (mut lo, mut hi) = (0, ents.len() - own);
+                while lo < hi {
+                    let m = (lo + hi) / 2;
+                    if over(m) {
+                        hi = m;
+                    } else {
+                        lo = m + 1;
+                    }
+                }
+                ents.truncate(own + lo);
+            }
+        }
+        let book = (!ents.is_empty()).then(|| section(&layout(&ents, level, own), store_smallest));
         let stored = store_smallest(content);
         let d = super::super::parse(assemble(&stored, book.as_deref()).into())?;
         Ok((d, stored.len(), book.map_or(0, |b| b.len())))
@@ -409,18 +435,11 @@ impl<'a> PhraseBuilder<'a> {
                 if k == ks[ks.len() - 1] {
                     continue;
                 }
-                let d = temp(content, &layout(&ents[..k], level))?;
+                let d = temp(content, &layout(&ents[..k], level, k))?;
                 sizes.push(encode_all(self.workers, self.test, level, Some(&d))?);
                 ks.push(k);
             }
-            let i = choice(&sizes, level);
-            if self.any_level
-                && let Some(t) = uses.iter().position(|&u| u == 0)
-            {
-                // The entries without uses at level are for the other levels.
-                return Ok([&ents[..ks[i]], &ents[t..]].concat());
-            }
-            ents.truncate(ks[i]);
+            ents.truncate(ks[choice(&sizes, level)]);
             return Ok(ents);
         }
         if self.share > 0 {
@@ -431,25 +450,19 @@ impl<'a> PhraseBuilder<'a> {
         if self.size > 0 {
             // Stored by store_smallest, the phrase book is no larger than stored by store_small.
             let keep = by_size(&ents, &uses, self.size, |ents| {
-                section(&layout(ents, level), store_small).len()
+                section(&layout(ents, level, ents.len()), store_small).len()
             });
-            (ents, uses) = (pick(&ents, &keep), pick(&uses, &keep));
+            ents = pick(&ents, &keep);
         }
         // As by default, the content alone stays a choice: the entries must save the minimum gain
-        // of the level against it. With any_level, the entries without uses at level, which are
-        // for the other levels, stay either way.
-        let t = if self.any_level {
-            uses.iter().position(|&u| u == 0).unwrap_or(ents.len())
-        } else {
-            ents.len()
-        };
-        if t == 0 {
+        // of the level against it.
+        if ents.is_empty() {
             return Ok(ents);
         }
-        let d = temp(content, &layout(&ents[..t], level))?;
+        let d = temp(content, &layout(&ents, level, ents.len()))?;
         let size = encode_all(self.workers, self.test, level, Some(&d))?;
         if choice(&[content_size, size], level) == 0 {
-            return Ok(ents.split_off(t));
+            return Ok(Vec::new());
         }
         Ok(ents)
     }
@@ -638,16 +651,6 @@ pub(super) fn by_uses<'e>(ents: &[&'e [u8]], uses: &[u64]) -> Book<'e> {
     (pick(ents, &idx), pick(uses, &idx))
 }
 
-/// [`by_uses`], followed by the entries without uses in their order (Go `entriesByUsesKeep`).
-pub(super) fn by_uses_keep<'e>(ents: &[&'e [u8]], uses: &[u64]) -> Book<'e> {
-    let (mut out, mut ou) = by_uses(ents, uses);
-    for (e, _) in ents.iter().zip(uses).filter(|(_, u)| **u == 0) {
-        out.push(e);
-        ou.push(0);
-    }
-    (out, ou)
-}
-
 /// Returns the index in sizes, the sizes of the test blocks with the content alone and then with
 /// more entries each, that the default keeps at level: none unless the least size saves the
 /// minimum gain of the level against the content alone, and otherwise the fewest entries within
@@ -743,12 +746,18 @@ fn by_size(
 
 /// Returns ents with the entries of each cost class sorted by bytes. The blocks of level pay the
 /// same for each number of a class, so this changes no block of Smallest and Ultra, and sorted
-/// entries store smaller (Go `phraseLayout`).
-pub(super) fn layout<'e>(ents: &[&'e [u8]], level: Level) -> Vec<&'e [u8]> {
+/// entries store smaller. The first own entries, those of level, are sorted apart from the others,
+/// which stay after them: a slot of a phrase table holds the entry with the lowest number, so the
+/// others only take the slots that own leave ([`DictBuilder::phrases_any_level`]) (Go
+/// `phraseLayout`).
+pub(super) fn layout<'e>(ents: &[&'e [u8]], level: Level, own: usize) -> Vec<&'e [u8]> {
     let mut out = ents.to_vec();
     let mut lo = 0;
     while lo < out.len() {
-        let hi = class_end(lo, level.is_simd()).min(out.len());
+        let mut hi = class_end(lo, level.is_simd()).min(out.len());
+        if lo < own {
+            hi = hi.min(own);
+        }
         out[lo..hi].sort_unstable();
         lo = hi;
     }

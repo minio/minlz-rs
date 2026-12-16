@@ -209,9 +209,11 @@ impl DictBuilder {
     /// [`Level::Balanced`] and their SIMD levels find fewer than [`Level::Smallest`] and
     /// [`Level::Ultra`]: none shorter than 6 bytes, 8 at [`Level::SuperFastSimd`], and one of those
     /// that start alike. With `on`, their phrase books also hold the entries that
-    /// [`Level::Smallest`] uses, which makes them larger. Those can take the places of some of the
-    /// level's own entries in its phrase tables, so its blocks can get a little larger. The phrase
-    /// limits apply to all entries.
+    /// [`Level::Smallest`] uses, after their own, which makes them larger. A level keeps its own
+    /// entries as without the option, [`min_phrase_share`](Self::min_phrase_share) included, and
+    /// the entries of [`Level::Smallest`] that it doesn't keep follow, as many as
+    /// [`max_phrases`](Self::max_phrases) and
+    /// [`max_phrase_book_size`](Self::max_phrase_book_size) allow.
     pub fn phrases_any_level(mut self, on: bool) -> Self {
         self.phrases_any = on;
         self
@@ -453,16 +455,18 @@ impl DictBuilder {
             .max()
             .unwrap_or(0);
         let pb = phrases::PhraseBuilder::new(self, workers, train, test, block);
-        let (mut sizes, mut books, mut uses) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut sizes, mut books, mut uses, mut others) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (&level, (content, _)) in self.levels.iter().zip(&contents) {
             let d = Dict::from_content(content, None)?;
             sizes.push((
                 encode_all(workers, test, level, None)?,
                 encode_all(workers, test, level, Some(&d))?,
             ));
-            let (b, u) = pb.book(content, level)?;
+            let ((b, u), o) = pb.book(content, level)?;
             books.push(b);
             uses.push(u);
+            others.push(o);
         }
         // How many times more bytes pass 2 counted than the phrase books were refined on.
         let mut scale = 1;
@@ -474,11 +478,7 @@ impl DictBuilder {
             let (counts, n) = self.count(workers, &blocks, &contents, &books)?;
             scale = (n / samples::bytes(&pb.train).max(1)).max(1);
             for ((b, u), c) in books.iter_mut().zip(&mut uses).zip(&counts) {
-                (*b, *u) = if self.phrases_any {
-                    phrases::by_uses_keep(b, &c.uses)
-                } else {
-                    phrases::by_uses(b, &c.uses)
-                };
+                (*b, *u) = phrases::by_uses(b, &c.uses);
             }
             let train_lens = &lens[..train.len()];
             let train_data = &data[..train_bytes as usize];
@@ -497,8 +497,15 @@ impl DictBuilder {
         for (i, &level) in self.levels.iter().enumerate() {
             let (without, with_content) = sizes[i];
             let content = &contents[i].0;
-            let (mut dict, stored_content, stored_phrases) =
-                pb.finish(content, &books[i], &uses[i], level, scale, with_content)?;
+            let (mut dict, stored_content, stored_phrases) = pb.finish(
+                content,
+                &books[i],
+                &uses[i],
+                &others[i],
+                level,
+                scale,
+                with_content,
+            )?;
             let (mut phrases, mut stored_tables) = (None, 0);
             if self.tables > 0 && level.is_simd() {
                 // The tables come last, as they fit the blocks that the content and the phrase

@@ -112,7 +112,7 @@ fn classes() {
         .collect();
     let ents: Vec<&[u8]> = ents.iter().map(|e| &e[..]).collect();
     for level in [Level::Smallest, Level::SmallestSimd] {
-        let out = layout(&ents, level);
+        let out = layout(&ents, level, ents.len());
         let mut lo = 0;
         while lo < out.len() {
             let hi = class_end(lo, level.is_simd()).min(out.len());
@@ -163,51 +163,60 @@ fn choices() {
     assert_eq!(choice(&[100000, 98400, 98300], Level::Fastest), 1);
 }
 
-/// With `phrases_any_level`, the entries of Smallest should follow the level's own, so no own entry
-/// loses its phrase table slot, and the test samples get no larger. `finish` lays out own entries
-/// and Smallest's together, sorted by bytes within each cost class, so Smallest's take slots from
-/// the level's own at Fastest and Balanced. Go's builder does the same, and this builder must
-/// build Go's dictionaries. At effort 1, the level keeps the same own entries either way.
+/// With `phrases_any_level`, a level keeps the phrase book that it builds without it, with a share
+/// and a size limit too, and more entries follow. The level's entries keep their numbers, which
+/// give them the slots of the phrase tables that trim measured, so the test samples get no larger
+/// (minio/minlz#144). Go `TestDictBuildPhrasesAnyLevel`, on the samples of #144.
 #[test]
-#[ignore = "fails as in Go: Smallest's entries take slots of the level's own"]
-fn any_level_keeps_slots() {
-    let (size, content) = (4 << 10, 16 << 10);
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn any_level() {
     let samples: Vec<Vec<u8>> = (0..256)
-        .map(|i| super::super::tests::records(100 + i, size))
+        .map(|i| super::super::tests::records(100 + i, 4 << 10))
         .collect();
-    let mut fails = Vec::new();
-    for level in [
-        Level::Fastest,
-        Level::Balanced,
-        Level::FastestSimd,
-        Level::BalancedSimd,
-    ] {
+    let entries = |d: &Dict| -> Vec<Vec<u8>> {
+        d.phrases().map_or_else(Vec::new, |p| {
+            (0..p.count()).map(|i| p.entry(i as u16).to_vec()).collect()
+        })
+    };
+    // The size that the limit applies to. The entries are laid out already.
+    let small =
+        |e: &[Vec<u8>]| section(&e.iter().map(|e| &e[..]).collect::<Vec<_>>(), store_small).len();
+    for level in [Level::Balanced, Level::BalancedSimd] {
         let b = DictBuilder::new(&[level])
-            .max_content_size(content)
+            .max_content_size(16 << 10)
             .effort(1)
             .max_tables(0);
-        let own = b.clone().build(&samples).unwrap().remove(0);
-        let any = b.phrases_any_level(true).build(&samples).unwrap().remove(0);
-        let k = keys(level, size, own.dict.content_size()).unwrap();
-        // The entries that hold a slot of the level's phrase tables.
-        let held = |d: &Dict| -> HashSet<Vec<u8>> {
-            let p = d.phrases().unwrap();
-            let mut tabs = vec![p.key_tab(k.hash, k.bits)];
-            if k.short > 0 {
-                tabs.push(p.key_tab(4, k.short));
-            }
-            tabs.iter()
-                .flat_map(|t| t.t.iter().filter(|&&v| v != 0))
-                .map(|&v| p.entry((0xffff - (v >> 48)) as u16).to_vec())
-                .collect()
-        };
-        let lost = held(&own.dict).difference(&held(&any.dict)).count();
-        if lost > 0 || any.size_phrases > own.size_phrases {
-            fails.push(format!(
-                "{level:?}: {lost} own entries lost their slots, test samples {} -> {} bytes",
-                own.size_phrases, any.size_phrases
-            ));
+        let build = |b: DictBuilder| b.build(&samples).unwrap().remove(0);
+        // The size limit leaves room for some of the others.
+        let limit = small(&entries(
+            &build(b.clone().max_phrase_book_size(1 << 20)).dict,
+        )) + 300;
+        for (name, b) in [
+            ("default", b.clone()),
+            ("share", b.clone().min_phrase_share(0.002)),
+            ("size", b.clone().max_phrase_book_size(limit)),
+        ] {
+            let own = build(b.clone());
+            let any = build(b.phrases_any_level(true));
+            let (o, a) = (entries(&own.dict), entries(&any.dict));
+            let at = format!(
+                "{name}, {level:?}: {} entries, with the others {}",
+                o.len(),
+                a.len()
+            );
+            assert!(!o.is_empty() && a.len() > o.len(), "{at}");
+            assert!(a[..o.len()] == o, "{at}: the level's entries come first");
+            assert!(
+                any.size_phrases <= own.size_phrases,
+                "{at}: test samples {} -> {} bytes",
+                own.size_phrases,
+                any.size_phrases
+            );
+            assert!(
+                name != "size" || small(&a) <= limit,
+                "{at}: {} bytes, limit {limit}",
+                small(&a)
+            );
         }
     }
-    assert!(fails.is_empty(), "{}", fails.join("\n"));
 }

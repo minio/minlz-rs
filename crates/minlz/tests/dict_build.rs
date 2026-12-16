@@ -318,6 +318,19 @@ fn cases() -> Vec<Case> {
                 ..Opts::default()
             },
         },
+        // The size limit cuts the entries of Smallest at Fastest, after the level's own.
+        Case {
+            name: "any-level-size",
+            input: Input::Samples(rec8()),
+            levels: &[Level::Fastest, Level::Balanced],
+            content: 4 << 10,
+            efforts: &[1, 2],
+            opts: Opts {
+                any_level: true,
+                phrase_size: Some(4000),
+                ..Opts::default()
+            },
+        },
         // Phrase books and tables at the SIMD levels.
         Case {
             name: "simd",
