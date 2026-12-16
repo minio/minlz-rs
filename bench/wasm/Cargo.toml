@@ -1,0 +1,22 @@
+[package]
+name = "minlz-wasm-bench"
+version = "0.0.0"
+description = "Drives the MinLZ block codec from WebAssembly, for V8/Cloudflare Worker benchmarks"
+edition = "2024"
+publish = false
+
+# Stand-alone on purpose: like crates/minlz/fuzz, it is not a workspace member, so the
+# library's own build and tests are unaffected.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+minlz = { package = "minio-minlz", path = "../../crates/minlz", features = ["unstable-internals", "reference"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
