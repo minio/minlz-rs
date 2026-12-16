@@ -27,6 +27,8 @@ mod exec_avx2;
 mod exec_avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod exec_neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+mod exec_wasm;
 
 pub(crate) use decode::{decode_simd, decode_simd_hash};
 #[cfg(fuzzing)]
