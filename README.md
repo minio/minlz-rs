@@ -303,8 +303,10 @@ is a guide to when they help and how to build good ones.
 
 `DictBuilder` builds a dictionary for each level from samples of the
 data, and reports how they did on a quarter of the samples that it kept
-apart.  `Dict::from_content` makes one of content alone, and
-`Dict::parse` reads one that `Dict::as_bytes` stored.
+apart.  With `whole_input`, it keeps none apart and fits the dictionary
+to the input itself, such as one large file compressed once.
+`Dict::from_content` makes one of content alone, and `Dict::parse` reads
+one that `Dict::as_bytes` stored.
 
 ```rust
 use minlz::Level;
