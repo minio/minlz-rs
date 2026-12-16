@@ -47,6 +47,7 @@ pub use decode::Decoder;
 pub(crate) use decode::RAN;
 pub use encode::Encoder;
 pub use huffman::build_lengths;
+pub(crate) use table::DecodeTable;
 pub use table::Table;
 
 use core::fmt;

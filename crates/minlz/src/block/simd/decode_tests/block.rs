@@ -1739,7 +1739,7 @@ fn change_block(
             (st.mode, st.table) = (mode, test_nibbles(&cl));
             if sd.set_table(k, mode, &st.table).is_some()
                 && !vals.is_empty()
-                && let Ok(d) = b.code(k, &vals, &sd.tab[k])
+                && let Ok(d) = b.code(k, &vals, sd.current(k))
             {
                 st.data = d;
             }

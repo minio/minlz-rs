@@ -21,19 +21,105 @@ use super::exec::{Tier, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
-    expand_class_lens, rvarint,
+    expand_class_lens, hash_table_key, raw_table_eq, rvarint,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
 use crate::pivco;
 use crate::xxh3::Hasher;
 
+/// Shared direct-mapped decoder table cache slots across all 5 streams (power of two).
+/// Streams like LITS and TOK carry far more distinct tables than ESC/LL, so sharing a single
+/// direct-mapped table keyed by `(k, mode, raw)` yields higher hit rates for the same footprint.
+///
+/// The default is small enough to fit a Worker's memory budget (~2.5 MB); a thread decoding
+/// long runs of blocks whose tables repeat can raise it with [`set_table_cache_slots`] (16384
+/// slots, ~20 MB, measured ~5% faster decoding).
+const DEC_CACHE_SLOTS_DEFAULT: usize = 2048;
+/// The smallest cache [`set_table_cache_slots`] allows: an active slot per stream and slack.
+const DEC_CACHE_SLOTS_MIN: usize = 64;
+/// The largest cache [`set_table_cache_slots`] allows (~20 MB).
+const DEC_CACHE_SLOTS_MAX: usize = 16384;
+
+thread_local! {
+    /// Cache slots the SIMD-block decoder keeps per thread, set by [`set_table_cache_slots`].
+    static CACHE_SLOTS: Cell<usize> = const { Cell::new(DEC_CACHE_SLOTS_DEFAULT) };
+}
+
+/// The cache slots wanted on this thread; the default where thread-locals are unavailable.
+fn cache_slots() -> usize {
+    CACHE_SLOTS
+        .try_with(Cell::get)
+        .unwrap_or(DEC_CACHE_SLOTS_DEFAULT)
+}
+
+/// Sets the compiled-table cache slots for SIMD blocks decoded on this thread, and returns the
+/// size in effect: `slots` rounded down to a power of two, clamped to
+/// `[DEC_CACHE_SLOTS_MIN, DEC_CACHE_SLOTS_MAX]`. The next block decoded on the thread uses it.
+pub(crate) fn set_table_cache_slots(slots: usize) -> usize {
+    let s = slots.clamp(DEC_CACHE_SLOTS_MIN, DEC_CACHE_SLOTS_MAX);
+    let n = s.next_power_of_two();
+    let n = if n > s { n >> 1 } else { n };
+    let _ = CACHE_SLOTS.try_with(|c| c.set(n));
+    n
+}
+
+#[derive(Clone)]
+struct TableSlot {
+    /// Non-zero `(k << 3) | mode` when populated; 0 when empty (valid modes are >= 2).
+    tag: u8,
+    raw: [u8; 128],
+    tab: pivco::DecodeTable,
+    #[cfg(test)]
+    full: pivco::Table,
+}
+
+impl Default for TableSlot {
+    fn default() -> Self {
+        TableSlot {
+            tag: 0,
+            raw: [0; 128],
+            tab: pivco::DecodeTable::default(),
+            #[cfg(test)]
+            full: pivco::Table::default(),
+        }
+    }
+}
+
 /// The pivco decoder and the current table of each stream: what reading an entry needs.
-#[derive(Default)]
 pub(super) struct Tables {
     pv: pivco::Decoder,
-    pub(super) tab: [pivco::Table; LITS + 1],
+    /// Shared direct-mapped cache across streams, allocated on the heap so it never touches
+    /// the thread stack.
+    cache: Box<[TableSlot]>,
+    /// Active cache index into `cache` for each stream (`0..cache.len()`).
+    cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
+}
+
+impl Default for Tables {
+    fn default() -> Self {
+        Tables {
+            pv: pivco::Decoder::default(),
+            cache: vec![TableSlot::default(); cache_slots()].into_boxed_slice(),
+            cur: [0; LITS + 1],
+            have: [false; LITS + 1],
+        }
+    }
+}
+
+impl Tables {
+    #[cfg(test)]
+    pub(super) fn current(&self, k: usize) -> &pivco::Table {
+        &self.cache[self.cur[k]].full
+    }
+
+    /// Reallocates the cache with `slots` empty slots, dropping the cached tables.
+    fn resize(&mut self, slots: usize) {
+        self.cache = vec![TableSlot::default(); slots].into_boxed_slice();
+        self.cur = [0; LITS + 1];
+        self.have = [false; LITS + 1];
+    }
 }
 
 /// The literals of a block decoded so far, `buf[..n]`. `buf` holds every literal of the block
@@ -125,6 +211,10 @@ pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Resu
         .flatten()
         .unwrap_or_else(|| Box::new(Decoder::new()));
     s.tier = Tier::current();
+    let want = cache_slots();
+    if s.t.cache.len() != want {
+        s.t.resize(want);
+    }
     if hash {
         s.h.reset();
     }
@@ -463,24 +553,57 @@ impl Tables {
                 return None;
             }
         }
-        self.pv.decode(&mut buf[..n], data, &self.tab[k]).ok()?;
+        self.pv
+            .decode_slim(&mut buf[..n], data, &self.cache[self.cur[k]].tab)
+            .ok()?;
         Some((n, None))
     }
 
     /// Reads a new table for stream k from b and returns its size.
     pub(super) fn set_table(&mut self, k: usize, mode: usize, b: &[u8]) -> Option<usize> {
-        let mut lens = [0u8; 256];
         let n = if mode == CODE_LENS {
-            let n = CODE_BYTES[k];
-            unpack(&mut lens, b.get(..n)?);
+            CODE_BYTES[k]
+        } else if k == TOK {
+            11
+        } else {
+            LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }]
+                .n
+                .div_ceil(2)
+        };
+        let raw = b.get(..n)?;
+        // Fast path: shared direct-mapped cache hit skips nibble unpacking, layout expansion,
+        // validation, and table building. `slot.tag != 0` iff `slot.tab.valid()`.
+        let tag = ((k as u8) << 3) | (mode as u8);
+        let mask = self.cache.len() - 1;
+        let mut slot_idx = hash_table_key(tag as usize, raw) & mask;
+        let slot = &self.cache[slot_idx];
+        if slot.tag == tag && raw_table_eq(&slot.raw, raw) {
+            debug_assert!(slot.tab.valid());
+            self.cur[k] = slot_idx;
+            self.have[k] = true;
+            return Some(n);
+        }
+        // On a miss, avoid clobbering any other stream's currently active table slot.
+        while (0..=LITS).any(|j| j != k && self.have[j] && self.cur[j] == slot_idx) {
+            slot_idx = (slot_idx + 1) & mask;
+            let s = &self.cache[slot_idx];
+            if s.tag == tag && raw_table_eq(&s.raw, raw) {
+                debug_assert!(s.tab.valid());
+                self.cur[k] = slot_idx;
+                self.have[k] = true;
+                return Some(n);
+            }
+        }
+
+        let mut lens = [0u8; 256];
+        if mode == CODE_LENS {
+            unpack(&mut lens, raw);
             if (k == LL || k == OFFC) && lens[0] != 0 {
                 return None;
             }
-            n
         } else if k == TOK {
             let mut g = [0u8; 22];
-            let n = g.len() / 2;
-            unpack(&mut g, b.get(..n)?);
+            unpack(&mut g, raw);
             if !complete(&g[..14]) || !complete(&g[14..18]) || !complete(&g[18..]) {
                 return None;
             }
@@ -497,31 +620,28 @@ impl Tables {
                     }
                 }
             }
-            n
         } else {
             let lay = &LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }];
             let mut cl = [0u8; 32];
-            let n = lay.n.div_ceil(2);
-            if b.len() < n || lay.n & 1 != 0 && b[n - 1] >> 4 != 0 {
+            if lay.n & 1 != 0 && raw[n - 1] >> 4 != 0 {
                 return None;
             }
-            unpack(&mut cl, &b[..n]);
+            unpack(&mut cl, raw);
             expand_class_lens(lay, &cl, 2 * CODE_BYTES[k.min(LITS)], &mut lens);
-            n
-        };
-        // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
-        // adding 15 to a byte doesn't carry out of it, and the sum of 8 lengths fits a byte.
-        // used misses lengths above 16, but set_lengths rejects any length above 11.
-        let (mut used, mut sum) = (0, 0);
-        for i in (0..2 * CODE_BYTES[k.min(LITS)]).step_by(8) {
-            let x = load64(&lens, i);
-            used += ((x + 0x0f0f0f0f0f0f0f0f) & 0x1010101010101010).count_ones();
-            sum += x.wrapping_mul(0x0101010101010101) >> 56;
         }
-        // pivco accepts any length for a lone value.
-        if used == 1 && sum != 1 || self.tab[k].set_lengths(&lens).is_err() {
+        let slot = &mut self.cache[slot_idx];
+        if slot.tab.set_lengths_simd(&lens).is_err() {
+            slot.tag = 0;
             return None;
         }
+        #[cfg(test)]
+        if slot.full.set_lengths_simd(&lens).is_err() {
+            slot.tag = 0;
+            return None;
+        }
+        slot.tag = tag;
+        slot.raw[..n].copy_from_slice(raw);
+        self.cur[k] = slot_idx;
         self.have[k] = true;
         Some(n)
     }

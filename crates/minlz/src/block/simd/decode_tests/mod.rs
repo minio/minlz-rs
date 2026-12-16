@@ -528,3 +528,38 @@ pub(super) fn test_decode(block: &[u8], want: &[u8]) {
     let h = decode_simd_hash(&mut vec![0; n], body, true).unwrap();
     assert_eq!(h, crate::xxh3::hash(want), "hash");
 }
+
+/// `set_table_cache_slots` rounds down to a power of two and clamps, and a decoder still
+/// round-trips blocks at every size it allows.
+#[test]
+fn table_cache_slots_rounding_and_roundtrip() {
+    for (ask, want) in [
+        (0, 64),
+        (63, 64),
+        (64, 64),
+        (100, 64),
+        (255, 128),
+        (2048, 2048),
+        (5000, 4096),
+        (16384, 16384),
+        (1 << 20, 16384),
+    ] {
+        assert_eq!(super::set_table_cache_slots(ask), want, "slots for {ask}");
+    }
+    let src: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let mut enc = Vec::new();
+    crate::encode(&mut enc, &src, crate::Level::FastestSimd).unwrap();
+    // A second block with different tables so a small cache has to evict.
+    let src2: Vec<u8> = (0..9_000u32).map(|i| ((i * 7) % 199) as u8).collect();
+    let mut enc2 = Vec::new();
+    crate::encode(&mut enc2, &src2, crate::Level::BalancedSimd).unwrap();
+    for slots in [64, 256, 2048, 16384, 2048] {
+        assert_eq!(super::set_table_cache_slots(slots), slots);
+        for (block, want) in [(&enc, &src), (&enc2, &src2)] {
+            let mut got = Vec::new();
+            crate::decode(&mut got, block).unwrap();
+            assert!(got == *want, "decode at {slots} slots");
+        }
+    }
+    assert_eq!(super::set_table_cache_slots(2048), 2048);
+}

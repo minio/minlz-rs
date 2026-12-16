@@ -362,6 +362,21 @@ fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Sets the number of compiled Huffman-table slots the SIMD-block decoder caches per thread,
+/// and returns the size in effect.
+///
+/// Decoding a block builds each stream's decode table unless the same table was seen before;
+/// this sizes that cache. A slot holds one table (the decode schedule, about 1.2 KiB), so the
+/// default of 2048 slots is about 2.5 MB per thread. A thread that decodes long runs of blocks
+/// with repeating tables can trade memory for speed: 16384 slots (about 20 MB) measured ~5%
+/// faster decoding of a 9,100-block corpus. The default keeps a Worker's memory small.
+///
+/// `slots` is rounded down to a power of two and clamped to `[64, 16384]`. The new size applies
+/// to the next block decoded on this thread, and drops the tables cached so far.
+pub fn set_table_cache_slots(slots: usize) -> usize {
+    simd::set_table_cache_slots(slots)
+}
+
 /// Returns the uncompressed length of a MinLZ block.
 ///
 /// Equivalent to Go's `DecodedLen(src)`.

@@ -24,6 +24,7 @@ use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK, expand_class_lens,
+    hash_table_key, raw_table_eq,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
 use crate::block::load_store::load8;
@@ -102,10 +103,15 @@ pub(crate) struct Knobs {
     pub(crate) long_runs: bool,
 }
 
-/// A table with its code lengths and its serialized form.
+/// Shared direct-mapped encoder table cache slots across all 5 streams (power of two).
+/// Streams like LITS and TOK carry far more distinct tables than ESC/LL, so sharing a single
+/// 512-slot table keyed by `(k, mode, raw)` (~800 KB without duplicate `lens`) lifts hit rates
+/// without overflowing L2 cache.
+const ENC_CACHE_SLOTS: usize = 512;
+
+/// Candidate table lengths and serialized header (no built `pivco::Table`).
 #[derive(Clone)]
 pub(super) struct Table {
-    t: pivco::Table,
     lens: [u8; 256],
     /// CODE_LENS, CLASS_LENS or DELTA_LENS.
     mode: usize,
@@ -116,7 +122,6 @@ pub(super) struct Table {
 impl Default for Table {
     fn default() -> Self {
         Table {
-            t: pivco::Table::default(),
             lens: [0; 256],
             mode: 0,
             n: 0,
@@ -125,12 +130,37 @@ impl Default for Table {
     }
 }
 
+/// Built encoder table cache slot. Code lengths live inside `t.lens()` without duplicating a
+/// 256-byte copy.
+#[derive(Clone)]
+struct CacheEntry {
+    /// Non-zero `(k << 3) | mode` when populated; 0 when empty (valid modes are >= 2).
+    tag: u8,
+    n: u8,
+    b: [u8; 128],
+    t: pivco::Table,
+}
+
+impl Default for CacheEntry {
+    fn default() -> Self {
+        CacheEntry {
+            tag: 0,
+            n: 0,
+            b: [0; 128],
+            t: pivco::Table::default(),
+        }
+    }
+}
+
 /// What put codes with.
 pub(super) struct Coder {
     pv: pivco::Encoder,
-    cur: Box<[Table; LITS + 1]>,
+    /// Shared direct-mapped cache of `ENC_CACHE_SLOTS` built tables across all 5 streams.
+    cache: Box<[CacheEntry]>,
+    /// Active cache index into `cache` for each stream (`0..ENC_CACHE_SLOTS`).
+    cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
-    tmp: Box<[Table; 2]>,
+    tmp: [Box<Table>; 2],
     pub(super) hist: Box<[u64; 256]>,
     sample: Box<[u8; 4096]>,
 }
@@ -180,9 +210,10 @@ impl Scratch {
             split: LitSplit::default(),
             c: Coder {
                 pv: pivco::Encoder::default(),
-                cur: zeroed(),
+                cache: vec![CacheEntry::default(); ENC_CACHE_SLOTS].into_boxed_slice(),
+                cur: [0; LITS + 1],
                 have: [false; LITS + 1],
-                tmp: zeroed(),
+                tmp: core::array::from_fn(|_| Box::new(Table::default())),
                 hist: zeroed(),
                 sample: zeroed(),
             },
@@ -1267,7 +1298,15 @@ impl Coder {
         // As MIN_CODED, for block_bits. The escapes of a chunk can be more than a pivco block holds.
         if v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE {
             self.histogram(v, syms);
-            if self.have[k] && take(&self.cur[k], &self.hist, syms, block_bits, &mut best_bits) {
+            if self.have[k]
+                && take_lens(
+                    self.cache[self.cur[k]].t.lens(),
+                    &self.hist,
+                    syms,
+                    block_bits,
+                    &mut best_bits,
+                )
+            {
                 best = Some(Pick::Cur);
             }
             if fast_code == 0 || best.is_none() {
@@ -1303,19 +1342,43 @@ impl Coder {
         }
         let room = out.room();
         if let Some(pick) = best {
-            let t = match pick {
-                Pick::Cur => &mut self.cur[k],
-                Pick::Tmp(i) => &mut self.tmp[i],
-            };
             let (mut mode, mut n) = (CURRENT, 0);
-            if let Pick::Tmp(_) = pick {
-                (mode, n) = (t.mode, t.n);
-                // Tables are only built when used.
-                t.t.set_lengths(&t.lens).expect("invalid table");
-            }
+            let slot_idx = match pick {
+                Pick::Cur => self.cur[k],
+                Pick::Tmp(i) => {
+                    let tmp = &self.tmp[i];
+                    (mode, n) = (tmp.mode, tmp.n);
+                    let raw = &tmp.b[..n];
+                    let tag = ((k as u8) << 3) | (mode as u8);
+                    let mut idx = hash_table_key(tag as usize, raw) & (ENC_CACHE_SLOTS - 1);
+                    let hit = |c: &CacheEntry| {
+                        c.tag == tag && usize::from(c.n) == n && raw_table_eq(&c.b, raw)
+                    };
+                    if !hit(&self.cache[idx]) {
+                        // Never evict any stream's currently active table on a hash collision,
+                        // in case `size + n >= limit` falls back to STORED below or another
+                        // stream reuses its `CURRENT` table on the next chunk.
+                        while (0..=LITS).any(|j| self.have[j] && self.cur[j] == idx) {
+                            idx = (idx + 1) & (ENC_CACHE_SLOTS - 1);
+                            if hit(&self.cache[idx]) {
+                                break;
+                            }
+                        }
+                        let c = &mut self.cache[idx];
+                        if !hit(c) {
+                            c.t.set_lengths(&tmp.lens).expect("invalid table");
+                            c.tag = tag;
+                            c.n = n as u8;
+                            c.b[..n].copy_from_slice(raw);
+                        }
+                    }
+                    idx
+                }
+            };
+            let pt = &self.cache[slot_idx].t;
             // Only tokens and literal blocks store their number of values (SPEC_SIMD.md 2.2).
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
-            if let Some(size) = t.t.block_size(&self.hist[..syms]).map(|b| hdr + b)
+            if let Some(size) = pt.block_size(&self.hist[..syms]).map(|b| hdr + b)
                 && size <= room
                 && size + n < limit
             {
@@ -1323,12 +1386,12 @@ impl Coder {
                 if hdr > 0 {
                     o[..2].copy_from_slice(&(v.len() as u16).to_le_bytes());
                 }
-                if self.pv.encode(&mut o[hdr..], v, &t.t).is_ok() {
+                if self.pv.encode(&mut o[hdr..], v, pt).is_ok() {
                     put_uvarint(recs, (size << 3 | mode) as u64);
                     out.n += size;
-                    if let Pick::Tmp(i) = pick {
-                        recs.extend_from_slice(&self.tmp[i].b[..n]);
-                        self.cur[k].clone_from(&self.tmp[i]);
+                    if let Pick::Tmp(_) = pick {
+                        recs.extend_from_slice(&self.cache[slot_idx].b[..n]);
+                        self.cur[k] = slot_idx;
                         self.have[k] = true;
                     }
                     return;
@@ -1353,8 +1416,20 @@ enum Pick {
 
 /// Go's try in put: reports whether t codes the histogram h[..syms], with extra bits, in fewer
 /// bits than best_bits, which it then lowers to that.
+#[inline(always)]
 fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut usize) -> bool {
-    match t.cost(h, syms) {
+    take_lens(&t.lens, h, syms, extra, best_bits)
+}
+
+#[inline(always)]
+fn take_lens(
+    lens: &[u8; 256],
+    h: &[u64; 256],
+    syms: usize,
+    extra: usize,
+    best_bits: &mut usize,
+) -> bool {
+    match cost_lens(lens, h, syms) {
         (n, true) if n + extra < *best_bits => {
             *best_bits = n + extra;
             true
@@ -1363,62 +1438,66 @@ fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut us
     }
 }
 
+fn cost_lens(lens: &[u8; 256], h: &[u64; 256], syms: usize) -> (usize, bool) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{
+            i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_mul, i32x4_shuffle, i32x4_splat,
+            u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, v128_and, v128_any_true, v128_load,
+            v128_load32_zero, v128_or,
+        };
+        debug_assert!(syms <= 256);
+        // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
+        // total bits (<= 8 MB * 12) fits comfortably in u32.
+        let (hp, lp) = (h.as_ptr(), lens.as_ptr());
+        let zero = i32x4_splat(0);
+        let (mut acc, mut bad_v) = (zero, zero);
+        let mut i = 0usize;
+        // SAFETY: syms <= 256 == h.len() == lens.len().
+        unsafe {
+            while i + 4 <= syms {
+                let h01 = v128_load(hp.add(i).cast());
+                let h23 = v128_load(hp.add(i + 2).cast());
+                let fv = i32x4_shuffle::<0, 2, 4, 6>(h01, h23);
+                let lv = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(
+                    lp.add(i).cast(),
+                )));
+                acc = i32x4_add(acc, i32x4_mul(fv, lv));
+                bad_v = v128_or(bad_v, v128_and(fv, i32x4_eq(lv, zero)));
+                i += 4;
+            }
+            let mut n = (i32x4_extract_lane::<0>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<1>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<2>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<3>(acc) as u32);
+            let mut bad = v128_any_true(bad_v);
+            while i < syms {
+                let f = *hp.add(i) as u32;
+                let l = u32::from(*lp.add(i));
+                n = n.wrapping_add(f * l);
+                bad |= f != 0 && l == 0;
+                i += 1;
+            }
+            (n as usize, !bad)
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        let (mut n, mut ok) = (0u64, true);
+        for (&f, &l) in h[..syms].iter().zip(lens) {
+            n += f * l as u64;
+            ok = ok && (f == 0 || l != 0);
+        }
+        (n as usize, ok)
+    }
+}
+
 impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
     #[inline(always)]
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-        {
-            use core::arch::wasm32::{
-                i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_mul, i32x4_shuffle, i32x4_splat,
-                u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, v128_and, v128_any_true, v128_load,
-                v128_load32_zero, v128_or,
-            };
-            debug_assert!(syms <= 256);
-            // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
-            // total bits (<= 8 MB * 12) fits comfortably in u32.
-            let (hp, lp) = (h.as_ptr(), self.lens.as_ptr());
-            let zero = i32x4_splat(0);
-            let (mut acc, mut bad_v) = (zero, zero);
-            let mut i = 0usize;
-            // SAFETY: syms <= 256 == h.len() == self.lens.len().
-            unsafe {
-                while i + 4 <= syms {
-                    let h01 = v128_load(hp.add(i).cast());
-                    let h23 = v128_load(hp.add(i + 2).cast());
-                    let fv = i32x4_shuffle::<0, 2, 4, 6>(h01, h23);
-                    let lv = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(
-                        lp.add(i).cast(),
-                    )));
-                    acc = i32x4_add(acc, i32x4_mul(fv, lv));
-                    bad_v = v128_or(bad_v, v128_and(fv, i32x4_eq(lv, zero)));
-                    i += 4;
-                }
-                let mut n = (i32x4_extract_lane::<0>(acc) as u32)
-                    .wrapping_add(i32x4_extract_lane::<1>(acc) as u32)
-                    .wrapping_add(i32x4_extract_lane::<2>(acc) as u32)
-                    .wrapping_add(i32x4_extract_lane::<3>(acc) as u32);
-                let mut bad = v128_any_true(bad_v);
-                while i < syms {
-                    let f = *hp.add(i) as u32;
-                    let l = u32::from(*lp.add(i));
-                    n = n.wrapping_add(f * l);
-                    bad |= f != 0 && l == 0;
-                    i += 1;
-                }
-                (n as usize, !bad)
-            }
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-        {
-            let (mut n, mut ok) = (0u64, true);
-            for (&f, &l) in h[..syms].iter().zip(&self.lens) {
-                n += f * l as u64;
-                ok = ok && (f == 0 || l != 0);
-            }
-            (n as usize, ok)
-        }
+        cost_lens(&self.lens, h, syms)
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.

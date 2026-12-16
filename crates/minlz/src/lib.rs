@@ -117,7 +117,7 @@ mod xxh3;
 
 pub use block::{
     Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, decode, decoded_len, encode, is_minlz,
-    max_encoded_len, try_encode,
+    max_encoded_len, set_table_cache_slots, try_encode,
 };
 pub use error::Error;
 pub use index::{

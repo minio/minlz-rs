@@ -30,7 +30,7 @@ mod exec_neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
 mod exec_wasm;
 
-pub(crate) use decode::{decode_simd, decode_simd_hash};
+pub(crate) use decode::{decode_simd, decode_simd_hash, set_table_cache_slots};
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
 
@@ -304,6 +304,83 @@ pub(super) fn expand_class_lens(lay: &Layout, cl: &[u8; 32], syms: usize, lens: 
                 lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
             }
         }
+    }
+}
+
+/// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
+/// Callers mask with `(SLOTS - 1)` for their power-of-two cache size.
+#[inline(always)]
+pub(super) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
+    let n = raw.len();
+    let mut h = (mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if n >= 8 {
+        h ^= u64::from_le_bytes(raw[..8].try_into().unwrap());
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= u64::from_le_bytes(raw[n - 8..].try_into().unwrap());
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        if n > 16 {
+            let mid = n >> 1;
+            h ^= u64::from_le_bytes(raw[mid..mid + 8].try_into().unwrap());
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    } else if n >= 4 {
+        let a = u64::from(u32::from_le_bytes(raw[..4].try_into().unwrap()));
+        let b = u64::from(u32::from_le_bytes(raw[n - 4..].try_into().unwrap()));
+        h ^= a | (b << 32);
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    ((h ^ (h >> 32)) >> 24) as usize
+}
+
+/// Fast equality check for serialized table headers (`4..=128` bytes), avoiding `memcmp` calls
+/// on the hot cache-hit path. Short headers (`n <= 16`) stay inline; longer `CODE_LENS` headers
+/// call out-of-line SIMD128 compare on wasm32.
+#[inline(always)]
+pub(super) fn raw_table_eq(a: &[u8; 128], b: &[u8]) -> bool {
+    let n = b.len();
+    debug_assert!((4..=128).contains(&n));
+    if n <= 16 {
+        if n >= 8 {
+            a[..8] == b[..8] && a[n - 8..n] == b[n - 8..n]
+        } else {
+            a[..4] == b[..4] && a[n - 4..n] == b[n - 4..n]
+        }
+    } else {
+        raw_table_eq_long(a, b)
+    }
+}
+
+#[inline(never)]
+fn raw_table_eq_long(a: &[u8; 128], b: &[u8]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
+        let n = b.len();
+        let (ap, bp) = (a.as_ptr(), b.as_ptr());
+        // SAFETY: `16 < n <= 128 == a.len()` and `b.len() == n`.
+        unsafe {
+            let mut i = 0;
+            while i + 16 <= n {
+                let x = v128_load(ap.add(i).cast());
+                let y = v128_load(bp.add(i).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < n {
+                let x = v128_load(ap.add(n - 16).cast());
+                let y = v128_load(bp.add(n - 16).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        a[..b.len()] == *b
     }
 }
 
