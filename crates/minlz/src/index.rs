@@ -490,7 +490,7 @@ impl Index {
             uncompressed: u,
         } = self.offsets[n];
         let mut stream = None;
-        if !self.streams.is_empty() && !self.lenient(c) {
+        if self.list_streams && !self.lenient(c) {
             // At the start of a joined index, the entry is its implicit one, which needs no
             // listed stream.
             match self.stream_at(c) {
