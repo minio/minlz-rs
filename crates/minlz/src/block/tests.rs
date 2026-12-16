@@ -1786,6 +1786,7 @@ fn l3_overflow_input(k: usize, t: usize, first: usize) -> Vec<u8> {
 /// `max_encoded_len`: heap corruption, and a truncated block from `encode`.
 #[test]
 #[cfg_attr(miri, ignore = "450 L3 inputs of 12-25 KB are impractical under miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "uses MtWriter threads")]
 fn l3_last_emission_stays_in_bounds() {
     use crate::stream::Reader;
     use std::io::Read;
@@ -1837,6 +1838,7 @@ fn l3_last_emission_stays_in_bounds() {
 /// noasm`). With 64 KiB blocks it is a stream's last, short block, whose Go `dst` has room.
 #[test]
 #[cfg_attr(miri, ignore = "L3 fills 10 MiB of tables per block")]
+#[cfg_attr(target_arch = "wasm32", ignore = "uses MtWriter threads")]
 fn l3_overflow_matches_go() {
     let sum = |b: &[u8]| (b.len(), crate::xxh3::hash(b));
     let src = l3_overflow_input(45, 50, 400);
@@ -1912,6 +1914,7 @@ fn presized_dst_grows_by_slack() {
 /// past `dst`, as they do for the loads.
 #[test]
 #[cfg(debug_assertions)]
+#[cfg_attr(not(panic = "unwind"), ignore = "requires panic = unwind")]
 #[should_panic(expected = "i + 4 <= b.len()")]
 fn emit_copy_short_dst_panics_in_debug() {
     let mut buf = [0u8; 8];

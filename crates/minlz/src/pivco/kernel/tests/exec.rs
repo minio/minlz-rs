@@ -1024,7 +1024,9 @@ fn dec_diff_exec(tier: Tier, e: &mut Env, what: &str) -> Result<(), usize> {
             (&e.arena[..], &mut q.arena[..])
         };
         let lo = (op.out as usize).min(out.len());
-        let hi = (op.out as usize + op.k as usize).min(out.len());
+        let hi = (op.out as usize)
+            .saturating_add(op.k as usize)
+            .min(out.len());
         refb[lo..hi].copy_from_slice(&out[lo..hi]);
     }
     assert!(
