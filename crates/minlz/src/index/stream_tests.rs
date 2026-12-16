@@ -682,11 +682,19 @@ fn join_entries() {
     // Entries past the data of their index are corrupt.
     let bad = load(&index41(900, &ss[..2], &[0, 950]));
     assert!(join(&[(bad, 0)], 900, 2).is_err());
-    // As is an entry without a listed stream, which only `add` can make.
-    let mut ix = load(&index41(-1, &ss[1..], &[]));
-    ix.add(100, 0).unwrap();
-    let e = ix.find_entry(0).unwrap_err();
-    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    // As is an entry without a listed stream, which only `add` can make, also in an index that
+    // lists none.
+    for ss in [&ss[1..], &[]] {
+        let mut ix = load(&index41(-1, ss, &[]));
+        ix.add(100, 0).unwrap();
+        let e = ix.find_entry(0).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::InvalidData,
+            "{} streams: {e}",
+            ss.len()
+        );
+    }
 }
 
 // ---- index_stream on streams with dictionary chunks ----
@@ -1380,4 +1388,24 @@ fn load_stream_join_limit() {
         .load_stream(&mut Cursor::new(file))
         .unwrap_err();
     assert!(e.to_string().contains("too many"), "{e}");
+}
+
+/// A join may list more streams than chunk 0x41 holds, which `append_to` then refuses to store,
+/// as `load` would reject the chunk.
+#[test]
+#[cfg_attr(miri, ignore = "131,074 streams are impractical under miri")]
+fn append_to_stream_limit() {
+    let ss: Vec<_> = (0..=MAX_INDEX_STREAMS as i64 / 2)
+        .map(|k| raw(10 * k, &[0], None))
+        .collect();
+    let mut data = vec![0; 10 * ss.len()];
+    data[..10].copy_from_slice(&ident(0, &[]));
+    let link = cat(&[&data, &index41(data.len() as i64, &ss, &[])]);
+    let mut ix = Index::default();
+    ix.load_stream(&mut Cursor::new(link.repeat(2))).unwrap();
+    assert_eq!(ix.streams().len(), 2 * ss.len());
+    let mut b = Vec::new();
+    let res = ix.append_to(&mut b, ix.total_uncompressed(), ix.total_compressed());
+    let loaded = res.is_ok().then(|| Index::default().load(&b).map(drop));
+    assert!(res.is_err(), "append_to: {res:?}, load: {loaded:?}");
 }
