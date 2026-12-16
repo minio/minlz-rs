@@ -30,6 +30,7 @@ use super::format::{
 };
 use super::hash::{hash4, hash8};
 use super::load_store::{load32, load64};
+use super::match_len::match_fwd;
 use super::table_pool::{self, U64_18, U64_20};
 
 const INPUT_MARGIN_L3: usize = 8 + 2;
@@ -652,28 +653,11 @@ fn match_at(
         rep: false,
         ..Match::default()
     };
-    let mut sx = s + 4;
+    let sx = s + 4;
 
-    while sx < src.len() {
-        if src.len() - sx < 8 {
-            if src[sx] == src[m.length] {
-                m.length += 1;
-                sx += 1;
-                continue;
-            }
-            break;
-        }
-        // SAFETY: sx + 8 ≤ src.len() (just checked).  m.length is in
-        // [offset+4, offset+(s-offset)] ⊆ [0, src.len()) — same condition
-        // we just verified for the src side.
-        let diff = unsafe { load64(src, sx) ^ load64(src, m.length) };
-        if diff != 0 {
-            m.length += (diff.trailing_zeros() as usize) >> 3;
-            break;
-        }
-        sx += 8;
-        m.length += 8;
-    }
+    // SAFETY: m.length < sx <= src.len().
+    let e = unsafe { match_fwd::<true>(src, sx, m.length) };
+    m.length += e - sx;
 
     // Extend backwards.
     while m.s > next_emit && m.offset > 0 && src[m.offset - 1] == src[m.s - 1] {
@@ -734,25 +718,10 @@ fn match_at_repeat(
         rep: true,
         ..Match::default()
     };
-    let mut sx = s + CHECKBYTES;
-    while sx < src.len() {
-        if src.len() - sx < 8 {
-            if src[sx] == src[m.length] {
-                m.length += 1;
-                sx += 1;
-                continue;
-            }
-            break;
-        }
-        // SAFETY: sx + 8 ≤ src.len(), and m.length < sx because offset < s.
-        let diff = unsafe { load64(src, sx) ^ load64(src, m.length) };
-        if diff != 0 {
-            m.length += (diff.trailing_zeros() as usize) >> 3;
-            break;
-        }
-        sx += 8;
-        m.length += 8;
-    }
+    let sx = s + CHECKBYTES;
+    // SAFETY: m.length < sx <= src.len().
+    let e = unsafe { match_fwd::<true>(src, sx, m.length) };
+    m.length += e - sx;
     while m.s > next_emit && m.offset > 0 && src[m.offset - 1] == src[m.s - 1] {
         m.s -= 1;
         m.offset -= 1;

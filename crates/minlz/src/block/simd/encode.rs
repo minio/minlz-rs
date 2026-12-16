@@ -26,7 +26,8 @@ use super::{
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
-use crate::block::load_store::{load8, load64};
+use crate::block::load_store::load8;
+use crate::block::match_len::match_fwd;
 use crate::pivco;
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
@@ -337,21 +338,8 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
 /// `b < a <= src.len()` must hold.
 #[inline(always)]
 pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
-    debug_assert!(b < a && a <= src.len());
-    let mut n = 0;
-    while a + n + 8 <= src.len() {
-        // SAFETY: b < a.
-        let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
-        if diff != 0 {
-            return n + (diff.trailing_zeros() >> 3) as usize;
-        }
-        n += 8;
-    }
-    // SAFETY: as above.
-    while a + n < src.len() && unsafe { load8(src, a + n) == load8(src, b + n) } {
-        n += 1;
-    }
-    n
+    // SAFETY: caller guarantees `b < a <= src.len()`.
+    unsafe { match_fwd::<true>(src, a, b) - a }
 }
 
 /// Returns how many bytes match before src[a] and src[b], at most max: the back-extension of
@@ -369,6 +357,38 @@ pub(super) unsafe fn match_back(src: &[u8], a: usize, b: usize, max: usize) -> u
         n += 1;
     }
     n
+}
+
+/// Copies `len > MAX_LEN` non-overlapping literal bytes with 16-byte vector loads and stores:
+/// a `memory.copy` here is a call into the runtime, and would add a panic path to `parse_block`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[cold]
+#[inline(never)]
+unsafe fn copy_long_lits(mut dp: *mut u8, mut sp: *const u8, len: usize) {
+    use core::arch::wasm32::{v128_load, v128_store};
+    debug_assert!(len > MAX_LEN);
+    // SAFETY: caller guarantees `len > 32` valid non-overlapping bytes at `sp` and `dp`.
+    unsafe {
+        let mut i = 0usize;
+        while i + 32 <= len {
+            v128_store(dp.cast(), v128_load(sp.cast()));
+            v128_store(dp.add(16).cast(), v128_load(sp.add(16).cast()));
+            dp = dp.add(32);
+            sp = sp.add(32);
+            i += 32;
+        }
+        if i + 16 <= len {
+            v128_store(dp.cast(), v128_load(sp.cast()));
+            dp = dp.add(16);
+            sp = sp.add(16);
+            i += 16;
+        }
+        if i < len {
+            let rem = len - i;
+            let back = 16 - rem;
+            v128_store(dp.sub(back).cast(), v128_load(sp.sub(back).cast()));
+        }
+    }
 }
 
 /// split_budget returns the split cost a chunk of n operations allows with budget.
@@ -584,12 +604,36 @@ impl<'a> Encoder<'a> {
     #[inline(always)]
     pub(super) fn put_lits(&mut self, src: &[u8], from: usize, ll: usize) {
         let n = self.n_lits;
-        if ll > MAX_LEN {
-            self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
-        } else {
-            // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
-            let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
-            *d = src[from..from + MAX_LEN].try_into().unwrap();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{v128_load, v128_store};
+            debug_assert!(
+                from + ll.max(MAX_LEN) <= src.len() && n + ll.max(MAX_LEN) <= self.s.buf.len()
+            );
+            // SAFETY: caller checked `fast()` (`src.len() - from >= MAX_LEN`, `ll <= MAX_LONG`),
+            // and `n <= from` with `s.buf.len() >= src.len()`.
+            unsafe {
+                let sp = src.as_ptr().add(from);
+                let dp = self.s.buf.as_mut_ptr().add(n);
+                if ll <= MAX_LEN {
+                    let a = v128_load(sp.cast());
+                    let b = v128_load(sp.add(16).cast());
+                    v128_store(dp.cast(), a);
+                    v128_store(dp.add(16).cast(), b);
+                } else {
+                    copy_long_lits(dp, sp, ll);
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            if ll > MAX_LEN {
+                self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
+            } else {
+                // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
+                let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
+                *d = src[from..from + MAX_LEN].try_into().unwrap();
+            }
         }
         self.n_lits += ll;
         self.pos += ll;
