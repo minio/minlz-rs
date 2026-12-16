@@ -41,6 +41,8 @@ pub struct Encoder {
     /// Gather output and root partition input, then the right-child ranks of the walk,
     /// then the bitmap staging slots; empty until first use.
     slab: Vec<u8>,
+    /// Cached `SCRATCH_ALIGN` offset inside `slab`.
+    slab_off: usize,
     pub(super) hscratch: Vec<u8>,
 }
 
@@ -61,6 +63,11 @@ impl Encoder {
         }
         self.slab = vec![0; RS + TS + STAGE_SLOTS * BS + SCRATCH_ALIGN];
         self.tier = Tier::best();
+        self.slab_off = self
+            .slab
+            .as_ptr()
+            .align_offset(SCRATCH_ALIGN)
+            .min(SCRATCH_ALIGN);
     }
 
     /// Adds the byte counts of `src` to `hist`.
@@ -102,11 +109,7 @@ impl Encoder {
         }
         self.setup();
         let tier = self.tier;
-        let off = self
-            .slab
-            .as_ptr()
-            .align_offset(SCRATCH_ALIGN)
-            .min(SCRATCH_ALIGN);
+        let off = self.slab_off;
         let (ranks, rest) = self.slab[off..].split_at_mut(RS);
         let (tmp, stage) = rest.split_at_mut(TS);
         // Unused symbols map to rank 0xFF, which is a real rank only in a full table.
@@ -155,26 +158,47 @@ impl EncWalk<'_> {
             self.pos += tb;
             return;
         }
+        if kind == KIND_BOTH {
+            // Leaf pair has no children; tiers whose part_none writes exactly nb bytes with no
+            // overhang write directly to out (skip staging + copy).
+            let nb = n.div_ceil(8);
+            if tier.part_none_exact() {
+                tier.part_none(ranks, &mut self.out[self.pos..self.pos + nb], r.param);
+            } else {
+                let bm = &mut self.stage[depth * BS..(depth + 1) * BS];
+                tier.part_none(ranks, bm, r.param);
+                self.out[self.pos..self.pos + nb].copy_from_slice(&bm[..nb]);
+            }
+            self.pos += nb;
+            return;
+        }
         let bm = &mut self.stage[depth * BS..(depth + 1) * BS];
         let nr = match kind {
-            KIND_BOTH => tier.part_none(ranks, bm, r.param),
             KIND_LEAF_LEFT => tier.part_right(ranks, tmp, bm, r.param),
             _ => tier.part_full(ranks, tmp, bm, r.param),
         };
         let nl = n - nr;
-        if kind != KIND_BOTH {
-            self.out[self.pos..self.pos + 2].copy_from_slice(&(nr as u16).to_le_bytes());
-            self.pos += 2;
-            // The right ranks are tmp[..nr]; deeper nodes stack theirs after them.
-            let (rr, sub) = tmp.split_at_mut(nr);
-            let right = rec + usize::from(r.right);
-            if kind == KIND_LEAF_LEFT {
+        self.out[self.pos..self.pos + 2].copy_from_slice(&(nr as u16).to_le_bytes());
+        self.pos += 2;
+        // The right ranks are tmp[..nr]; deeper nodes stack theirs after them.
+        let (rr, sub) = tmp.split_at_mut(nr);
+        let right = rec + usize::from(r.right);
+        if kind == KIND_LEAF_LEFT {
+            if nr > 0 {
                 self.node(rec + 1, rr, sub, depth + 1);
-            } else if nr > nl {
+            }
+        } else if nr > nl {
+            if nr > 0 {
                 self.node(right, rr, sub, depth + 1);
+            }
+            if nl > 0 {
                 self.node(rec + 1, &mut ranks[..nl], sub, depth + 1);
-            } else {
+            }
+        } else {
+            if nl > 0 {
                 self.node(rec + 1, &mut ranks[..nl], sub, depth + 1);
+            }
+            if nr > 0 {
                 self.node(right, rr, sub, depth + 1);
             }
         }

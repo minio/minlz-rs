@@ -92,45 +92,40 @@ pub(super) fn part_none_generic(ranks: &[u8], bm: &mut [u8], thr: u8) -> usize {
     nr
 }
 
-#[inline(always)]
-fn bump(c: &mut [u32; 256], b: u8) {
-    let x = &mut c[usize::from(b)];
-    *x = x.wrapping_add(1);
-}
-
 /// Spreads consecutive bytes over 4 sub-histograms so that runs of one symbol do not
-/// serialize on a single counter. Wrapping u32 counters are fine: h wraps the same way.
-/// Byte loads, as in C: taking the bytes out of 64-bit loads costs a shift and a
-/// zero-extension each.
+/// serialize on a single counter. Byte loads, as in C: taking the bytes out of 64-bit loads
+/// costs a shift and a zero-extension each.
 pub(super) fn histogram_generic(h: &mut [u32; 256], src: &[u8]) {
-    let mut c = [[0u32; 256]; 4];
-    let (chunks, rest) = src.as_chunks::<16>();
-    for s in chunks {
-        bump(&mut c[0], s[0]);
-        bump(&mut c[1], s[1]);
-        bump(&mut c[2], s[2]);
-        bump(&mut c[3], s[3]);
-        bump(&mut c[0], s[4]);
-        bump(&mut c[1], s[5]);
-        bump(&mut c[2], s[6]);
-        bump(&mut c[3], s[7]);
-        bump(&mut c[0], s[8]);
-        bump(&mut c[1], s[9]);
-        bump(&mut c[2], s[10]);
-        bump(&mut c[3], s[11]);
-        bump(&mut c[0], s[12]);
-        bump(&mut c[1], s[13]);
-        bump(&mut c[2], s[14]);
-        bump(&mut c[3], s[15]);
-    }
-    for &b in rest {
-        bump(&mut c[0], b);
-    }
-    for (i, x) in h.iter_mut().enumerate() {
-        *x = x
-            .wrapping_add(c[0][i])
-            .wrapping_add(c[1][i])
-            .wrapping_add(c[2][i])
-            .wrapping_add(c[3][i]);
+    // 4-way u16 counters halve the stack table (2 KB vs 4 KB); each chunk of up to u16::MAX
+    // bytes adds at most 16399 to any lane, so u16 cannot overflow.
+    for chunk in src.chunks(u16::MAX as usize) {
+        let mut c = [[0u16; 256]; 4];
+        let (chunks, rest) = chunk.as_chunks::<16>();
+        for s in chunks {
+            c[0][usize::from(s[0])] += 1;
+            c[1][usize::from(s[1])] += 1;
+            c[2][usize::from(s[2])] += 1;
+            c[3][usize::from(s[3])] += 1;
+            c[0][usize::from(s[4])] += 1;
+            c[1][usize::from(s[5])] += 1;
+            c[2][usize::from(s[6])] += 1;
+            c[3][usize::from(s[7])] += 1;
+            c[0][usize::from(s[8])] += 1;
+            c[1][usize::from(s[9])] += 1;
+            c[2][usize::from(s[10])] += 1;
+            c[3][usize::from(s[11])] += 1;
+            c[0][usize::from(s[12])] += 1;
+            c[1][usize::from(s[13])] += 1;
+            c[2][usize::from(s[14])] += 1;
+            c[3][usize::from(s[15])] += 1;
+        }
+        for &b in rest {
+            c[0][usize::from(b)] += 1;
+        }
+        for (i, x) in h.iter_mut().enumerate() {
+            let sum =
+                u32::from(c[0][i]) + u32::from(c[1][i]) + u32::from(c[2][i]) + u32::from(c[3][i]);
+            *x = x.wrapping_add(sum);
+        }
     }
 }

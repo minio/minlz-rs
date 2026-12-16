@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! SIMD128 pivco decode kernels, for `wasm32` built with `-C target-feature=+simd128`.
+//! SIMD128 pivco decode and encode kernels, for `wasm32` built with `-C target-feature=+simd128`.
 //!
 //! `i8x16_swizzle` is PSHUFB: 16 lanes, index `& 15`, and a zero lane where the index has
 //! bit 7 set. The merge kernels are therefore the AVX2 ones at 16 lanes: one table add
@@ -22,8 +22,8 @@
 
 use core::arch::wasm32::*;
 
-use super::Program;
 use super::generic_exec::{Kernels, exec_with};
+use super::{Program, vert_split};
 
 /// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
 /// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
@@ -622,4 +622,499 @@ impl Kernels for Merge {
 /// malformed op fails closed here too.
 pub(super) fn exec(p: &mut Program<'_>) -> Result<(), usize> {
     exec_with::<Merge>(p)
+}
+
+/// Sets `ranks[i] = s2r[src[i]]` and returns the largest rank written.
+///
+/// Packs 16 lookups into one vector store and tracks the maximum in a SIMD register so
+/// the lookup loop has no per-byte branch or store-to-load stall.
+pub(super) fn gather(ranks: &mut [u8], src: &[u8], s2r: &[u8; 256]) -> u8 {
+    let n = src.len();
+    assert!(ranks.len() >= n);
+    let rp = ranks.as_mut_ptr();
+    let sp = src.as_ptr();
+    let mut maxv = u8x16_splat(0);
+    let mut i = 0;
+    // SAFETY: i + 16 <= n <= ranks.len(), and every byte read from src is in 0..256 == s2r.len().
+    unsafe {
+        let pack4 = |off: usize| -> u32 {
+            u32::from(*s2r.get_unchecked(usize::from(*sp.add(off))))
+                | (u32::from(*s2r.get_unchecked(usize::from(*sp.add(off + 1)))) << 8)
+                | (u32::from(*s2r.get_unchecked(usize::from(*sp.add(off + 2)))) << 16)
+                | (u32::from(*s2r.get_unchecked(usize::from(*sp.add(off + 3)))) << 24)
+        };
+        while i + 16 <= n {
+            let v = u32x4(pack4(i), pack4(i + 4), pack4(i + 8), pack4(i + 12));
+            st16(rp.add(i), v);
+            maxv = u8x16_max(maxv, v);
+            i += 16;
+        }
+    }
+    let v = u8x16_max(
+        maxv,
+        i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7>(maxv, maxv),
+    );
+    let v = u8x16_max(
+        v,
+        i8x16_shuffle::<4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3>(v, v),
+    );
+    let v = u8x16_max(
+        v,
+        i8x16_shuffle::<2, 3, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1>(v, v),
+    );
+    let v = u8x16_max(
+        v,
+        i8x16_shuffle::<1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>(v, v),
+    );
+    let mut mx = u8x16_extract_lane::<0>(v);
+    while i < n {
+        // SAFETY: i < n <= ranks.len() and byte < 256.
+        let r = unsafe {
+            let r = *s2r.get_unchecked(usize::from(*sp.add(i)));
+            *rp.add(i) = r;
+            r
+        };
+        if r > mx {
+            mx = r;
+        }
+        i += 1;
+    }
+    mx
+}
+
+/// Packs 8 `d`-bit codes sitting in the low `d` bits of each byte of `x` into the low `8*d`
+/// bits of the returned `u64` via a 3-stage SWAR pyramid (valid for `2 <= d <= 7`).
+#[inline(always)]
+fn pack8_swar(x: u64, d: usize) -> u64 {
+    let p1 = (x & 0x00ff_00ff_00ff_00ff) | (((x >> 8) & 0x00ff_00ff_00ff_00ff) << d);
+    let p2 = (p1 & 0x0000_ffff_0000_ffff) | (((p1 >> 16) & 0x0000_ffff_0000_ffff) << (2 * d));
+    (p2 & 0x0000_0000_ffff_ffff) | ((p2 >> 32) << (4 * d))
+}
+
+/// Stores the `len` (`0..=7`) low little-endian bytes of `w` at `p` without calling `memory.copy`.
+#[inline(always)]
+unsafe fn store_le_upto7(mut p: *mut u8, mut w: u64, len: usize) {
+    debug_assert!(len <= 7);
+    // SAFETY: caller guarantees `len` writable bytes at `p`.
+    unsafe {
+        if len & 4 != 0 {
+            p.cast::<u32>().write_unaligned((w as u32).to_le());
+            p = p.add(4);
+            w >>= 32;
+        }
+        if len & 2 != 0 {
+            p.cast::<u16>().write_unaligned((w as u16).to_le());
+            p = p.add(2);
+            w >>= 16;
+        }
+        if len & 1 != 0 {
+            *p = w as u8;
+        }
+    }
+}
+
+/// SIMD128 + SWAR natural-layout packer for `2 <= d <= 7`: subtracts `base` and masks 16 codes
+/// per iteration in SIMD, packs every 8-code group with `pack8_swar` (including the final
+/// groups near the end of `dst`), and packs the remaining `< 8` codes in a single `u64`.
+fn nat_pack_wasm(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
+    let n = ranks.len();
+    if n == 0 {
+        return;
+    }
+    let du = usize::from(d);
+    let mask_u8 = ((1u32 << du) - 1) as u8;
+    let bias = u8x16_splat(base);
+    let mask = u8x16_splat(mask_u8);
+    let (dp, rp) = (dst.as_mut_ptr(), ranks.as_ptr());
+    let (mut i, mut o) = (0usize, 0usize);
+    // SAFETY: i + 16 <= n covers ld16; o + du + 8 <= dst.len() covers both 8-byte stores.
+    unsafe {
+        if du == 4 {
+            while i + 16 <= n {
+                let v = v128_and(u8x16_sub(ld16(rp.add(i)), bias), mask);
+                let lo = i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                let hi = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                let packed = v128_or(lo, i16x8_shl(hi, 4));
+                v128_store64_lane::<0>(packed, dp.add(o).cast());
+                i += 16;
+                o += 8;
+            }
+        } else {
+            while i + 16 <= n && o + du + 8 <= dst.len() {
+                let v = v128_and(u8x16_sub(ld16(rp.add(i)), bias), mask);
+                let w0 = pack8_swar(i64x2_extract_lane::<0>(v) as u64, du);
+                let w1 = pack8_swar(i64x2_extract_lane::<1>(v) as u64, du);
+                dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+                dp.add(o + du).cast::<u64>().write_unaligned(w1.to_le());
+                i += 16;
+                o += 2 * du;
+            }
+        }
+        while i + 8 <= n {
+            let v = v128_and(u8x16_sub(v128_load64_zero(rp.add(i).cast()), bias), mask);
+            let w0 = pack8_swar(i64x2_extract_lane::<0>(v) as u64, du);
+            if o + 8 <= dst.len() {
+                dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+            } else {
+                store_le_upto7(dp.add(o), w0, du);
+            }
+            i += 8;
+            o += du;
+        }
+        let rem = n - i;
+        if rem > 0 {
+            let mut acc = 0u64;
+            let mut bit = 0u32;
+            for k in 0..rem {
+                let c = (*rp.add(i + k)).wrapping_sub(base) & mask_u8;
+                acc |= u64::from(c) << bit;
+                bit += du as u32;
+            }
+            let rem_bytes = dst.len() - o;
+            store_le_upto7(dp.add(o), acc, rem_bytes);
+        }
+    }
+}
+
+/// Packs the codes of a flat region; see [`Tier::pack`](super::Tier::pack). The vertical parts
+/// run 16 lanes at a time with compile-time constant shifts per depth; `d == 8` runs 16-byte
+/// SIMD subtracts.
+pub(super) fn pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
+    let n = ranks.len();
+    if n == 0 {
+        return;
+    }
+    if d == 8 {
+        assert!(dst.len() >= n);
+        let j = n & !15;
+        let bias = u8x16_splat(base);
+        let (dp, rp) = (dst.as_mut_ptr(), ranks.as_ptr());
+        let mut i = 0;
+        // SAFETY: i + 16 <= j <= n <= dst.len() (checked above).
+        unsafe {
+            while i < j {
+                st16(dp.add(i), u8x16_sub(ld16(rp.add(i)), bias));
+                i += 16;
+            }
+        }
+        for (o, &r) in dst[j..n].iter_mut().zip(&ranks[j..]) {
+            *o = r.wrapping_sub(base);
+        }
+        return;
+    }
+    if !(2..=7).contains(&d) {
+        return super::generic_pack::pack_generic(dst, ranks, d, base);
+    }
+    let du = usize::from(d);
+    let dst = &mut dst[..(n * du).div_ceil(8)];
+    let (n512, n128) = vert_split(n, d);
+    let (dst512, dst) = dst.split_at_mut(n512 * du / 8);
+    if n512 > 0 {
+        vert_pack(dst512, &ranks[..n512], d, base, 64);
+    }
+    let ranks = &ranks[n512..];
+    let (dst128, dst_nat) = dst.split_at_mut(n128 * du / 8);
+    if n128 > 0 {
+        vert_pack(dst128, &ranks[..n128], d, base, 16);
+    }
+    nat_pack_wasm(dst_nat, &ranks[n128..], d, base);
+}
+
+fn vert_pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8, ln: usize) {
+    match d {
+        2 => vert_pack_d::<2>(dst, ranks, base, ln),
+        3 => vert_pack_d::<3>(dst, ranks, base, ln),
+        4 => vert_pack_d::<4>(dst, ranks, base, ln),
+        5 => vert_pack_d::<5>(dst, ranks, base, ln),
+        6 => vert_pack_d::<6>(dst, ranks, base, ln),
+        7 => vert_pack_d::<7>(dst, ranks, base, ln),
+        _ => unreachable!(),
+    }
+}
+
+/// Packs `ranks.len()`, a multiple of 8*ln, codes into `ln`-lane vertical blocks with constant `D`.
+fn vert_pack_d<const D: usize>(dst: &mut [u8], ranks: &[u8], base: u8, ln: usize) {
+    debug_assert!(ln == 64 || ln == 16);
+    debug_assert_eq!(ranks.len() % (8 * ln), 0);
+    debug_assert_eq!(dst.len(), (ranks.len() / 8) * D);
+    let mask = u8x16_splat(((1u32 << D) - 1) as u8);
+    let bias = u8x16_splat(base);
+    let (mut bp, mut sp) = (dst.as_mut_ptr(), ranks.as_ptr());
+    let stride_in = 8 * ln;
+    let stride_out = ln * D;
+    // SAFETY: `ranks.len()` is a multiple of `8 * ln` and `dst.len() == (ranks.len() / 8) * D`.
+    unsafe {
+        let end = sp.add(ranks.len());
+        while sp < end {
+            let mut q = 0usize;
+            while q < ln {
+                let mut codes = [i8x16_splat(0); 8];
+                for (s, c) in codes.iter_mut().enumerate() {
+                    let v = ld16(sp.add(s * ln + q));
+                    *c = v128_and(u8x16_sub(v, bias), mask);
+                }
+                for j in 0..D {
+                    let mut acc = i8x16_splat(0);
+                    let mut first = true;
+                    for (s, &c) in codes.iter().enumerate() {
+                        let sh = (s * D) as i32 - (8 * j) as i32;
+                        if sh > -(D as i32) && sh < 8 {
+                            let v = if sh == 0 {
+                                c
+                            } else if sh > 0 {
+                                // `c` is already masked to D low bits, so when sh + D <= 8, i16x8_shl
+                                // cannot overflow into the next byte and needs no byte-shift mask.
+                                if (sh as usize) + D <= 8 {
+                                    i16x8_shl(c, sh as u32)
+                                } else {
+                                    u8x16_shl(c, sh as u32)
+                                }
+                            } else {
+                                u8x16_shr(c, (-sh) as u32)
+                            };
+                            acc = if first {
+                                first = false;
+                                v
+                            } else {
+                                v128_or(acc, v)
+                            };
+                        }
+                    }
+                    st16(bp.add(j * ln + q), acc);
+                }
+                q += 16;
+            }
+            sp = sp.add(stride_in);
+            bp = bp.add(stride_out);
+        }
+    }
+}
+
+/// `CTAB_BOTH[m]` packs both compaction tables for 8-bit mask `m` into one 16-byte vector:
+/// lanes `0..8` hold the indices of set bits (R-lanes), and lanes `8..16` hold the indices of
+/// clear bits (L-lanes), each padded with 0x80 (`i8x16_swizzle` zeroes lanes >= 16). One
+/// swizzle on `CTAB_BOTH[m]` therefore compacts BOTH sides of `part_full` at once (low u64 = R,
+/// high u64 = L), while `part_right` loads only the low 8 bytes.
+const fn ctabs_both() -> [[u8; 16]; 256] {
+    let mut t = [[0x80u8; 16]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let (mut qr, mut ql, mut k) = (0, 8, 0);
+        while k < 8 {
+            if m >> k & 1 != 0 {
+                t[m][qr] = k as u8;
+                qr += 1;
+            } else {
+                t[m][ql] = k as u8;
+                ql += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    t
+}
+
+static CTAB_BOTH: Row<256> = Row(ctabs_both());
+
+/// The R-only compaction index vector of mask `m` (lanes 0..8 valid; lanes 8..16 zero).
+#[inline(always)]
+fn ctab(m: u8) -> v128 {
+    // SAFETY: CTAB_BOTH holds 256 16-byte rows; lanes 0..8 are R-indices.
+    unsafe { v128_load64_zero(CTAB_BOTH.0[usize::from(m)].as_ptr().cast()) }
+}
+
+/// The paired R (lanes 0..8) and L (lanes 8..16) compaction index vector of mask `m`.
+#[inline(always)]
+fn ctab_both(m: u8) -> v128 {
+    // SAFETY: CTAB_BOTH holds 256 16-byte rows.
+    unsafe { ld16(CTAB_BOTH.0[usize::from(m)].as_ptr()) }
+}
+
+/// Unsigned `v <= tv` via `i8x16_eq(u8x16_sub_sat(v, tv), 0)` (`vpsubusb + vpcmpeqb`, 2 ops
+/// with a zero register instead of rematerializing a 64-bit `0x80..80` constant every iteration);
+/// callers invert the resulting scalar bitmask to get `v > thr`.
+#[inline(always)]
+fn u8x16_le_mask(v: v128, tv: v128, zero: v128) -> u16 {
+    i8x16_bitmask(i8x16_eq(u8x16_sub_sat(v, tv), zero))
+}
+
+/// Writes the bitmap of `rank > thr` and returns how many ranks are above it.
+#[inline(never)]
+pub(super) fn part_none(ranks: &[u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    assert!(bm.len() >= n.div_ceil(8));
+    let tv = u8x16_splat(thr);
+    let zero = i8x16_splat(0);
+    let r0 = ranks.as_ptr();
+    let (mut nr, mut rp, mut bmp) = (0usize, r0, bm.as_mut_ptr());
+    // SAFETY: 32 ranks are read while rp + 32 <= ranks + n; bm.len() >= ceil(n/8) (checked above).
+    unsafe {
+        let end32 = r0.add(n & !31);
+        while rp < end32 {
+            let b0 = u8x16_le_mask(ld16(rp), tv, zero) as u32;
+            let b1 = u8x16_le_mask(ld16(rp.add(16)), tv, zero) as u32;
+            let bits = !(b0 | (b1 << 16));
+            bmp.cast::<u32>().write_unaligned(bits.to_le());
+            nr += bits.count_ones() as usize;
+            rp = rp.add(32);
+            bmp = bmp.add(4);
+        }
+        let mut j = n & !31;
+        if j + 16 <= n {
+            let bits = !u8x16_le_mask(ld16(rp), tv, zero);
+            bmp.cast::<u16>().write_unaligned(bits.to_le());
+            nr += bits.count_ones() as usize;
+            rp = rp.add(16);
+            bmp = bmp.add(2);
+            j += 16;
+        }
+        if j + 8 <= n {
+            let bits = !(u8x16_le_mask(v128_load64_zero(rp.cast()), tv, zero) as u8);
+            *bmp = bits;
+            nr += bits.count_ones() as usize;
+            bmp = bmp.add(1);
+            j += 8;
+        }
+        if j < n {
+            let mut m = 0u8;
+            for k in 0..(n - j) {
+                if *r0.add(j + k) > thr {
+                    m |= 1 << k;
+                    nr += 1;
+                }
+            }
+            *bmp = m;
+        }
+        nr
+    }
+}
+
+/// Writes the bitmap of `rank > thr` and the above-threshold ranks, in order, to `right`.
+/// Processes 16 ranks per iteration using one vector compare/bitmask and two 8-lane swizzles
+/// (duplicating the high 8 bytes of `v` via `i64x2_shuffle::<1, 1>` avoids an `+8` offset vector).
+#[inline(never)]
+pub(super) fn part_right(ranks: &[u8], right: &mut [u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    assert!(right.len() >= n && bm.len() >= n.div_ceil(8));
+    let tv = u8x16_splat(thr);
+    let zero = i8x16_splat(0);
+    let (r0, w0) = (ranks.as_ptr(), right.as_mut_ptr());
+    let (mut rp, mut wp, mut bmp) = (r0, w0, bm.as_mut_ptr());
+    // SAFETY: 16 ranks are read while rp + 16 <= r0 + n; before every 8-byte half starting at j
+    // (j + 8 <= n), wp - w0 <= j so wp + 8 <= w0 + n <= w0 + right.len(); bitmap writes stay
+    // inside ceil(n/8) (both checked above).
+    unsafe {
+        let end16 = r0.add(n & !15);
+        while rp < end16 {
+            let v = ld16(rp);
+            rp = rp.add(16);
+            let bits = !u8x16_le_mask(v, tv, zero);
+            bmp.cast::<u16>().write_unaligned(bits.to_le());
+            bmp = bmp.add(2);
+            let (b0, b1) = (bits as u8, (bits >> 8) as u8);
+            let c0 = i8x16_swizzle(v, ctab(b0));
+            v128_store64_lane::<0>(c0, wp.cast());
+            wp = wp.add(b0.count_ones() as usize);
+            let c1 = i8x16_swizzle(i64x2_shuffle::<1, 1>(v, v), ctab(b1));
+            v128_store64_lane::<0>(c1, wp.cast());
+            wp = wp.add(b1.count_ones() as usize);
+        }
+        let mut i = n & !15;
+        if i + 8 <= n {
+            let v = v128_load64_zero(rp.cast());
+            let bits = !(u8x16_le_mask(v, tv, zero) as u8);
+            *bmp = bits;
+            bmp = bmp.add(1);
+            let c = i8x16_swizzle(v, ctab(bits));
+            v128_store64_lane::<0>(c, wp.cast());
+            wp = wp.add(bits.count_ones() as usize);
+            i += 8;
+        }
+        let mut nr = wp.offset_from(w0) as usize;
+        if i < n {
+            let mut m = 0u8;
+            for k in 0..(n - i) {
+                let v = *r0.add(i + k);
+                if v > thr {
+                    m |= 1 << k;
+                    *w0.add(nr) = v;
+                    nr += 1;
+                }
+            }
+            *bmp = m;
+        }
+        nr
+    }
+}
+
+/// Like [`part_right`], and compacts the ranks at or below `thr` in place into `ranks[..n-nr]`.
+#[inline(never)]
+pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    assert!(right.len() >= n && bm.len() >= n.div_ceil(8));
+    let tv = u8x16_splat(thr);
+    let zero = i8x16_splat(0);
+    let (r0, w0) = (ranks.as_mut_ptr(), right.as_mut_ptr());
+    let (mut rp, mut lp, mut wp, mut bmp) = (r0 as *const u8, r0, w0, bm.as_mut_ptr());
+    // SAFETY: all 16 ranks at rp..rp+16 are loaded into v before any in-place write; before every
+    // 8-byte half starting at j (j + 8 <= n), lp - r0 <= j and wp - w0 <= j, so both 8-byte stores
+    // stay strictly inside ranks[..n] and right[..n]; bitmap writes stay inside ceil(n/8) (checked
+    // above).
+    unsafe {
+        let end16 = r0.add(n & !15) as *const u8;
+        while rp < end16 {
+            let v = ld16(rp);
+            rp = rp.add(16);
+            let bits = !u8x16_le_mask(v, tv, zero);
+            bmp.cast::<u16>().write_unaligned(bits.to_le());
+            bmp = bmp.add(2);
+            let (b0, b1) = (bits as u8, (bits >> 8) as u8);
+            let (pc0, pc1) = (b0.count_ones() as usize, b1.count_ones() as usize);
+            // One swizzle compacts both R (low u64) and L (high u64) for each 8-byte half,
+            // halving table loads and `i8x16_swizzle` instructions (4 -> 2 per 16 ranks).
+            let p0 = i8x16_swizzle(v, ctab_both(b0));
+            v128_store64_lane::<0>(p0, wp.cast());
+            wp = wp.add(pc0);
+            v128_store64_lane::<1>(p0, lp.cast());
+            lp = lp.add(8 - pc0);
+            let p1 = i8x16_swizzle(i64x2_shuffle::<1, 1>(v, v), ctab_both(b1));
+            v128_store64_lane::<0>(p1, wp.cast());
+            wp = wp.add(pc1);
+            v128_store64_lane::<1>(p1, lp.cast());
+            lp = lp.add(8 - pc1);
+        }
+        let mut i = n & !15;
+        if i + 8 <= n {
+            let v = v128_load64_zero(rp.cast());
+            let bits = !(u8x16_le_mask(v, tv, zero) as u8);
+            *bmp = bits;
+            bmp = bmp.add(1);
+            let pc = bits.count_ones() as usize;
+            let p = i8x16_swizzle(v, ctab_both(bits));
+            v128_store64_lane::<0>(p, wp.cast());
+            v128_store64_lane::<1>(p, lp.cast());
+            wp = wp.add(pc);
+            lp = lp.add(8 - pc);
+            i += 8;
+        }
+        let mut right_n = wp.offset_from(w0) as usize;
+        let mut left = lp.offset_from(r0) as usize;
+        if i < n {
+            let mut m = 0u8;
+            for k in 0..(n - i) {
+                let v = *r0.add(i + k);
+                if v > thr {
+                    m |= 1 << k;
+                    *w0.add(right_n) = v;
+                    right_n += 1;
+                } else {
+                    *r0.add(left) = v;
+                    left += 1;
+                }
+            }
+            *bmp = m;
+        }
+        right_n
+    }
 }
