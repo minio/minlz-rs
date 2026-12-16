@@ -21,7 +21,10 @@
 //! content that it read rarely ([`refill`](DictBuilder::refill)). It then trims the phrase book,
 //! and at the SIMD levels adds dictionary tables (tables.rs). Each step is tested on the test
 //! samples, which give no content, phrases or tables, but choose between options. Pass 2 and the
-//! tables step read a stream in batches; every other step works on the samples in memory.
+//! tables step read a stream in batches; every other step works on the samples in memory. With
+//! [`whole_input`](DictBuilder::whole_input), all samples build, and every step tests on the whole
+//! input, which it reads in batches, and the content is the candidate of cover that does best
+//! there ([`whole_contents`](DictBuilder::whole_contents)).
 //!
 //! Every step encodes as Go's builds without assembly do, so the builder builds Go's dictionaries.
 //! The steps after the content take what the encoders do ([`Record`]): the entries they copy, the
@@ -62,7 +65,8 @@ const MAX_EFFORT: usize = 3;
 
 /// A dictionary that [`DictBuilder`] built for a level, and how it did on the test samples: the
 /// samples kept apart to test the dictionaries. They give no content, phrases or tables, but choose
-/// between options, such as which phrases to keep (see [`DictBuilder::build`]).
+/// between options, such as which phrases to keep (see [`DictBuilder::build`]). With
+/// [`DictBuilder::whole_input`], the test samples are the whole input.
 ///
 /// Equivalent to Go's `DictBuild`.
 #[derive(Clone, Debug)]
@@ -90,7 +94,8 @@ pub struct DictBuild {
     pub stored_tables: usize,
     /// The number of samples that the dictionary was built from, the same for each level.
     pub train_samples: usize,
-    /// The number of test samples, the same for each level.
+    /// The number of test samples, the same for each level. With [`DictBuilder::whole_input`],
+    /// the test samples are every block of the stream, or every sample.
     pub test_samples: usize,
     /// The size of the samples that the dictionary was built from.
     pub train_bytes: u64,
@@ -140,6 +145,7 @@ pub struct DictBuilder {
     effort: usize,
     memory: u64,
     concurrency: usize,
+    whole: bool,
 }
 
 impl DictBuilder {
@@ -157,6 +163,7 @@ impl DictBuilder {
             effort: MAX_EFFORT,
             memory: MEMORY,
             concurrency: 0,
+            whole: false,
         }
     }
 
@@ -271,6 +278,25 @@ impl DictBuilder {
         self
     }
 
+    /// Fits the dictionaries to the input itself, for dictionaries that will compress that input
+    /// alone, such as a large file compressed once with a dictionary of its own. With `on`, no
+    /// samples are kept apart to test: the dictionaries are built from all samples, and each
+    /// choice is tested on the whole input: every block of the stream of
+    /// [`build_stream`](Self::build_stream), or every sample of [`build`](Self::build), also those
+    /// beyond the [`memory`](Self::memory). The choices count the bytes that the content and the
+    /// phrase book take in the dictionary, as a stream that includes it holds them. The levels
+    /// keep their rules for phrase books (see [`max_phrases`](Self::max_phrases)). From effort 2,
+    /// the build also counts the uses of phrases on the whole input.
+    ///
+    /// That compresses the whole input about 100 times at each level, most of them to choose the
+    /// content, so builds take far longer on large input. A stream is read in batches of at least
+    /// one block for each encode that runs at once ([`concurrency`](Self::concurrency)), instead
+    /// of 64 MiB.
+    pub fn whole_input(mut self, on: bool) -> Self {
+        self.whole = on;
+        self
+    }
+
     /// Builds a dictionary for each level from `samples` of the data that the dictionaries will
     /// compress, such as records or files that are compressed one by one. Each level gets the
     /// dictionary that compresses its blocks best, so levels can get different ones. A dictionary
@@ -283,9 +309,10 @@ impl DictBuilder {
     /// many phrases to keep, and [`min_phrase_share`](Self::min_phrase_share) counts phrase uses on
     /// them. So their sizes estimate what to expect on other data. A generator with a fixed seed
     /// picks them, so samples in any order test fairly, and the same samples in the same order
-    /// give the same dictionaries. Samples should be like the blocks that the dictionaries will
-    /// compress. At least 2 are needed, of at most [`MAX_BLOCK_SIZE`] minus the content size each,
-    /// and those not kept apart to test need 8 bytes or more in all.
+    /// give the same dictionaries. [`whole_input`](Self::whole_input) keeps none apart, and fits
+    /// the dictionaries to the samples themselves. Samples should be like the blocks that the
+    /// dictionaries will compress. At least 2 are needed, of at most [`MAX_BLOCK_SIZE`] minus the
+    /// content size each, and those not kept apart to test need 8 bytes or more in all.
     ///
     /// Within one version of this crate, the same samples and options give the same dictionaries,
     /// whatever the concurrency. Other versions can build other dictionaries, with other IDs, from
@@ -304,13 +331,17 @@ impl DictBuilder {
                 s.len()
             )));
         }
-        let samples = samples::test_last(samples::spread(&samples, self.memory));
+        let input = samples;
+        let mut samples = samples::spread(&input, self.memory);
+        if !self.whole {
+            samples = samples::test_last(samples);
+        }
         // The build joins the samples, which can be the same memory more than once.
         if samples::bytes(&samples) > isize::MAX as u64 {
             return Err(invalid("minlz: samples too large for this platform".into()));
         }
         let lens: Vec<usize> = samples.iter().map(|s| s.len()).collect();
-        self.build_samples(&samples.concat(), &lens, None)
+        self.build_samples(&samples.concat(), &lens, None, &input)
     }
 
     /// Builds a dictionary for each level for the stream of `size` bytes in `r`, as
@@ -338,6 +369,9 @@ impl DictBuilder {
     /// whole if they are larger than the samples. It holds at most 64 MiB of the blocks it reads
     /// at a time.
     ///
+    /// With [`whole_input`](Self::whole_input), no samples are kept apart, and the build tests on
+    /// every block of the stream, which it reads many times.
+    ///
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] if an option, the levels, the block size or the size are out
@@ -363,14 +397,19 @@ impl DictBuilder {
                 "minlz: stream of {size} bytes too small for 2 blocks of {block} bytes"
             )));
         }
-        let (data, lens, pieces) = samples::stream_samples(r, size, block, self.memory)?;
+        let (data, lens, pieces) =
+            samples::stream_samples(r, size, block, self.memory, !self.whole)?;
         let stream = Stream {
             r: &r,
             size,
             block,
-            test: pieces[pieces.len() * 3 / 4..].to_vec(),
+            test: if self.whole {
+                Vec::new()
+            } else {
+                pieces[pieces.len() * 3 / 4..].to_vec()
+            },
         };
-        self.build_samples(&data, &lens, Some(&stream))
+        self.build_samples(&data, &lens, Some(&stream), &[])
     }
 
     /// Checks the options and the levels.
@@ -413,12 +452,14 @@ impl DictBuilder {
     }
 
     /// Builds the dictionaries of the samples in `data`, of the sizes `lens`, whose last quarter
-    /// are the test samples, of `stream` if they are its samples (Go `build`).
+    /// are the test samples, or with whole_input of all samples, of `stream` if they are its
+    /// samples, or else of the samples `input`, which whole_input tests on (Go `build`).
     fn build_samples(
         &self,
         data: &[u8],
         lens: &[usize],
         stream: Option<&Stream<'_>>,
+        input: &[&[u8]],
     ) -> io::Result<Vec<DictBuild>> {
         if lens.len() < 2 {
             return Err(invalid(format!(
@@ -433,8 +474,12 @@ impl DictBuilder {
             samples.push(s);
             rest = r;
         }
-        let (train, test) = samples.split_at(samples.len() * 3 / 4);
-        let (train_bytes, test_bytes) = (samples::bytes(train), samples::bytes(test));
+        let (train, test) = samples.split_at(if self.whole {
+            samples.len()
+        } else {
+            samples.len() * 3 / 4
+        });
+        let train_bytes = samples::bytes(train);
         if train_bytes < 8 {
             return Err(invalid(format!(
                 "minlz: {train_bytes} bytes in the samples not kept apart to test, but at least 8 are needed"
@@ -446,22 +491,33 @@ impl DictBuilder {
             0 => cpus,
             n => n.min(cpus),
         };
-        // Stream samples count a string once per sample.
-        let mut contents = self.contents(data, lens, stream.is_some(), workers)?;
+        // The test blocks (Go `testBlocks`).
+        let tests = match stream {
+            _ if !self.whole => Blocks::Mem(test),
+            Some(s) => Blocks::Stream(s, s.size, READ_BATCH.max(workers as u64 * s.block)),
+            None => Blocks::Mem(input),
+        };
+        let (test_samples, test_bytes) = match stream {
+            _ if !self.whole => (test.len(), samples::bytes(test)),
+            Some(s) => (s.size.div_ceil(s.block) as usize, s.size),
+            None => (input.len(), samples::bytes(input)),
+        };
         let block = train
             .iter()
             .map(|t| t.len())
             .chain(stream.map(|s| s.block as usize))
             .max()
             .unwrap_or(0);
-        let pb = phrases::PhraseBuilder::new(self, workers, train, test, block);
+        let pb = phrases::PhraseBuilder::new(self, workers, train, tests, block);
+        // Stream samples count a string once per sample.
+        let mut contents = self.contents(&pb, data, lens, stream.is_some(), workers)?;
         let (mut sizes, mut books, mut uses, mut others) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (&level, (content, _)) in self.levels.iter().zip(&contents) {
             let d = Dict::from_content(content, None)?;
             sizes.push((
-                encode_all(workers, test, level, None)?,
-                encode_all(workers, test, level, Some(&d))?,
+                encode_all(workers, &pb.test, level, None)?,
+                encode_all(workers, &pb.test, level, Some(&d))?,
             ));
             let ((b, u), o) = pb.book(content, level)?;
             books.push(b);
@@ -472,7 +528,8 @@ impl DictBuilder {
         let mut scale = 1;
         if self.effort >= 2 {
             let blocks = match stream {
-                Some(s) => Blocks::Stream(s, s.size),
+                _ if self.whole => pb.test,
+                Some(s) => Blocks::Stream(s, s.size, READ_BATCH),
                 None => Blocks::Mem(train),
             };
             let (counts, n) = self.count(workers, &blocks, &contents, &books)?;
@@ -485,7 +542,7 @@ impl DictBuilder {
             self.refill(
                 workers,
                 (train_data, train_lens),
-                test,
+                &pb,
                 &mut contents,
                 &counts,
                 n,
@@ -512,32 +569,30 @@ impl DictBuilder {
                 // book leave.
                 let (tr, te) = match stream {
                     Some(s) => {
-                        let tr = Blocks::Stream(s, samples::piece_budget(TABLE_BYTES, s.block));
-                        let whole = s.block > samples::BLOCK_START;
-                        (
-                            tr,
-                            if whole {
-                                Blocks::Test(s)
-                            } else {
-                                Blocks::Mem(test)
-                            },
-                        )
+                        let tr = Blocks::Stream(
+                            s,
+                            samples::piece_budget(TABLE_BYTES, s.block),
+                            READ_BATCH,
+                        );
+                        // With whole_input, the test blocks are whole already.
+                        let whole = s.block > samples::BLOCK_START && !self.whole;
+                        (tr, if whole { Blocks::Test(s) } else { pb.test })
                     }
-                    None => (Blocks::Mem(train), Blocks::Mem(test)),
+                    None => (Blocks::Mem(train), pb.test),
                 };
                 let (section, st) =
                     tables::build_tables(&dict, &tr, &te, level, self.tables, workers)?;
                 phrases = Some(st.test[0]);
                 if matches!(te, Blocks::Test(_)) {
                     // The tables were tested on the whole blocks that the test samples start.
-                    phrases = Some(encode_all(workers, test, level, Some(&dict))?);
+                    phrases = Some(encode_all(workers, &pb.test, level, Some(&dict))?);
                 }
                 if let Some(section) = section {
                     dict = tables::with_tables(&dict, Some(&section))?;
                     stored_tables = uvarint_len(section.len()) + section.len();
                 }
             }
-            let size = check(workers, test, &dict, level)?;
+            let size = check(workers, &pb.test, &dict, level)?;
             builds.push(DictBuild {
                 level,
                 dict,
@@ -549,7 +604,7 @@ impl DictBuilder {
                 stored_phrases,
                 stored_tables,
                 train_samples: train.len(),
-                test_samples: test.len(),
+                test_samples,
                 train_bytes,
                 test_bytes,
             });
@@ -651,15 +706,16 @@ impl DictBuilder {
     /// Replaces the bytes of the content of each level that copies and repeats read less than
     /// once per [`REFILL_PER`] of the n bytes of pass 2, in runs of at least [`REFILL_RUN`], by
     /// content that cover selects with the parameters of the level from the d-mers that the rest
-    /// lacks, in front of the rest. Each level takes the new content if that makes its test
-    /// samples smaller with its phrase book, and then sets the size with the content alone in
-    /// sizes again (Go `refill`).
+    /// lacks, in front of the rest. Each level takes the new content if that makes the test
+    /// blocks of pb smaller with its phrase book, with the bytes the content takes
+    /// ([`PhraseBuilder::stored`](phrases::PhraseBuilder::stored)), and then sets the size with
+    /// the content alone in sizes again (Go `refill`).
     #[allow(clippy::too_many_arguments)]
     fn refill(
         &self,
         workers: usize,
         (data, lens): (&[u8], &[usize]),
-        test: &[&[u8]],
+        pb: &phrases::PhraseBuilder<'_>,
         contents: &mut [(Vec<u8>, cover::Params)],
         counts: &[Count],
         n: u64,
@@ -708,22 +764,28 @@ impl DictBuilder {
             let next = [&add[..], keep].concat();
             let before = phrases::temp(&contents[l].0, &books[l])?;
             let after = phrases::temp(&next, &books[l])?;
-            if encode_all(workers, test, level, Some(&after))?
-                >= encode_all(workers, test, level, Some(&before))?
+            // The phrase book is the same for both.
+            if encode_all(workers, &pb.test, level, Some(&after))?
+                + pb.stored(&next, &[], &[], level)
+                >= encode_all(workers, &pb.test, level, Some(&before))?
+                    + pb.stored(&contents[l].0, &[], &[], level)
             {
                 continue;
             }
             let d = Dict::from_content(&next, None)?;
-            sizes[l].1 = encode_all(workers, test, level, Some(&d))?;
+            sizes[l].1 = encode_all(workers, &pb.test, level, Some(&d))?;
             contents[l].0 = next;
         }
         Ok(())
     }
 
     /// Returns the content of each level, selected from the samples by cover's `optimize`, which
-    /// tests on their last quarter, and the parameters it selected them with (Go `contents`).
+    /// tests on their last quarter, or with whole_input by
+    /// [`whole_contents`](Self::whole_contents), and the parameters it selected them with (Go
+    /// `contents`).
     fn contents(
         &self,
+        pb: &phrases::PhraseBuilder<'_>,
         data: &[u8],
         lens: &[usize],
         per_sample: bool,
@@ -735,6 +797,9 @@ impl DictBuilder {
             workers,
             ..Default::default()
         };
+        if self.whole {
+            return self.whole_contents(pb, data, lens, &o, workers);
+        }
         cover::optimize(data, lens, self.content, &o, |content, test, l| {
             // The content and the samples are within the limits of from_content and encode.
             let d = Dict::from_content(content, None).expect("content within its limit");
@@ -747,6 +812,38 @@ impl DictBuilder {
                 .sum()
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    /// Returns the content of each level, of those that cover selects from the samples with the
+    /// candidates of `o`, that compresses the test blocks of pb least, with the bytes it takes in
+    /// a dictionary, and the parameters it was selected with. Ties go to the first candidate, as
+    /// in cover's `optimize` (Go `wholeContents`).
+    fn whole_contents(
+        &self,
+        pb: &phrases::PhraseBuilder<'_>,
+        data: &[u8],
+        lens: &[usize],
+        o: &cover::OptimizeParams,
+        workers: usize,
+    ) -> io::Result<Vec<(Vec<u8>, cover::Params)>> {
+        let cands = cover::candidates(data, lens, self.content, o)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut best: Vec<Option<(u64, usize)>> = vec![None; self.levels.len()];
+        for (i, (c, _)) in cands.iter().enumerate() {
+            let d = Dict::from_content(c, None)?;
+            // Without entries, the level doesn't change the bytes.
+            let stored = pb.stored(c, &[], &[], self.levels[0]);
+            for (b, &level) in best.iter_mut().zip(&self.levels) {
+                let size = encode_all(workers, &pb.test, level, Some(&d))? + stored;
+                if b.is_none_or(|b| size < b.0) {
+                    *b = Some((size, i));
+                }
+            }
+        }
+        Ok(best
+            .into_iter()
+            .map(|b| cands[b.expect("a candidate for each level").1].clone())
+            .collect())
     }
 }
 
@@ -775,8 +872,8 @@ fn uvarint_len(v: usize) -> usize {
     (usize::BITS - (v | 1).leading_zeros()).div_ceil(7) as usize
 }
 
-/// The most bytes of blocks that pass 2 reads of a stream at once, unless a block is larger (Go
-/// `dictReadBatch`).
+/// The most bytes of blocks that the builder reads of a stream at once, unless a block is larger,
+/// or with whole_input, the test blocks take a block for each worker (Go `dictReadBatch`).
 const READ_BATCH: u64 = 64 << 20;
 
 /// Reports whether the encoders of level report their copies: those of Smallest, Ultra and the
@@ -815,46 +912,48 @@ struct Stream<'r> {
     test: Vec<samples::Piece>,
 }
 
-/// The blocks that pass 2 and the tables step encode (Go `dtBlocks`).
+/// The blocks that the builder encodes: the test blocks, and those of pass 2 and the tables step
+/// (Go `dtBlocks`).
+#[derive(Clone, Copy)]
 enum Blocks<'a> {
     /// Samples in memory.
     Mem(&'a [&'a [u8]]),
     /// The whole blocks of a stream spread evenly over it, at most the budget, but not those of
-    /// the test samples (Go `dictStream.blocks`).
-    Stream(&'a Stream<'a>, u64),
+    /// the test samples (Go `dictStream.blocks`), read up to the batch of bytes at a time.
+    Stream(&'a Stream<'a>, u64, u64),
     /// The whole blocks of a stream that its test samples start.
     Test(&'a Stream<'a>),
 }
 
 impl Blocks<'_> {
-    /// Gives f the blocks, in order, some at a time: those of a stream up to [`READ_BATCH`] bytes
-    /// of them at a time, or one block (Go `dtMem` and `dictRead`). The blocks of a stream are
-    /// listed when read.
+    /// Gives f the blocks, in order, some at a time: those of a stream up to its batch of bytes
+    /// of them at a time, [`READ_BATCH`] for the test samples, or one block (Go `dtMem` and
+    /// `dictRead`). The blocks of a stream are listed for each read.
     fn each(&self, mut f: impl FnMut(&[&[u8]]) -> io::Result<()>) -> io::Result<()> {
-        let (s, pieces) = match *self {
+        let (s, pieces, batch) = match *self {
             Blocks::Mem([]) => return Ok(()),
             Blocks::Mem(b) => return f(b),
-            Blocks::Stream(s, budget) => {
+            Blocks::Stream(s, budget, batch) => {
                 let test: HashSet<u64> = s.test.iter().map(|p| p.off).collect();
                 let pieces: Vec<samples::Piece> = samples::pieces(s.size, s.block, s.block, budget)
                     .into_iter()
                     .filter(|p| !test.contains(&p.off))
                     .collect();
-                (s, pieces)
+                (s, pieces, batch)
             }
             Blocks::Test(s) => {
                 let pieces = s.test.iter().map(|p| samples::Piece {
                     off: p.off,
                     n: s.block.min(s.size - p.off),
                 });
-                (s, pieces.collect())
+                (s, pieces.collect(), READ_BATCH)
             }
         };
         let mut buf = Vec::new();
         let mut ps = &pieces[..];
         while !ps.is_empty() {
             let (mut n, mut size) = (1, ps[0].n);
-            while n < ps.len() && size + ps[n].n <= READ_BATCH {
+            while n < ps.len() && size + ps[n].n <= batch {
                 (size, n) = (size + ps[n].n, n + 1);
             }
             buf.resize(size as usize, 0);
@@ -1077,42 +1176,70 @@ fn parallel<S: Send>(
     })
 }
 
+/// Calls `f(state, i, block)` with the number and the bytes of each of `blocks`, a batch at a time
+/// as [`parallel`] does, and gives `done` the states of each batch (Go `phraseBuilder.each`).
+fn each<S: Send>(
+    workers: usize,
+    blocks: &Blocks<'_>,
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, usize, &[u8]) -> io::Result<()> + Sync,
+    mut done: impl FnMut(Vec<S>),
+) -> io::Result<()> {
+    let mut first = 0;
+    blocks.each(|bs| {
+        done(parallel(workers, bs.len(), &init, |s, i| {
+            f(s, first + i, bs[i])
+        })?);
+        first += bs.len();
+        Ok(())
+    })
+}
+
 /// Encodes `blocks` at `level` with `d`, or without a dictionary, and returns their total size
 /// (Go `phraseBuilder.encode`).
-fn encode_all(workers: usize, blocks: &[&[u8]], level: Level, d: Option<&Dict>) -> io::Result<u64> {
-    let sizes = parallel(
+fn encode_all(
+    workers: usize,
+    blocks: &Blocks<'_>,
+    level: Level,
+    d: Option<&Dict>,
+) -> io::Result<u64> {
+    let mut total = 0;
+    each(
         workers,
-        blocks.len(),
+        blocks,
         || (0, Vec::new()),
-        |(size, blk), i| {
-            encode(d, blk, blocks[i], level)?;
+        |(size, blk), _, src| {
+            encode(d, blk, src, level)?;
             *size += blk.len() as u64;
             Ok(())
         },
+        |sizes| total += sizes.iter().map(|s| s.0).sum::<u64>(),
     )?;
-    Ok(sizes.iter().map(|s| s.0).sum())
+    Ok(total)
 }
 
-/// Encodes the test samples at `level` with `d`, checks that they decode, and returns their size
+/// Encodes the test blocks at `level` with `d`, checks that they decode, and returns their size
 /// (Go `phraseBuilder.check`).
-fn check(workers: usize, test: &[&[u8]], d: &Dict, level: Level) -> io::Result<u64> {
-    let sizes = parallel(
+fn check(workers: usize, test: &Blocks<'_>, d: &Dict, level: Level) -> io::Result<u64> {
+    let mut total = 0;
+    each(
         workers,
-        test.len(),
+        test,
         || (0, Vec::new(), Vec::new()),
-        |(size, blk, out), i| {
-            encode(Some(d), blk, test[i], level)?;
+        |(size, blk, out), i, src| {
+            encode(Some(d), blk, src, level)?;
             *size += blk.len() as u64;
             match d.decode(out, blk) {
-                Ok(()) if out == test[i] => Ok(()),
+                Ok(()) if out == src => Ok(()),
                 r => Err(io::Error::other(format!(
                     "minlz: test sample {i} doesn't decode with its dictionary: {}",
                     r.map_or_else(|e| e.to_string(), |()| "other bytes".into())
                 ))),
             }
         },
+        |sizes| total += sizes.iter().map(|s| s.0).sum::<u64>(),
     )?;
-    Ok(sizes.iter().map(|s| s.0).sum())
+    Ok(total)
 }
 
 /// Stores `b` in the smallest of a stored, a classic and a SIMD block at the levels that compress

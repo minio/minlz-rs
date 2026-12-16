@@ -235,17 +235,21 @@ pub(super) fn test_last<T>(samples: Vec<T>) -> Vec<T> {
 
 /// Reads the samples of the stream of `size` bytes in `r` with blocks of `block` bytes: the first
 /// [`BLOCK_START`] bytes of blocks spread evenly over it, at most `budget` bytes (see
-/// [`piece_budget`]), with the test samples, a quarter, at the end. They are read into one buffer,
-/// in order, which the build trains on without a copy. It returns the buffer, the size of each
-/// sample, and where they are (Go `dictStreamSamples`).
+/// [`piece_budget`]), with `test` the test samples, a quarter, at the end. They are read into one
+/// buffer, in order, which the build trains on without a copy. It returns the buffer, the size of
+/// each sample, and where they are (Go `dictStreamSamples`).
 pub(super) fn stream_samples<R: ReadAt + ?Sized>(
     r: &R,
     size: u64,
     block: u64,
     budget: u64,
+    test: bool,
 ) -> io::Result<(Vec<u8>, Vec<usize>, Vec<Piece>)> {
     let n = BLOCK_START.min(block);
-    let pieces = test_last(pieces(size, block, n, piece_budget(budget, n)));
+    let mut pieces = pieces(size, block, n, piece_budget(budget, n));
+    if test {
+        pieces = test_last(pieces);
+    }
     let total = pieces.iter().map(|p| p.n).sum::<u64>();
     if total > isize::MAX as u64 {
         return Err(super::invalid(

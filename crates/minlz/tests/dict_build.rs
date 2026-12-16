@@ -101,6 +101,7 @@ struct Opts {
     share: Option<f64>,
     phrase_size: Option<usize>,
     any_level: bool,
+    whole: bool,
 }
 
 /// Without phrase books and tables.
@@ -111,6 +112,7 @@ const NONE: Opts = Opts {
     share: None,
     phrase_size: None,
     any_level: false,
+    whole: false,
 };
 
 const CLASSIC: [Level; 5] = [
@@ -384,6 +386,84 @@ fn cases() -> Vec<Case> {
                 ..Opts::default()
             },
         },
+        // Fitted to the whole input, which each choice encodes: the samples beyond the memory too.
+        Case {
+            name: "whole",
+            input: Input::Samples(rec8().into_iter().take(64).collect()),
+            levels: &[Level::Fastest, Level::Smallest, Level::BalancedSimd],
+            content: 4 << 10,
+            efforts: &[1, 3],
+            opts: Opts {
+                memory: Some(64 << 10),
+                whole: true,
+                ..Opts::default()
+            },
+        },
+        Case {
+            name: "whole-stream",
+            input: Input::Stream(records[..128 << 10].to_vec(), (16 << 10) + (4 << 10)),
+            levels: &[Level::Balanced, Level::Ultra, Level::FastestSimd],
+            content: 4 << 10,
+            efforts: &[1, 3],
+            opts: Opts {
+                any_level: true,
+                whole: true,
+                ..Opts::default()
+            },
+        },
+        // The share and the size limit, where the stored bytes count the entries of Smallest.
+        Case {
+            name: "whole-trim",
+            input: Input::Samples(rec8().into_iter().take(64).collect()),
+            levels: &[Level::Fastest, Level::FastestSimd],
+            content: 4 << 10,
+            efforts: &[2],
+            opts: Opts {
+                share: Some(0.0005),
+                phrase_size: Some(4000),
+                any_level: true,
+                whole: true,
+                ..Opts::default()
+            },
+        },
+        // refine_keyed and the levels with phrase tables count the bytes of the phrase book.
+        Case {
+            name: "whole-keyed",
+            input: Input::Stream(text.clone(), (1 << 10) + (1 << 10)),
+            levels: &[Level::Fastest, Level::Balanced, Level::FastestSimd],
+            content: 1 << 10,
+            efforts: &[1],
+            opts: Opts {
+                any_level: true,
+                whole: true,
+                ..Opts::default()
+            },
+        },
+        // Whether trim keeps the entries that a share leaves counts the bytes of the phrase book.
+        Case {
+            name: "whole-share",
+            input: Input::Stream(text.clone(), (1 << 10) + (1 << 10)),
+            levels: &[Level::Smallest, Level::SmallestSimd],
+            content: 1 << 10,
+            efforts: &[1],
+            opts: Opts {
+                share: Some(0.0005),
+                whole: true,
+                ..Opts::default()
+            },
+        },
+        // Refill counts the bytes of the content.
+        Case {
+            name: "whole-refill",
+            input: Input::Stream(records.clone(), (8 << 10) + (32 << 10)),
+            levels: &[Level::Balanced],
+            content: 32 << 10,
+            efforts: &[3],
+            opts: Opts {
+                whole: true,
+                ..Opts::default()
+            },
+        },
     ]
 }
 
@@ -415,7 +495,8 @@ fn rust_builds(c: &Case, effort: usize, concurrency: usize) -> Vec<DictBuild> {
         .max_content_size(c.content)
         .effort(effort)
         .concurrency(concurrency)
-        .phrases_any_level(o.any_level);
+        .phrases_any_level(o.any_level)
+        .whole_input(o.whole);
     if let Some(m) = o.memory {
         b = b.memory(m);
     }
@@ -488,6 +569,9 @@ fn go_builds(go: &Path, dir: &Path, c: &Case, effort: usize) -> Vec<(String, Vec
     }
     if o.any_level {
         cmd.arg("-anylevel");
+    }
+    if o.whole {
+        cmd.arg("-whole");
     }
     let res = cmd.arg(&out).arg(&input).output().unwrap();
     assert!(

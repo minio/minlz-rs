@@ -12,7 +12,7 @@
 //	dictgo fixtures [-text FILE] ZIP
 //	dictgo strip DICT OUT                               DICT without its phrase book and comment (a new ID)
 //
-// BUILD OPTIONS: -size N -effort N -concurrency N -memory N -phrases N -tables N -share F -phrasesize N -anylevel
+// BUILD OPTIONS: -size N -effort N -concurrency N -memory N -phrases N -tables N -share F -phrasesize N -anylevel -whole
 // (each unset or 0 for the default, -phrases and -tables -1). With -pack, each SAMPLE file of build holds samples, each a uvarint of its size and
 // its bytes, which avoids command lines too long for many samples. Both print per level a line
 // "L<level> <id> <n> bytes, ..." and a line "fields <level> <id> <n> <the DictBuild fields from Without to TestBytes>".
@@ -82,6 +82,7 @@ func main() {
 	share := fs.Float64("share", 0, "least share of phrase uses, 0 for none")
 	phraseSize := fs.Int("phrasesize", 0, "most bytes of a phrase book, 0 for no limit")
 	anyLevel := fs.Bool("anylevel", false, "phrase books usable at every level")
+	whole := fs.Bool("whole", false, "fit the dictionaries to the whole input")
 	text := fs.String("text", "testdata/Mark.Twain-Tom.Sawyer.txt", "Tom Sawyer text, for fixtures")
 	check(fs.Parse(os.Args[2:]))
 	var opts []minlz.DictBuildOption
@@ -111,6 +112,9 @@ func main() {
 	}
 	if *anyLevel {
 		opts = append(opts, minlz.DictBuildPhrasesAnyLevel(true))
+	}
+	if *whole {
+		opts = append(opts, minlz.DictBuildWholeInput(true))
 	}
 	switch cmd, n := os.Args[1], fs.NArg(); {
 	case cmd == "new" && n == 2:

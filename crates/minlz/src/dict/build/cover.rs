@@ -105,10 +105,11 @@ impl Default for OptimizeParams {
     }
 }
 
-/// Errors of `fast_cover`, [`refill`] and [`optimize`].
+/// Errors of `fast_cover`, [`refill`], [`optimize`] and [`candidates`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
-    /// Parameters out of range for the content size; for [`optimize`], every candidate.
+    /// Parameters out of range for the content size; for [`optimize`] and [`candidates`], every
+    /// candidate.
     Params,
     /// The training samples hold fewer than 8 bytes.
     Samples,
@@ -188,8 +189,7 @@ pub(super) fn refill(
 /// the zstd-compressed size of each test sample. Ties go to the first candidate, in zstd's order:
 /// d, then k, ascending. The number of workers doesn't change the result.
 ///
-/// Memory: the d-mer counts of the training samples, a copy of those and the window counts per
-/// worker, and the contents of each d's candidates.
+/// Memory: as [`candidates`] of the first 75%.
 pub(super) fn optimize(
     data: &[u8],
     lens: &[usize],
@@ -197,9 +197,6 @@ pub(super) fn optimize(
     o: &OptimizeParams,
     score: impl Fn(&[u8], &[&[u8]], usize) -> i64 + Sync,
 ) -> Result<Vec<(Vec<u8>, Params)>, Error> {
-    let (d_min, d_max) = o.d.map_or((6, 8), |d| (d, d));
-    let (k_min, k_max) = o.k.map_or((50, 2000), |k| (k, k));
-    let step = ((k_max - k_min) / o.steps.max(1)).max(1);
     let n = lens.len() * 3 / 4;
     let (train, mut rest) = data.split_at(lens[..n].iter().sum());
     let test: Vec<&[u8]> = lens[n..]
@@ -210,11 +207,63 @@ pub(super) fn optimize(
             s
         })
         .collect();
-    if train.len() < 8 {
+    let cands = candidates(train, &lens[..n], size, o)?;
+    let levels = o.levels.max(1);
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some((content, _)) = cands.get(i) else {
+                return done;
+            };
+            let scores: Vec<i64> = (0..levels).map(|l| score(content, &test, l)).collect();
+            done.push((i, scores));
+        }
+    };
+    let mut done: Vec<_> = thread::scope(|s| {
+        let workers: Vec<_> = (0..o.workers.clamp(1, cands.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    done.sort_unstable_by_key(|c| c.0);
+    let mut best: Vec<Option<(i64, usize)>> = vec![None; levels];
+    for (i, scores) in done {
+        for (b, s) in best.iter_mut().zip(scores) {
+            if b.is_none_or(|b| s < b.0) {
+                *b = Some((s, i));
+            }
+        }
+    }
+    Ok(best
+        .into_iter()
+        .map(|b| cands[b.expect("a candidate for each level").1].clone())
+        .collect())
+}
+
+/// Returns the content that fastCover selects from the samples with each candidate that
+/// [`optimize`] tries, with the candidate, in its order. `o.levels` is not used. `o.workers`
+/// contents are built at once (Go `Candidates`).
+///
+/// Memory: the d-mer counts of the samples, a copy of those and the window counts per worker, and
+/// the contents of all candidates.
+pub(super) fn candidates(
+    data: &[u8],
+    lens: &[usize],
+    size: usize,
+    o: &OptimizeParams,
+) -> Result<Vec<(Vec<u8>, Params)>, Error> {
+    let (d_min, d_max) = o.d.map_or((6, 8), |d| (d, d));
+    let (k_min, k_max) = o.k.map_or((50, 2000), |k| (k, k));
+    let step = ((k_max - k_min) / o.steps.max(1)).max(1);
+    if data.len() < 8 {
         return Err(Error::Samples);
     }
-    let levels = o.levels.max(1);
-    let mut best: Vec<Option<(i64, Vec<u8>, Params)>> = vec![None; levels];
+    let mut all = Vec::new();
     for d in (d_min..=d_max).step_by(2) {
         let cands: Vec<Params> = (k_min..=k_max)
             .step_by(step)
@@ -230,7 +279,7 @@ pub(super) fn optimize(
         if cands.is_empty() {
             continue;
         }
-        let t = Trainer::new(train, &lens[..n], &cands[0]);
+        let t = Trainer::new(data, lens, &cands[0]);
         let next = AtomicUsize::new(0);
         let work = || {
             let (mut freqs, mut seg) = (vec![0; t.freqs.len()], vec![0; t.freqs.len()]);
@@ -239,9 +288,7 @@ pub(super) fn optimize(
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(c) = cands.get(i) else { return done };
                 freqs.copy_from_slice(&t.freqs);
-                let content = t.build(size, c.k, &mut freqs, &mut seg);
-                let scores: Vec<i64> = (0..levels).map(|l| score(&content, &test, l)).collect();
-                done.push((i, content, scores));
+                done.push((i, t.build(size, c.k, &mut freqs, &mut seg)));
             }
         };
         let mut done: Vec<_> = thread::scope(|s| {
@@ -254,17 +301,12 @@ pub(super) fn optimize(
                 .collect()
         });
         done.sort_unstable_by_key(|c| c.0);
-        for (i, content, scores) in done {
-            for (b, s) in best.iter_mut().zip(scores) {
-                if b.as_ref().is_none_or(|b| s < b.0) {
-                    *b = Some((s, content.clone(), cands[i]));
-                }
-            }
-        }
+        all.extend(done.into_iter().map(|(i, content)| (content, cands[i])));
     }
-    best.into_iter()
-        .map(|b| b.map(|(_, c, p)| (c, p)).ok_or(Error::Params))
-        .collect()
+    if all.is_empty() {
+        return Err(Error::Params);
+    }
+    Ok(all)
 }
 
 /// The training data and its d-mer counts for one d.

@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::io;
 
 use super::samples::{self, PIECE_MIN, Piece, ReadAt};
-use super::{DictBuild, DictBuilder, ID_SIZE, MAX_BLOCK_SIZE, parallel};
+use super::{DictBuild, DictBuilder, ID_SIZE, MAX_BLOCK_SIZE, cover, parallel, store_smallest};
 use crate::pcg::Pcg;
 use crate::{Dict, Level, reference};
 
@@ -488,6 +488,111 @@ fn build_stream() {
     assert_eq!(e.to_string(), "read failed");
 }
 
+/// Go `TestDictBuildWholeInput`: with whole_input, builds of a stream and of samples train on all
+/// samples and test on the whole input, also samples beyond the memory, and are the same at any
+/// concurrency. At effort 1, which keeps the content it chose, no candidate of cover compresses
+/// the whole input to fewer bytes with the content it stores.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn whole_input() {
+    let content = 4 << 10;
+    let (size, block, levels) = (512 << 10, 32 << 10, [Level::Fastest, Level::BalancedSimd]);
+    let data = records(7, size);
+    let blocks: Vec<&[u8]> = data.chunks(block).collect();
+    for effort in [3, 1] {
+        let b = DictBuilder::new(&levels)
+            .max_content_size(content)
+            .effort(effort)
+            .whole_input(true);
+        let builds = b
+            .clone()
+            .concurrency(4)
+            .build_stream(&data, size as u64, block + content)
+            .unwrap();
+        // Blocks of block bytes are sampled whole, and all build.
+        let r = &builds[0];
+        assert_eq!(
+            (r.train_samples, r.train_bytes),
+            (blocks.len(), size as u64)
+        );
+        check_builds(&builds, &levels, &blocks);
+        let again = b
+            .concurrency(1)
+            .build_stream(&data, size as u64, block + content);
+        same(&builds, &again.unwrap());
+        if effort > 1 {
+            continue;
+        }
+        let lens: Vec<usize> = blocks.iter().map(|b| b.len()).collect();
+        let o = cover::OptimizeParams {
+            per_sample: true,
+            workers: 4,
+            ..Default::default()
+        };
+        let cands = cover::candidates(&data, &lens, content, &o).unwrap();
+        // The bytes of the whole input with c at the level of r, and of c as a dictionary stores
+        // it. The first level only, as this compresses the input once for each candidate.
+        let whole = |c: &[u8]| {
+            let d = Dict::from_content(c, None).unwrap();
+            let mut blk = Vec::new();
+            let n: usize = blocks
+                .iter()
+                .map(|b| {
+                    d.encode(&mut blk, b, r.level, None).unwrap();
+                    blk.len()
+                })
+                .sum();
+            n + store_smallest(c).len()
+        };
+        let chosen = whole(r.dict.content().bytes());
+        for (i, (c, _)) in cands.iter().enumerate() {
+            let n = whole(c);
+            assert!(
+                n >= chosen,
+                "{:?}: candidate {i} gives {n} bytes, the chosen content {chosen}",
+                r.level
+            );
+        }
+    }
+
+    // Samples test on all samples, also those that the memory leaves out of the build.
+    let samples = record_samples(24, 8 << 10);
+    let refs: Vec<&[u8]> = samples.iter().map(|s| &s[..]).collect();
+    let b = DictBuilder::new(&levels)
+        .max_content_size(content)
+        .whole_input(true)
+        .concurrency(4);
+    let builds = b.build(&samples).unwrap();
+    let r = &builds[0];
+    assert_eq!(
+        (r.train_samples, r.train_bytes),
+        (refs.len(), samples::bytes(&refs))
+    );
+    check_builds(&builds, &levels, &refs);
+    // The entries for the other levels follow every choice of the phrase books.
+    let builds = b.phrases_any_level(true).build(&samples).unwrap();
+    check_builds(&builds, &levels, &refs);
+    let memory = samples::bytes(&refs) / 3;
+    let builds = DictBuilder::new(&levels[..1])
+        .max_content_size(content)
+        .whole_input(true)
+        .concurrency(4)
+        .memory(memory)
+        .build(&samples)
+        .unwrap();
+    let spread = samples::spread(&refs, memory);
+    let r = &builds[0];
+    assert_eq!(
+        (r.train_samples, r.train_bytes, r.test_samples, r.test_bytes),
+        (
+            spread.len(),
+            samples::bytes(&spread),
+            refs.len(),
+            samples::bytes(&refs)
+        )
+    );
+}
+
 /// Go `TestDictPieces`: [`samples::pieces`] takes the samples that a walk over every block takes,
 /// which the dictionaries and their IDs depend on, and skips the blocks of a 1 TiB stream that a
 /// small budget leaves.
@@ -559,13 +664,14 @@ fn stream_samples() {
     }
     // Blocks shorter than BLOCK_START are samples as a whole: here the 6th and the last, which of
     // 2 is the test sample.
-    let (buf, lens, _) = samples::stream_samples(&file, file.len() as u64, 1000, 2000).unwrap();
+    let (buf, lens, _) =
+        samples::stream_samples(&file, file.len() as u64, 1000, 2000, true).unwrap();
     assert_eq!(lens, [1000, 300]);
     assert_eq!(buf, [&file[5000..6000], &file[10000..]].concat());
     // Samples of a few bytes count PIECE_MIN bytes each against the budget, for what each takes
     // besides its bytes.
     let tiny = vec![0; 1 << 20];
-    let (_, lens, _) = samples::stream_samples(&tiny, tiny.len() as u64, 1, 1 << 16).unwrap();
+    let (_, lens, _) = samples::stream_samples(&tiny, tiny.len() as u64, 1, 1 << 16, true).unwrap();
     assert_eq!(lens.len() as u64, (1 << 16) / PIECE_MIN);
 
     // A quarter of the samples, rounded up, are the test samples, not the last of 3 or more, each

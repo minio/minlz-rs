@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 
 use super::{
-    DictBuilder, Record, assemble, encode, encode_all, encode_rec, parallel, samples,
+    Blocks, DictBuilder, Record, assemble, each, encode, encode_all, encode_rec, parallel, samples,
     store_smallest,
 };
 use crate::block::{self, Level};
@@ -118,11 +118,15 @@ pub(super) struct PhraseBuilder<'a> {
     rounds: usize,
     /// The training blocks spread evenly up to the budget of the effort.
     pub(super) train: Vec<&'a [u8]>,
-    pub(super) test: &'a [&'a [u8]],
+    /// The test blocks.
+    pub(super) test: Blocks<'a>,
     /// The size of the largest blocks, which refine_keyed fits the phrase tables to.
     block: usize,
     /// Adds the entries that Smallest uses to the phrase books of the levels with phrase tables.
     any_level: bool,
+    /// Counts the bytes that the content and the phrase book take in a dictionary in each choice
+    /// ([`PhraseBuilder::stored`]).
+    whole: bool,
     /// The candidates, collected at the first build that needs them.
     cands: OnceCell<Vec<Vec<u8>>>,
 }
@@ -134,7 +138,7 @@ impl<'a> PhraseBuilder<'a> {
         b: &DictBuilder,
         workers: usize,
         train: &[&'a [u8]],
-        test: &'a [&'a [u8]],
+        test: Blocks<'a>,
         block: usize,
     ) -> Self {
         let e = &EFFORTS[b.effort - 1];
@@ -149,6 +153,7 @@ impl<'a> PhraseBuilder<'a> {
             test,
             block,
             any_level: b.phrases_any,
+            whole: b.whole,
             cands: OnceCell::new(),
         }
     }
@@ -167,7 +172,7 @@ impl<'a> PhraseBuilder<'a> {
         if !self.any_level || keys(level, self.block, content.len()).is_none() {
             return Ok((book, Vec::new()));
         }
-        let all = self.uses(&self.train, Level::Smallest, content, &refs)?;
+        let all = self.uses(&Blocks::Mem(&self.train), Level::Smallest, content, &refs)?;
         Ok((book, by_uses(&refs, &all).0))
     }
 
@@ -190,45 +195,82 @@ impl<'a> PhraseBuilder<'a> {
         scale: u64,
         content_size: u64,
     ) -> io::Result<(Dict, usize, usize)> {
-        let mut ents = if ents.is_empty() {
+        let ents = if ents.is_empty() {
             Vec::new()
         } else {
-            self.trim(content, ents, uses, level, content_size, scale)?
+            self.trim(content, ents, uses, others, level, content_size, scale)?
         };
         let own = ents.len();
-        if !others.is_empty() {
-            let have: HashSet<&[u8]> = ents.iter().copied().collect();
-            for &e in others {
-                if ents.len() == self.entries {
-                    break;
-                }
-                if !have.contains(e) {
-                    ents.push(e);
-                }
-            }
-            if self.size > 0 {
-                // trim kept the level's entries within the size. The others are added by
-                // bisection, as by_size does, probing as Go's sort.Search does.
-                let over = |m: usize| {
-                    section(&layout(&ents[..own + m + 1], level, own), store_small).len()
-                        > self.size
-                };
-                let (mut lo, mut hi) = (0, ents.len() - own);
-                while lo < hi {
-                    let m = (lo + hi) / 2;
-                    if over(m) {
-                        hi = m;
-                    } else {
-                        lo = m + 1;
-                    }
-                }
-                ents.truncate(own + lo);
-            }
-        }
+        let ents = self.with_others(&ents, others, level);
         let book = (!ents.is_empty()).then(|| section(&layout(&ents, level, own), store_smallest));
         let stored = store_smallest(content);
         let d = super::super::parse(assemble(&stored, book.as_deref()).into())?;
         Ok((d, stored.len(), book.map_or(0, |b| b.len())))
+    }
+
+    /// Returns ents followed by the entries of others that ents leaves out, in order, as many as
+    /// the limits on entries and size allow (Go `withOthers`).
+    fn with_others<'e>(
+        &self,
+        ents: &[&'e [u8]],
+        others: &[&'e [u8]],
+        level: Level,
+    ) -> Vec<&'e [u8]> {
+        let mut ents = ents.to_vec();
+        if others.is_empty() {
+            return ents;
+        }
+        let own = ents.len();
+        let have: HashSet<&[u8]> = ents.iter().copied().collect();
+        for &e in others {
+            if ents.len() == self.entries {
+                break;
+            }
+            if !have.contains(e) {
+                ents.push(e);
+            }
+        }
+        if self.size > 0 {
+            // trim kept the level's entries within the size. The others are added by bisection,
+            // as by_size does, probing as Go's sort.Search does.
+            let over = |m: usize| {
+                section(&layout(&ents[..own + m + 1], level, own), store_small).len() > self.size
+            };
+            let (mut lo, mut hi) = (0, ents.len() - own);
+            while lo < hi {
+                let m = (lo + hi) / 2;
+                if over(m) {
+                    hi = m;
+                } else {
+                    lo = m + 1;
+                }
+            }
+            ents.truncate(own + lo);
+        }
+        ents
+    }
+
+    /// Returns the bytes that content and a phrase book of ents, with the entries of others that
+    /// finish adds, take in a dictionary for level, as finish stores them, if the builder counts
+    /// them in its choices, else 0. Without whole_input, the dictionary is for other data too,
+    /// which pays for it (Go `stored`).
+    pub(super) fn stored(
+        &self,
+        content: &[u8],
+        ents: &[&[u8]],
+        others: &[&[u8]],
+        level: Level,
+    ) -> u64 {
+        if !self.whole {
+            return 0;
+        }
+        let all = self.with_others(ents, others, level);
+        let book = if all.is_empty() {
+            0
+        } else {
+            section(&layout(&all, level, ents.len()), store_smallest).len()
+        };
+        (store_smallest(content).len() + book) as u64
     }
 
     /// Returns the candidates, which it collects at the first call (Go `candidates`).
@@ -244,18 +286,19 @@ impl<'a> PhraseBuilder<'a> {
     /// the uses of each entry. Stored blocks use none (Go `uses`).
     pub(super) fn uses(
         &self,
-        blocks: &[&[u8]],
+        blocks: &Blocks<'_>,
         level: Level,
         content: &[u8],
         ents: &[&[u8]],
     ) -> io::Result<Vec<u64>> {
         let d = temp(content, ents)?;
-        let states = parallel(
+        let mut uses = vec![0; ents.len()];
+        each(
             self.workers,
-            blocks.len(),
+            blocks,
             || (Vec::new(), Record::default(), Vec::<u64>::new()),
-            |(blk, rec, counts), i| {
-                encode_rec(Some(&d), blk, blocks[i], level, rec)?;
+            |(blk, rec, counts), _, src| {
+                encode_rec(Some(&d), blk, src, level, rec)?;
                 // A stored block copies no entries, whatever the encoder tried.
                 if stored(blk) {
                     return Ok(());
@@ -268,13 +311,14 @@ impl<'a> PhraseBuilder<'a> {
                 }
                 Ok(())
             },
+            |states| {
+                for (_, _, c) in &states {
+                    for (u, n) in uses.iter_mut().zip(c) {
+                        *u += n;
+                    }
+                }
+            },
         )?;
-        let mut uses = vec![0; ents.len()];
-        for (_, _, c) in &states {
-            for (u, n) in uses.iter_mut().zip(c) {
-                *u += n;
-            }
-        }
         Ok(uses)
     }
 
@@ -285,7 +329,7 @@ impl<'a> PhraseBuilder<'a> {
     fn refine<'e>(&self, content: &[u8], ents: &[&'e [u8]], level: Level) -> io::Result<Book<'e>> {
         let (mut ents, mut uses) = (ents.to_vec(), Vec::new());
         for _ in 0..self.rounds {
-            let u = self.uses(&self.train, level, content, &ents)?;
+            let u = self.uses(&Blocks::Mem(&self.train), level, content, &ents)?;
             let n = ents.len();
             (ents, uses) = by_uses(&ents, &u);
             if ents.len() == n {
@@ -363,7 +407,12 @@ impl<'a> PhraseBuilder<'a> {
                 }
                 more |= s.len() > r + 1;
             }
-            let uses = self.uses(&self.train, level, content, &pick(&ents, &order))?;
+            let uses = self.uses(
+                &Blocks::Mem(&self.train),
+                level,
+                content,
+                &pick(&ents, &order),
+            )?;
             for s in &slots {
                 if s.len() > r {
                     slot_uses[s[r]] = uses[s[0]] as i64;
@@ -398,7 +447,8 @@ impl<'a> PhraseBuilder<'a> {
             let (refined, uses) = self.refine(content, &pick(&ents, &order), level)?;
             last = order;
             let d = temp(content, &refined)?;
-            let size = encode_all(self.workers, self.test, level, Some(&d))?;
+            let size = encode_all(self.workers, &self.test, level, Some(&d))?
+                + self.stored(content, &refined, &[], level);
             if best.as_ref().is_none_or(|b| size < b.1) {
                 best = Some(((refined, uses), size));
             }
@@ -409,24 +459,29 @@ impl<'a> PhraseBuilder<'a> {
 
     /// Returns the entries of ents, which are ordered by their training uses, that the options
     /// keep, in the same order. content_size is the size of the test blocks with content alone. The
-    /// uses were counted on scale times the bytes of the training blocks (Go `trim`).
+    /// uses were counted on scale times the bytes of the training blocks. The sizes it chooses by
+    /// count the bytes of the dictionary where the builder does ([`PhraseBuilder::stored`]), with
+    /// the entries of others that finish adds (Go `trim`).
+    #[allow(clippy::too_many_arguments)]
     fn trim<'e>(
         &self,
         content: &[u8],
         ents: &[&'e [u8]],
         uses: &[u64],
+        others: &[&[u8]],
         level: Level,
         content_size: u64,
         scale: u64,
     ) -> io::Result<Vec<&'e [u8]>> {
         let n = ents.len().min(self.entries);
         let (mut ents, mut uses) = (ents[..n].to_vec(), uses[..n].to_vec());
+        let alone = content_size + self.stored(content, &[], others, level);
         if self.share == 0 && self.size == 0 {
             // The entries used at least u times in training are the first k: none, then for u = 4,
             // 2 and 1, times scale, and with more bytes counted also 1. None is the content alone,
             // as without a phrase book the fast levels take other encoders, which are stronger
             // without entries than those that take entries.
-            let (mut ks, mut sizes) = (vec![0], vec![content_size]);
+            let (mut ks, mut sizes) = (vec![0], vec![alone]);
             let mut k = 0;
             for u in [4 * scale, 2 * scale, scale, 1] {
                 while k < n && uses[k] >= u {
@@ -436,14 +491,17 @@ impl<'a> PhraseBuilder<'a> {
                     continue;
                 }
                 let d = temp(content, &layout(&ents[..k], level, k))?;
-                sizes.push(encode_all(self.workers, self.test, level, Some(&d))?);
+                sizes.push(
+                    encode_all(self.workers, &self.test, level, Some(&d))?
+                        + self.stored(content, &ents[..k], others, level),
+                );
                 ks.push(k);
             }
             ents.truncate(ks[choice(&sizes, level)]);
             return Ok(ents);
         }
         if self.share > 0 {
-            let test_uses = self.uses(self.test, level, content, &ents)?;
+            let test_uses = self.uses(&self.test, level, content, &ents)?;
             let keep = by_share(&test_uses, self.share);
             (ents, uses) = (pick(&ents, &keep), pick(&uses, &keep));
         }
@@ -460,8 +518,9 @@ impl<'a> PhraseBuilder<'a> {
             return Ok(ents);
         }
         let d = temp(content, &layout(&ents, level, ents.len()))?;
-        let size = encode_all(self.workers, self.test, level, Some(&d))?;
-        if choice(&[content_size, size], level) == 0 {
+        let size = encode_all(self.workers, &self.test, level, Some(&d))?
+            + self.stored(content, &ents, others, level);
+        if choice(&[alone, size], level) == 0 {
             return Ok(Vec::new());
         }
         Ok(ents)
