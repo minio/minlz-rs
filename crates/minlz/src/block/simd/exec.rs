@@ -410,7 +410,16 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
             Tier::NeonBatch | Tier::Neon => exec_go(dst, lits, c, n, st),
-            Tier::Wasm | Tier::Go => exec_go(dst, lits, c, n, st),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm => {
+                use super::exec_wasm::{exec_delta_wasm, exec_wasm};
+                let f: ExecFn = if c.delta { exec_delta_wasm } else { exec_wasm };
+                // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
+                unsafe { exec_vec(f, dst, lits, c, n, st) }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            Tier::Wasm => exec_go(dst, lits, c, n, st),
+            Tier::Go => exec_go(dst, lits, c, n, st),
         }
     }
 
@@ -476,7 +485,20 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
             Tier::NeonBatch | Tier::Neon => exec_flat_go(dst, lits, c, k0, k, cur, st),
-            Tier::Wasm | Tier::Go => exec_flat_go(dst, lits, c, k0, k, cur, st),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm => {
+                use super::exec_wasm::{exec_flat_delta_wasm, exec_flat_wasm};
+                let f: ExecFlatFn = if c.delta {
+                    exec_flat_delta_wasm
+                } else {
+                    exec_flat_wasm
+                };
+                // SAFETY: as in exec.
+                unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            Tier::Wasm => exec_flat_go(dst, lits, c, k0, k, cur, st),
+            Tier::Go => exec_flat_go(dst, lits, c, k0, k, cur, st),
         }
     }
 
@@ -513,6 +535,8 @@ impl Tier {
                     unsafe { super::exec_neon::tok_stats_neon(&_tok[..n]) };
                 (out, lit, rep, esc, n, ok)
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm if self.usable() => super::exec_wasm::tok_stats(_tok),
             Tier::NeonBatch | Tier::Neon | Tier::Wasm | Tier::Go => (0, 0, 0, 0, 0, true),
         }
     }
@@ -546,6 +570,8 @@ impl Tier {
                 let (sum, esc, ok) = unsafe { super::exec_neon::ll_stats_neon(&_ll[..n]) };
                 (sum, esc, n, ok)
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm if self.usable() => super::exec_wasm::ll_stats(_ll),
             Tier::NeonBatch | Tier::Neon | Tier::Wasm | Tier::Go => (0, 0, 0, true),
         }
     }
@@ -579,6 +605,8 @@ impl Tier {
                 let (bits, _, ok) = unsafe { super::exec_neon::off_stats_neon(&_offc[..n]) };
                 (bits, n, ok)
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm if self.usable() => super::exec_wasm::off_stats(_offc),
             Tier::NeonBatch | Tier::Neon | Tier::Wasm | Tier::Go => (0, 0, true),
         }
     }
@@ -757,7 +785,7 @@ fn store256(b: &mut [u8], i: usize, v: [u8; 32]) {
 
 /// Returns the nb raw bits of raw at bit pos.
 #[inline(always)]
-fn raw_bits(raw: &[u8], pos: usize, nb: usize) -> usize {
+pub(super) fn raw_bits(raw: &[u8], pos: usize, nb: usize) -> usize {
     ((load64(raw, pos >> 3) >> (pos & 7)) & ((1 << nb) - 1)) as usize
 }
 
