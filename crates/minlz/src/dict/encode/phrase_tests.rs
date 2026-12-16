@@ -153,6 +153,7 @@ fn check5(d: &Dict, rd: &RefDict, src: &[u8], block: &[u8], level: Level, name: 
         return T5Stats::default();
     };
     if !d.uses_phrases(level) {
+        assert_ne!(b.typ, MINLZ_PHRASE_BLOCK_TYPE, "{name}: block type");
         return T5Stats::default();
     }
     assert!(
