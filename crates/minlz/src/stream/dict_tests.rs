@@ -801,7 +801,7 @@ fn dict_missing() {
 /// A resolver or a chunk callback that fails with `Interrupted` stops the reader: as the error
 /// the reader keeps, `Interrupted` would make `read_to_end`, which retries it, loop forever.
 #[test]
-#[cfg_attr(miri, ignore = "spawns a thread it may not join")]
+#[cfg_attr(miri, ignore = "too slow for miri")]
 fn interrupted_stops() {
     fn interrupted<T>() -> io::Result<T> {
         Err(io::ErrorKind::Interrupted.into())
@@ -815,16 +815,11 @@ fn interrupted_stops() {
             e.unwrap_err().kind() != io::ErrorKind::Interrupted,
             "{what}"
         );
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut r = builder().build(&s[..]).unwrap();
-            let _ = tx.send(r.read_to_end(&mut Vec::new()).unwrap_err().kind());
-        });
-        let kind = rx.recv_timeout(std::time::Duration::from_secs(60));
-        assert!(
-            kind.is_ok_and(|k| k != io::ErrorKind::Interrupted),
-            "{what}"
-        );
+        let mut r = builder().build(&s[..]).unwrap();
+        for _ in 0..2 {
+            let e = r.read(&mut [0; 1]).unwrap_err();
+            assert!(e.kind() != io::ErrorKind::Interrupted, "{what}: {e}");
+        }
     }
     let d = Dict::from_content(&records(1, 4 << 10), None).unwrap();
     let data = records(2, 20 << 10);
