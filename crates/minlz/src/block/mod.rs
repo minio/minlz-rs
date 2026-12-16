@@ -432,7 +432,7 @@ pub(crate) fn decode_dict_at(
     dst.reserve(blk.size);
     // SAFETY: `blk.size` bytes are writable at `start`, and the decoder fills them on success.
     // The content is padded, and the book is the dictionary's, whose directory leaves PAD bytes
-    // after each offset; neither is in `dst`.
+    // after each offset; neither is in `dst`. The dictionary's repeat offset is at least 1.
     unsafe {
         let dst_ptr = dst.as_mut_ptr().add(start);
         let cont = dict.content().padded();
@@ -466,7 +466,7 @@ pub(crate) fn decode_dict_into(
     // SAFETY: the content's `cl` bytes before `start` are initialised and `buf` has room for
     // `end` bytes, which the decoder fills from `start` on success, so `buf[..end]` is
     // initialised then. The book is the dictionary's, whose directory leaves PAD bytes after
-    // each offset, outside `buf`.
+    // each offset, outside `buf`. The dictionary's repeat offset is at least 1.
     unsafe {
         let base = buf.as_mut_ptr().add(start - cl);
         decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;

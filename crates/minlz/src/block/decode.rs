@@ -99,6 +99,7 @@ pub(super) fn page_align() {
 /// - `d0 <= dlen`, and `dst_ptr[..dlen]` lies in one allocation, with `dst_ptr[..d0]`
 ///   initialised and `dst_ptr[d0..dlen]` writable (it may be uninitialised; on `Ok(())` it is
 ///   fully written).
+/// - `offset >= 1`.
 /// - [`PAD`] bytes of `book.buf` are readable at each offset of `book.dir`.
 pub(super) unsafe fn minlz_decode_after(
     dst_ptr: *mut u8,
@@ -126,7 +127,7 @@ pub(super) unsafe fn minlz_decode_after(
 /// # Safety
 /// - `dst_ptr` points to `dlen` writable bytes within a single allocation, which `cont` and
 ///   `book` don't overlap. They may be uninitialised; on `Ok(())` they are fully written.
-/// - `cont.len() >= PAD`.
+/// - `cont.len() >= PAD`, and `offset >= 1`.
 /// - [`PAD`] bytes of `book.buf` are readable at each offset of `book.dir`.
 pub(super) unsafe fn minlz_decode_reloc(
     dst_ptr: *mut u8,
@@ -177,6 +178,7 @@ unsafe fn decode_dict<const RELOC: bool, const BOOK: bool>(
 /// # Safety
 /// - `d0 <= dlen`, and `dst_ptr[..dlen]` lies in one allocation, with `dst_ptr[..d0]`
 ///   initialised and `dst_ptr[d0..dlen]` writable.
+/// - `offset >= 1`: the copy loops don't check the offset that a block starts with.
 /// - With `RELOC`: `d0 == 0`, `cont.len() >= PAD`, and `cont` doesn't overlap the output.
 /// - `book` is `Some` exactly with `BOOK`, with [`PAD`] bytes of `book.buf` readable at each
 ///   offset of `book.dir`, outside the output.
@@ -190,6 +192,7 @@ unsafe fn decode<const RELOC: bool, const BOOK: bool>(
     cont: &[u8],
     book: Option<Book<'_>>,
 ) -> Result<(), Error> {
+    debug_assert!(offset >= 1);
     let src_len = src.len();
     let src_ptr = src.as_ptr();
 
