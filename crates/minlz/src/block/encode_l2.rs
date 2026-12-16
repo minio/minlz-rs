@@ -27,6 +27,7 @@ use super::format::{
 };
 use super::hash::{hash4, hash6, hash7};
 use super::load_store::{load32, load64};
+use super::match_len::match_fwd;
 use super::table_pool::{self, U16_15, U32_14, U32_17};
 
 /// Entry point: dispatches on `src.len()`.  Returns the number of bytes
@@ -132,26 +133,10 @@ fn encode_better_inner_big(
                     }
                     d += emit_literal(&mut dst[d..], &src[next_emit..base]);
 
-                    let mut cand = s - repeat + 4 + 1;
+                    let cand = s - repeat + 4 + 1;
                     s += 4 + 1;
-                    while s < src.len() {
-                        if src.len() - s < 8 {
-                            if src[s] == src[cand] {
-                                s += 1;
-                                cand += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        // SAFETY: s + 8 ≤ src.len(), cand + 8 ≤ src.len() (cand < s).
-                        let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-                        if diff != 0 {
-                            s += (diff.trailing_zeros() as usize) >> 3;
-                            break;
-                        }
-                        s += 8;
-                        cand += 8;
-                    }
+                    // SAFETY: cand < s <= src.len().
+                    s = unsafe { match_fwd::<true>(src, s, cand) };
                     d += emit_repeat(&mut dst[d..], s - base);
                     next_emit = s;
                     if s >= s_limit {
@@ -220,26 +205,10 @@ fn encode_better_inner_big(
         let offset = base - candidate_pos;
 
         // Extend forwards.
-        let mut cand = candidate_pos + 4;
+        let cand = candidate_pos + 4;
         s += 4;
-        while s < src.len() {
-            if src.len() - s < 8 {
-                if src[s] == src[cand] {
-                    s += 1;
-                    cand += 1;
-                    continue;
-                }
-                break;
-            }
-            // SAFETY: s + 8 ≤ src.len(), cand + 8 ≤ src.len() (cand < s).
-            let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-            if diff != 0 {
-                s += (diff.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            s += 8;
-            cand += 8;
-        }
+        // SAFETY: cand < s <= src.len().
+        s = unsafe { match_fwd::<true>(src, s, cand) };
 
         // Bail if 3-byte-offset Copy3 with length ≤ 4 — won't compress.
         if offset > 65535 && s - base <= 4 && repeat != offset {
@@ -400,25 +369,10 @@ fn encode_better_inner_64k(
                     }
                     d += emit_literal(&mut dst[d..], &src[next_emit..base]);
 
-                    let mut cand = s - repeat + 4 + 1;
+                    let cand = s - repeat + 4 + 1;
                     s += 4 + 1;
-                    while s < src.len() {
-                        if src.len() - s < 8 {
-                            if src[s] == src[cand] {
-                                s += 1;
-                                cand += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-                        if diff != 0 {
-                            s += (diff.trailing_zeros() as usize) >> 3;
-                            break;
-                        }
-                        s += 8;
-                        cand += 8;
-                    }
+                    // SAFETY: cand < s <= src.len().
+                    s = unsafe { match_fwd::<true>(src, s, cand) };
                     d += emit_repeat(&mut dst[d..], s - base);
                     next_emit = s;
                     if s >= s_limit {
@@ -473,25 +427,10 @@ fn encode_better_inner_64k(
         }
         let base = s;
         let offset = base - candidate_pos;
-        let mut cand = candidate_pos + 4;
+        let cand = candidate_pos + 4;
         s += 4;
-        while s < src.len() {
-            if src.len() - s < 8 {
-                if src[s] == src[cand] {
-                    s += 1;
-                    cand += 1;
-                    continue;
-                }
-                break;
-            }
-            let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-            if diff != 0 {
-                s += (diff.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            s += 8;
-            cand += 8;
-        }
+        // SAFETY: cand < s <= src.len().
+        s = unsafe { match_fwd::<true>(src, s, cand) };
 
         let lits = &src[next_emit..base];
         let match_len = s - base;

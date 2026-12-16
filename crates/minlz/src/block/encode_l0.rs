@@ -24,6 +24,7 @@ use super::format::{
 };
 use super::hash::hash8;
 use super::load_store::{load32, load64};
+use super::match_len::match_fwd;
 use super::table_pool::{self, U32_13};
 
 /// Entry point: dispatches on `src.len()`.  Returns the number of bytes
@@ -91,18 +92,10 @@ fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13])
                     return 0;
                 }
                 d += emit_literal(&mut dst[d..], &src[next_emit..base]);
-                let mut cand = s - repeat + 4 + 1;
+                let cand = s - repeat + 4 + 1;
                 s += 4 + 1;
-                while s <= s_limit {
-                    // SAFETY: cand < s ≤ s_limit.
-                    let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-                    if diff != 0 {
-                        s += (diff.trailing_zeros() as usize) >> 3;
-                        break;
-                    }
-                    s += 8;
-                    cand += 8;
-                }
+                // SAFETY: cand < s <= src.len().
+                s = unsafe { match_fwd::<false>(src, s, cand) };
                 d += emit_repeat(&mut dst[d..], s - base);
                 next_emit = s;
                 if s >= s_limit {
@@ -139,16 +132,8 @@ fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13])
         repeat = base - candidate;
         s += 8;
         candidate += 8;
-        while s + 8 <= src.len() {
-            // SAFETY: candidate < s.
-            let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-            if diff != 0 {
-                s += (diff.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            s += 8;
-            candidate += 8;
-        }
+        // SAFETY: candidate < s <= src.len().
+        s = unsafe { match_fwd::<false>(src, s, candidate) };
         let length = s - base;
 
         if next_emit != base {
@@ -193,16 +178,8 @@ fn encode_block_big_with(dst: &mut [u8], src: &[u8], table: &mut [u32; 1 << 13])
             let base = s;
             s += 8;
             candidate += 8;
-            while s + 8 <= src.len() {
-                // SAFETY: candidate < s.
-                let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-                if diff != 0 {
-                    s += (diff.trailing_zeros() as usize) >> 3;
-                    break;
-                }
-                s += 8;
-                candidate += 8;
-            }
+            // SAFETY: candidate < s <= src.len().
+            s = unsafe { match_fwd::<false>(src, s, candidate) };
             d += emit_copy(&mut dst[d..], repeat, s - base);
         }
     }
@@ -266,18 +243,10 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
                     return 0;
                 }
                 d += emit_literal(&mut dst[d..], &src[next_emit..base]);
-                let mut cand = s - repeat + 4 + 1;
+                let cand = s - repeat + 4 + 1;
                 s += 4 + 1;
-                while s <= s_limit {
-                    // SAFETY: cand < s ≤ s_limit.
-                    let diff = unsafe { load64(src, s) ^ load64(src, cand) };
-                    if diff != 0 {
-                        s += (diff.trailing_zeros() as usize) >> 3;
-                        break;
-                    }
-                    s += 8;
-                    cand += 8;
-                }
+                // SAFETY: cand < s <= src.len().
+                s = unsafe { match_fwd::<false>(src, s, cand) };
                 d += emit_repeat(&mut dst[d..], s - base);
                 next_emit = s;
                 if s >= s_limit {
@@ -313,16 +282,8 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
         repeat = base - candidate;
         s += 8;
         candidate += 8;
-        while s + 8 <= src.len() {
-            // SAFETY: candidate < s.
-            let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-            if diff != 0 {
-                s += (diff.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            s += 8;
-            candidate += 8;
-        }
+        // SAFETY: candidate < s <= src.len().
+        s = unsafe { match_fwd::<false>(src, s, candidate) };
         let length = s - base;
 
         if next_emit != base {
@@ -365,16 +326,8 @@ fn encode_block_64k(dst: &mut [u8], src: &[u8]) -> usize {
             let base = s;
             s += 8;
             candidate += 8;
-            while s + 8 <= src.len() {
-                // SAFETY: candidate < s.
-                let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-                if diff != 0 {
-                    s += (diff.trailing_zeros() as usize) >> 3;
-                    break;
-                }
-                s += 8;
-                candidate += 8;
-            }
+            // SAFETY: candidate < s <= src.len().
+            s = unsafe { match_fwd::<false>(src, s, candidate) };
             d += emit_copy(&mut dst[d..], repeat, s - base);
         }
     }

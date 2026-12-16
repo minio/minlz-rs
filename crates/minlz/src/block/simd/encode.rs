@@ -26,7 +26,8 @@ use super::{
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
-use crate::block::load_store::{load8, load64};
+use crate::block::load_store::load8;
+use crate::block::match_len::match_fwd;
 use crate::pivco;
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
@@ -337,21 +338,8 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
 /// `b < a <= src.len()` must hold.
 #[inline(always)]
 pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
-    debug_assert!(b < a && a <= src.len());
-    let mut n = 0;
-    while a + n + 8 <= src.len() {
-        // SAFETY: b < a.
-        let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
-        if diff != 0 {
-            return n + (diff.trailing_zeros() >> 3) as usize;
-        }
-        n += 8;
-    }
-    // SAFETY: as above.
-    while a + n < src.len() && unsafe { load8(src, a + n) == load8(src, b + n) } {
-        n += 1;
-    }
-    n
+    // SAFETY: caller guarantees `b < a <= src.len()`.
+    unsafe { match_fwd::<true>(src, a, b) - a }
 }
 
 /// Returns how many bytes match before src[a] and src[b], at most max: the back-extension of
