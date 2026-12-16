@@ -289,9 +289,9 @@ impl DictBuilder {
     /// the build also counts the uses of phrases on the whole input.
     ///
     /// That compresses the whole input about 100 times at each level, most of them to choose the
-    /// content, so builds take far longer on large input. A stream is read in batches of at least
-    /// one block for each encode that runs at once ([`concurrency`](Self::concurrency)), instead
-    /// of 64 MiB.
+    /// content, so builds take far longer on large input. A stream is read in batches of 64 MiB,
+    /// or of one block for each encode that runs at once
+    /// ([`concurrency`](Self::concurrency)) if that is more.
     pub fn whole_input(mut self, on: bool) -> Self {
         self.whole = on;
         self
