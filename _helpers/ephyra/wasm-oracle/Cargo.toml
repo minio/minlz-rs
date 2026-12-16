@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "minlz-wasm-oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+minlz = { package = "minio-minlz", path = "../../../crates/minlz", features = ["unstable-internals"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug-assertions = true
+overflow-checks = true

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "minlz-ephyra"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ephyra = { version = "0.0.1", features = ["coverage"] }
+minlz = { package = "minio-minlz", path = "../../crates/minlz", features = ["reference", "unstable-internals"] }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
