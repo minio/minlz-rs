@@ -219,6 +219,7 @@ fn dispatch_loop<R: Read>(
                     return Err(io::Error::from(Error::Corrupt));
                 }
                 uncomp_emitted += dlen as u64;
+                reader.block_start += dlen as u64;
                 submit_compressed(
                     submit_txs,
                     &mut next_worker,
@@ -241,6 +242,7 @@ fn dispatch_loop<R: Read>(
                 let (dlen, typ, _) = simd_chunk_block(&buf, reader.max_block)?;
                 block_dict(reader.dict.as_ref(), typ, dlen, reader.max_block)?;
                 uncomp_emitted += dlen as u64;
+                reader.block_start += dlen as u64;
                 // The worker reads the hash from the payload.
                 submit_compressed(
                     submit_txs,
@@ -270,6 +272,7 @@ fn dispatch_loop<R: Read>(
                 let dst = body.out_mut(n);
                 read_uncompressed(&mut reader.r, dst, checksum, reader.ignore_crc)?;
                 uncomp_emitted += n as u64;
+                reader.block_start += n as u64;
                 let (tx, rx) = mpsc::sync_channel::<DecodeOutput>(1);
                 if order_tx.send(rx).is_err() {
                     decoded_pool.release(body);

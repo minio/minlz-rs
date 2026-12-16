@@ -605,6 +605,11 @@ impl<R: Read> Reader<R> {
         if let Some(err) = &self.err {
             return Err(clone_io_err(err));
         }
+        // The blocks that the decode passes on count in block_start, as Go's do, so the reader
+        // ends at the end of the output, also for a seek from there.
+        self.block_start += self.decoded.len() as u64;
+        self.decoded.clear();
+        self.decoded_pos = 0;
         super::mt_reader::decode_concurrent_into(self, w, threads).or_else(|e| self.set_io_err(e))
     }
 }
