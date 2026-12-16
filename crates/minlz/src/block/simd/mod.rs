@@ -128,6 +128,8 @@ pub(crate) struct Layout {
     pub(crate) class: [u8; 256],
     /// The in-class code length of each value.
     pub(crate) inlen: [u8; 256],
+    /// Maximum allowed class code length `MAX_CODE_LEN - max(inlen[v] for v in class c)`.
+    pub(crate) lim: [u8; 24],
     /// The number of classes.
     pub(crate) n: usize,
 }
@@ -209,9 +211,11 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
     let mut l = Layout {
         class: [0xff; 256],
         inlen: [0; 256],
+        lim: [0; 24],
         n: 0,
     };
     let (mut cnt, mut idx) = ([0usize; 24], [0usize; 24]);
+    let mut max_in = [0u8; 24];
     let mut v = lo;
     while v <= hi {
         let c = class_of(k, v);
@@ -230,10 +234,77 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
         if idx[c] >= (1 << (k + 1)) - cnt[c] {
             l.inlen[v] += 1;
         }
+        if l.inlen[v] > max_in[c] {
+            max_in[c] = l.inlen[v];
+        }
         idx[c] += 1;
         v += 1;
     }
+    let mut c = 0;
+    while c < l.n {
+        l.lim[c] = crate::pivco::MAX_CODE_LEN as u8 - max_in[c];
+        c += 1;
+    }
     l
+}
+
+/// Expands class code lengths `cl[..lay.n]` into symbol code lengths `lens[..256]` for the
+/// first `syms` symbols (`syms <= 256`), setting unused and out-of-range symbols to 0.
+pub(super) fn expand_class_lens(lay: &Layout, cl: &[u8; 32], syms: usize, lens: &mut [u8; 256]) {
+    debug_assert!(syms <= 256 && lay.n <= 24);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{
+            i8x16_add, i8x16_eq, i8x16_splat, i8x16_sub, i8x16_swizzle, u8x16_splat, v128_andnot,
+            v128_load, v128_or, v128_store,
+        };
+        // SAFETY: lay.class and lay.inlen have 256 bytes, and lay.class[syms..] is 0xff
+        // (which i8x16_swizzle zeroes), so rounding syms up to a multiple of 16 stays <= 256.
+        unsafe {
+            let cl0 = v128_load(cl.as_ptr().cast());
+            let zero = i8x16_splat(0);
+            let cp = lay.class.as_ptr();
+            let ip = lay.inlen.as_ptr();
+            let lp = lens.as_mut_ptr();
+            let end = (syms + 15) & !15;
+            let mut v = 0usize;
+            if lay.n <= 16 {
+                while v < end {
+                    let c = v128_load(cp.add(v).cast());
+                    let x = i8x16_swizzle(cl0, c);
+                    let inl = v128_load(ip.add(v).cast());
+                    let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
+                    v128_store(lp.add(v).cast(), out);
+                    v += 16;
+                }
+            } else {
+                let cl1 = v128_load(cl.as_ptr().add(16).cast());
+                let s16 = u8x16_splat(16);
+                while v < end {
+                    let c = v128_load(cp.add(v).cast());
+                    let x = v128_or(i8x16_swizzle(cl0, c), i8x16_swizzle(cl1, i8x16_sub(c, s16)));
+                    let inl = v128_load(ip.add(v).cast());
+                    let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
+                    v128_store(lp.add(v).cast(), out);
+                    v += 16;
+                }
+            }
+            while v < 256 {
+                v128_store(lp.add(v).cast(), zero);
+                v += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        *lens = [0; 256];
+        for (v, &c) in lay.class[..syms].iter().enumerate() {
+            if c != 0xff {
+                let x = cl[c as usize];
+                lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
+            }
+        }
+    }
 }
 
 /// Reads the reverse varint that ends at the end of `b`.

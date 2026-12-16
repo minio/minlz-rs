@@ -21,7 +21,7 @@ use super::exec::{Tier, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
-    rvarint,
+    expand_class_lens, rvarint,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
@@ -138,6 +138,8 @@ pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Resu
 }
 
 impl Decoder {
+    #[cold]
+    #[inline(never)]
     pub(super) fn new() -> Self {
         let buf = |n| vec![0u8; n].into_boxed_slice();
         Decoder {
@@ -265,7 +267,11 @@ impl Decoder {
             let (_, v) = self.t.stream(&mut r, ESC, n_esc, n_esc, &mut self.esc)?;
             let esc = v.unwrap_or(&self.esc[..]);
             // Escapes may be any value, so only their sum is used.
-            let (sum_esc, _, _) = ll_stats(tier, &esc[..n_esc]);
+            let sum_esc = if n_esc == 0 {
+                0
+            } else {
+                ll_stats(tier, &esc[..n_esc]).0
+            };
             out += sum_ll + sum_esc;
             let (e, m) = get_uvarint(r.recs)?;
             let nb = bits.div_ceil(8);
@@ -351,6 +357,22 @@ impl Lits {
             self.n += nv;
         }
         // The loops read up to SLACK bytes past the literals of a chunk.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i8x16_splat, v128_store};
+            debug_assert_eq!(PAD, 64);
+            assert!(self.n + PAD <= self.buf.len());
+            let z = i8x16_splat(0);
+            // SAFETY: checked `self.n + 64 <= self.buf.len()`.
+            unsafe {
+                let p = self.buf.as_mut_ptr().add(self.n);
+                v128_store(p.cast(), z);
+                v128_store(p.add(16).cast(), z);
+                v128_store(p.add(32).cast(), z);
+                v128_store(p.add(48).cast(), z);
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         self.buf[self.n..self.n + PAD].fill(0);
         Some(())
     }
@@ -463,28 +485,28 @@ impl Tables {
                 return None;
             }
             let grp = &LAYOUTS[TOK];
-            for (v, l) in lens[..136].iter_mut().enumerate() {
-                let ml = v >> 2;
-                let (gl, f) = (g[grp.class[ml] as usize], g[14 + 4 * (v >> 7) + (v & 3)]);
-                *l = (gl + grp.inlen[ml] + f)
-                    & ((gl + 15) >> 4).wrapping_neg()
-                    & ((f + 15) >> 4).wrapping_neg();
+            for ml in 0..34 {
+                let gl = g[grp.class[ml] as usize];
+                if gl != 0 {
+                    let base = gl + grp.inlen[ml];
+                    let fl = &g[14 + 4 * (ml >> 5)..18 + 4 * (ml >> 5)];
+                    let dst = &mut lens[ml << 2..(ml << 2) + 4];
+                    for j in 0..4 {
+                        let f = fl[j];
+                        dst[j] = (base + f) & ((f + 15) >> 4).wrapping_neg();
+                    }
+                }
             }
             n
         } else {
             let lay = &LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }];
-            // Class 0xff, outside the stream's range, has length 0.
-            let mut cl = [0u8; 256];
+            let mut cl = [0u8; 32];
             let n = lay.n.div_ceil(2);
             if b.len() < n || lay.n & 1 != 0 && b[n - 1] >> 4 != 0 {
                 return None;
             }
             unpack(&mut cl, &b[..n]);
-            // Branch-free: which classes have codes is data. x+15 has bit 4 set unless x is 0.
-            for (v, &c) in lay.class[..2 * CODE_BYTES[k.min(LITS)]].iter().enumerate() {
-                let x = cl[c as usize];
-                lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
-            }
+            expand_class_lens(lay, &cl, 2 * CODE_BYTES[k.min(LITS)], &mut lens);
             n
         };
         // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
@@ -507,9 +529,37 @@ impl Tables {
 
 /// Splits each byte of b into two nibbles of l, low nibble first.
 fn unpack(l: &mut [u8], b: &[u8]) {
-    for (i, &v) in b.iter().enumerate() {
+    let mut i = 0;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{
+            i8x16_shuffle, u8x16_splat, u16x8_shr, v128_and, v128_load, v128_store,
+        };
+        let m = u8x16_splat(0x0f);
+        let (lp, bp) = (l.as_mut_ptr(), b.as_ptr());
+        // SAFETY: i + 16 <= b.len() and 2 * (i + 16) <= l.len().
+        unsafe {
+            while i + 16 <= b.len() && 2 * i + 32 <= l.len() {
+                let v = v128_load(bp.add(i).cast());
+                let lo = v128_and(v, m);
+                let hi = v128_and(u16x8_shr(v, 4), m);
+                let out0 =
+                    i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(lo, hi);
+                let out1 =
+                    i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                        lo, hi,
+                    );
+                v128_store(lp.add(2 * i).cast(), out0);
+                v128_store(lp.add(2 * i + 16).cast(), out1);
+                i += 16;
+            }
+        }
+    }
+    while i < b.len() {
+        let v = b[i];
         l[2 * i] = v & 15;
         l[2 * i + 1] = v >> 4;
+        i += 1;
     }
 }
 

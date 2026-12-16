@@ -23,7 +23,7 @@ use std::cell::Cell;
 use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
-    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
+    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK, expand_class_lens,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
 use crate::block::load_store::load8;
@@ -575,10 +575,21 @@ impl<'a> Encoder<'a> {
     #[inline(always)]
     pub(super) fn put_bits(&mut self, (v, n): (u64, usize)) {
         // Store and advance without a branch, since the stores come at an irregular pace.
-        // raw has room, as the offsets of a chunk have at most 20 raw bits each.
+        // raw has room (RAW_SIZE + 3 bytes) for a 4-byte store at any index below RAW_SIZE.
         let acc = self.acc | v << (self.nacc & 63);
         let n = n + self.nacc;
         let i = self.n_raw & (RAW_SIZE - 1);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        // SAFETY: `s.raw` has `RAW_SIZE + 3` bytes and `i < RAW_SIZE`, so `i + 4 <= s.raw.len()`.
+        unsafe {
+            self.s
+                .raw
+                .as_mut_ptr()
+                .add(i)
+                .cast::<u32>()
+                .write_unaligned((acc as u32).to_le());
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         self.s.raw[i..i + 4].copy_from_slice(&(acc as u32).to_le_bytes());
         let k = n >> 5;
         self.n_raw += k << 2;
@@ -871,6 +882,8 @@ impl<'a> Encoder<'a> {
     }
 
     /// Codes the streams of the current chunk to out and its record to chunk_recs.
+    #[cold]
+    #[inline(never)]
     pub(super) fn end_chunk(&mut self) {
         while self.nacc > 0 {
             self.s.raw[self.n_raw] = self.acc as u8;
@@ -1136,19 +1149,44 @@ fn lit_bits(h: &[u64; 256], n: usize, table_bits: usize) -> usize {
 /// `simdEntropyBits`). log2 is within -1.88 and +0.5 of 256*log2, so n*log2(n) - sum(f*log2(f)) in
 /// 1/256 bits, as lit_bits computes it, is at most 2.38n above 256 times the entropy.
 fn entropy_bits(h: &[u64], n: usize) -> usize {
-    let mut e = (n * log2(n as u64)) as isize - (5 * n).div_ceil(2) as isize;
-    for &f in h {
-        if f > 1 {
-            e -= (f as usize * log2(f)) as isize;
+    let e = if n <= u32::MAX as usize {
+        let mut e = (n * log2_u32(n as u32)) as isize - (5 * n).div_ceil(2) as isize;
+        for &f in h {
+            if f > 1 {
+                e -= (f as usize * log2_u32(f as u32)) as isize;
+            }
         }
-    }
+        e
+    } else {
+        let mut e = (n * log2(n as u64)) as isize - (5 * n).div_ceil(2) as isize;
+        for &f in h {
+            if f > 1 {
+                let l = if f <= u32::MAX as u64 {
+                    log2_u32(f as u32)
+                } else {
+                    log2(f)
+                };
+                e -= (f as usize * l) as isize;
+            }
+        }
+        e
+    };
     (e.max(0) >> 8) as usize
 }
 
 /// Returns log2(x) for x > 0 in 1/256 units, from the 9 top bits of x (Go's `simdLog2`).
+#[inline(always)]
 fn log2(x: u64) -> usize {
     let b = 63 - x.leading_zeros() as usize;
     (b << 8) + LOG2_FRAC[((x << (63 - b)) >> 55 & 0xff) as usize] as usize
+}
+
+/// 32-bit specialization of [`log2`], bit-identical for `1 <= x <= u32::MAX`.
+#[inline(always)]
+fn log2_u32(x: u32) -> usize {
+    let lz = x.leading_zeros();
+    let b = (31 - lz) as usize;
+    (b << 8) + LOG2_FRAC[(((x << lz) >> 23) & 0xff) as usize] as usize
 }
 
 impl Coder {
@@ -1328,13 +1366,59 @@ fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut us
 impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
+    #[inline(always)]
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        let (mut n, mut ok) = (0u64, true);
-        for (&f, &l) in h[..syms].iter().zip(&self.lens) {
-            n += f * l as u64;
-            ok = ok && (f == 0 || l != 0);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{
+                i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_mul, i32x4_shuffle, i32x4_splat,
+                u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, v128_and, v128_any_true, v128_load,
+                v128_load32_zero, v128_or,
+            };
+            debug_assert!(syms <= 256);
+            // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
+            // total bits (<= 8 MB * 12) fits comfortably in u32.
+            let (hp, lp) = (h.as_ptr(), self.lens.as_ptr());
+            let zero = i32x4_splat(0);
+            let (mut acc, mut bad_v) = (zero, zero);
+            let mut i = 0usize;
+            // SAFETY: syms <= 256 == h.len() == self.lens.len().
+            unsafe {
+                while i + 4 <= syms {
+                    let h01 = v128_load(hp.add(i).cast());
+                    let h23 = v128_load(hp.add(i + 2).cast());
+                    let fv = i32x4_shuffle::<0, 2, 4, 6>(h01, h23);
+                    let lv = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(
+                        lp.add(i).cast(),
+                    )));
+                    acc = i32x4_add(acc, i32x4_mul(fv, lv));
+                    bad_v = v128_or(bad_v, v128_and(fv, i32x4_eq(lv, zero)));
+                    i += 4;
+                }
+                let mut n = (i32x4_extract_lane::<0>(acc) as u32)
+                    .wrapping_add(i32x4_extract_lane::<1>(acc) as u32)
+                    .wrapping_add(i32x4_extract_lane::<2>(acc) as u32)
+                    .wrapping_add(i32x4_extract_lane::<3>(acc) as u32);
+                let mut bad = v128_any_true(bad_v);
+                while i < syms {
+                    let f = *hp.add(i) as u32;
+                    let l = u32::from(*lp.add(i));
+                    n = n.wrapping_add(f * l);
+                    bad |= f != 0 && l == 0;
+                    i += 1;
+                }
+                (n as usize, !bad)
+            }
         }
-        (n as usize, ok)
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            let (mut n, mut ok) = (0u64, true);
+            for (&f, &l) in h[..syms].iter().zip(&self.lens) {
+                n += f * l as u64;
+                ok = ok && (f == 0 || l != 0);
+            }
+            (n as usize, ok)
+        }
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.
@@ -1345,49 +1429,61 @@ impl Table {
             "empty histogram"
         );
         self.mode = CODE_LENS;
-        let lens = self.lens;
-        self.set_nibbles(&lens[..syms]);
+        self.n = pack_nibbles(&mut self.b, &self.lens[..syms]);
     }
 
     /// Sets t to the class lengths of h for layout k (SPEC_SIMD.md 2.3). The values of the stream
     /// are below syms.
     pub(super) fn set_class(&mut self, k: usize, h: &[u64; 256], syms: usize) {
-        let mut cl = [0u8; 24];
+        let mut cl = [0u8; 32];
         let n;
         if k == TOK {
-            n = tok_class_lens(h, &mut cl, &mut self.lens);
+            let mut cl24 = [0u8; 24];
+            n = tok_class_lens(h, &mut cl24, &mut self.lens);
+            cl[..n].copy_from_slice(&cl24[..n]);
         } else {
             let lay = &LAYOUTS[k];
-            let (mut w, mut lim) = ([0u64; 24], [0u8; 24]);
+            let mut w = [0u64; 24];
             for (v, &c) in lay.class[..syms].iter().enumerate() {
                 if c != 0xff {
                     w[c as usize] += h[v];
-                    lim[c as usize] = lim[c as usize].max(lay.inlen[v]);
                 }
             }
             n = lay.n;
-            for l in &mut lim[..n] {
-                *l = pivco::MAX_CODE_LEN as u8 - *l;
-            }
-            limited_lens(&w[..n], &lim[..n], &mut cl[..n]);
-            self.lens = [0; 256];
-            for (v, &c) in lay.class[..syms].iter().enumerate() {
-                if c != 0xff && cl[c as usize] != 0 {
-                    self.lens[v] = cl[c as usize] + lay.inlen[v];
-                }
-            }
+            limited_lens(&w[..n], &lay.lim[..n], &mut cl[..n]);
+            expand_class_lens(lay, &cl, syms, &mut self.lens);
         }
         self.mode = if k == DELTA { DELTA_LENS } else { CLASS_LENS };
-        self.set_nibbles(&cl[..n]);
+        self.n = pack_nibbles(&mut self.b, &cl[..n]);
     }
+}
 
-    fn set_nibbles(&mut self, l: &[u8]) {
-        self.n = l.len().div_ceil(2);
-        self.b[..self.n].fill(0);
-        for (i, &v) in l.iter().enumerate() {
-            self.b[i / 2] |= v << (4 * (i & 1));
+fn pack_nibbles(b: &mut [u8], l: &[u8]) -> usize {
+    let pairs = l.len() >> 1;
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_shuffle, i16x8_shl, v128_load, v128_or, v128_store64_lane};
+        let (bp, lp) = (b.as_mut_ptr(), l.as_ptr());
+        // SAFETY: `i + 8 <= pairs` implies `2 * i + 16 <= l.len()` and `i + 8 <= b.len()`.
+        unsafe {
+            while i + 8 <= pairs {
+                let v = v128_load(lp.add(2 * i).cast());
+                let lo = i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                let hi = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                v128_store64_lane::<0>(v128_or(lo, i16x8_shl(hi, 4)), bp.add(i).cast());
+                i += 8;
+            }
         }
     }
+    while i < pairs {
+        b[i] = l[2 * i] | (l[2 * i + 1] << 4);
+        i += 1;
+    }
+    if l.len() & 1 != 0 {
+        b[pairs] = l[l.len() - 1];
+    }
+    pairs + (l.len() & 1)
 }
 
 /// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. It
@@ -1398,9 +1494,15 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     let grp = &LAYOUTS[TOK];
     let mut w = [0u64; GROUPS];
     let mut fw = [[0u64; 4]; 2];
-    for v in 0..136 {
-        w[grp.class[v >> 2] as usize] += h[v];
-        fw[v >> 7][v & 3] += h[v];
+    for ml in 0..34 {
+        let base = ml << 2;
+        let (h0, h1, h2, h3) = (h[base], h[base + 1], h[base + 2], h[base + 3]);
+        w[grp.class[ml] as usize] += h0 + h1 + h2 + h3;
+        let fwi = &mut fw[ml >> 5];
+        fwi[0] += h0;
+        fwi[1] += h1;
+        fwi[2] += h2;
+        fwi[3] += h3;
     }
     // Flag codes for match length codes 0-31 and 32-33.
     let mut f = [[0u8; 4]; 2];
@@ -1418,11 +1520,16 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     cl[GROUPS..GROUPS + 4].copy_from_slice(&f[0]);
     cl[GROUPS + 4..GROUPS + 8].copy_from_slice(&f[1]);
     *lens = [0; 256];
-    for v in 0..136 {
-        let ml = v >> 2;
-        let (g, fl) = (cl[grp.class[ml] as usize], f[ml >> 5][v & 3]);
-        if g != 0 && fl != 0 {
-            lens[v] = g + grp.inlen[ml] + fl;
+    for ml in 0..34 {
+        let g = cl[grp.class[ml] as usize];
+        if g != 0 {
+            let base_len = g + grp.inlen[ml];
+            let fi = &f[ml >> 5];
+            let dst = &mut lens[ml << 2..(ml << 2) + 4];
+            for j in 0..4 {
+                let fj = fi[j];
+                dst[j] = (base_len + fj) & ((fj + 15) >> 4).wrapping_neg();
+            }
         }
     }
     GROUPS + 8
@@ -1434,12 +1541,19 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
 fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
     l.fill(0);
     let mut sym = [0u8; 24];
-    let (mut n, mut max_lim) = (0, 0u8);
+    let mut ws = [0u64; 24];
+    let mut ls = [0u8; 24];
+    let (mut n, mut max_lim, mut min_lim, mut sum) = (0usize, 0u8, u8::MAX, 0u64);
     for (i, &x) in w.iter().enumerate() {
         if x > 0 {
             sym[n] = i as u8;
+            ws[n] = x;
+            let li = lim[i];
+            ls[n] = li;
             n += 1;
-            max_lim = max_lim.max(lim[i]);
+            max_lim = max_lim.max(li);
+            min_lim = min_lim.min(li);
+            sum = sum.saturating_add(x);
         }
     }
     if n < 2 {
@@ -1453,14 +1567,93 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         }
         return;
     }
-    let s = &mut sym[..n];
+    if n == 2 {
+        l[sym[0] as usize] = 1;
+        l[sym[1] as usize] = 1;
+        return;
+    }
+    // Stable insertion sort by ascending weight.
     for i in 1..n {
+        let (sc, wc, lc) = (sym[i], ws[i], ls[i]);
         let mut j = i;
-        while j > 0 && w[s[j] as usize] < w[s[j - 1] as usize] {
-            s.swap(j, j - 1);
+        while j > 0 && ws[j - 1] > wc {
+            sym[j] = sym[j - 1];
+            ws[j] = ws[j - 1];
+            ls[j] = ls[j - 1];
             j -= 1;
         }
+        sym[j] = sc;
+        ws[j] = wc;
+        ls[j] = lc;
     }
+    // Exact closed forms for n == 3 and n == 4, with identical tie-breaking to package-merge.
+    if n == 3 && min_lim >= 2 {
+        l[sym[0] as usize] = 2;
+        l[sym[1] as usize] = 2;
+        l[sym[2] as usize] = 1;
+        return;
+    }
+    if n == 4 && min_lim >= 3 {
+        if ws[0] + ws[1] < ws[3] {
+            l[sym[0] as usize] = 3;
+            l[sym[1] as usize] = 3;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 1;
+        } else {
+            l[sym[0] as usize] = 2;
+            l[sym[1] as usize] = 2;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 2;
+        }
+        return;
+    }
+    // Fast O(n) two-queue Huffman (leaves win ties, matching package-merge's minimum-variance
+    // tie-breaking). When every depth fits inside `ls[i]`, the unconstrained tree is identical
+    // to package-merge and skips its O(max_lim * n) stack tables.
+    if sum <= u32::MAX as u64 && min_lim >= 1 {
+        let mut nf = [0u32; 47];
+        let mut par = [0u8; 47];
+        for i in 0..n {
+            nf[i] = ws[i] as u32;
+        }
+        let (mut li, mut ih, mut ni) = (0usize, n, n);
+        for _ in 0..n - 1 {
+            let a = if li < n && (ih == ni || nf[li] <= nf[ih]) {
+                li += 1;
+                li - 1
+            } else {
+                ih += 1;
+                ih - 1
+            };
+            let b = if li < n && (ih == ni || nf[li] <= nf[ih]) {
+                li += 1;
+                li - 1
+            } else {
+                ih += 1;
+                ih - 1
+            };
+            nf[ni] = nf[a] + nf[b];
+            par[a] = ni as u8;
+            par[b] = ni as u8;
+            ni += 1;
+        }
+        let mut dep = [0u8; 47];
+        for i in (0..ni - 1).rev() {
+            dep[i] = dep[par[i] as usize] + 1;
+        }
+        if (0..n).all(|i| dep[i] <= ls[i]) {
+            for i in 0..n {
+                l[sym[i] as usize] = dep[i];
+            }
+            return;
+        }
+    }
+    limited_lens_pm(n, max_lim, &sym[..n], w, lim, l);
+}
+
+#[cold]
+#[inline(never)]
+fn limited_lens_pm(n: usize, max_lim: u8, s: &[u8], w: &[u64], lim: &[u8], l: &mut [u8]) {
     // items holds the symbol of each item of a level, or -1 for a package of two items of the
     // level below. The selected items of a level are a prefix, and so are the items their
     // packages select below.
