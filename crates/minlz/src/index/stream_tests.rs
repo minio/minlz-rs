@@ -979,12 +979,17 @@ fn index_stream_dict_checks() {
         ),
         (
             "content and block above the block size",
-            cat(&[&id, &embed, &minlz(3, max - 999), &eof(0)]),
+            cat(&[&id, &embed, &minlz(3, max - 999), &eof(max as u64 - 999)]),
             Err(Corrupt),
         ),
         (
             "content and SIMD block above the block size",
-            cat(&[&sid, &embed, &simd_chunk(2, max - 999), &eof(0)]),
+            cat(&[
+                &sid,
+                &embed,
+                &simd_chunk(2, max - 999),
+                &eof(max as u64 - 999),
+            ]),
             Err(Corrupt),
         ),
         (
@@ -995,17 +1000,17 @@ fn index_stream_dict_checks() {
         // Blocks fit the block size of the identifier, also without a dictionary.
         (
             "block above the block size",
-            cat(&[&pid, &minlz(0, max + 1), &eof(0)]),
+            cat(&[&pid, &minlz(0, max + 1), &eof(max as u64 + 1)]),
             Err(Corrupt),
         ),
         (
             "SIMD block above the block size",
-            cat(&[&simd_id, &simd_chunk(1, max + 1), &eof(0)]),
+            cat(&[&simd_id, &simd_chunk(1, max + 1), &eof(max as u64 + 1)]),
             Err(Corrupt),
         ),
         (
             "stored block above the block size",
-            cat(&[&pid, &stored(max + 1), &eof(0)]),
+            cat(&[&pid, &stored(max + 1), &eof(max as u64 + 1)]),
             Err(Corrupt),
         ),
         // Streams end with their EOF chunk, which has their size, and no block follows it.

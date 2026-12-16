@@ -1326,16 +1326,17 @@ fn simd_validation() {
             }
             assert!(rf.is_err(), "{name}: reference: no error");
             let r = crate::decode(&mut Vec::new(), block);
-            assert!(
-                matches!(
-                    r,
-                    Err(Error::Corrupt(_)
-                        | Error::Unsupported
-                        | Error::TooLarge
-                        | Error::DictMissing)
-                ),
-                "{name}: {r:?}"
-            );
+            if name == "type 2" {
+                assert!(matches!(r, Err(Error::DictMissing)), "{name}: {r:?}");
+            } else {
+                assert!(
+                    matches!(
+                        r,
+                        Err(Error::Corrupt(_) | Error::Unsupported | Error::TooLarge)
+                    ),
+                    "{name}: {r:?}"
+                );
+            }
             if let Ok((n, body)) = simd_header(&block[1..]) {
                 let mut dst = vec![0xfe; n + 64];
                 assert!(

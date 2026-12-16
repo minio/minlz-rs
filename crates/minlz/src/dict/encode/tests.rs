@@ -444,29 +444,28 @@ fn encode_while_limit_changes() {
         .flat_map(|&l| srcs.iter().map(move |s| (l, s)))
         .map(|(l, s)| encode(&d, s, l))
         .collect();
-    let done = AtomicUsize::new(0);
     std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| {
-                for _ in 0..rounds {
-                    for (i, w) in want.iter().enumerate() {
-                        let (l, s) = (levels[i / srcs.len()], srcs[i % srcs.len()]);
-                        assert!(encode(&d, s, l) == *w, "{l:?}, block {}", i % srcs.len());
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    for _ in 0..rounds {
+                        for (i, w) in want.iter().enumerate() {
+                            let (l, s) = (levels[i / srcs.len()], srcs[i % srcs.len()]);
+                            assert!(encode(&d, s, l) == *w, "{l:?}, block {}", i % srcs.len());
+                        }
                     }
-                }
-                done.fetch_add(1, Relaxed);
-            });
-        }
-        let (c, done) = (d.clone(), &done);
-        sc.spawn(move || {
-            for keep in [0, 4].into_iter().cycle() {
-                if done.load(Relaxed) == threads {
-                    break;
-                }
-                c.set_max_idle_tables(keep);
-                std::thread::yield_now();
+                })
+            })
+            .collect();
+        // Until the workers end, also by a panic, which the scope then reports.
+        let c = d.clone();
+        for keep in [0, 4].into_iter().cycle() {
+            if workers.iter().all(|w| w.is_finished()) {
+                break;
             }
-        });
+            c.set_max_idle_tables(keep);
+            std::thread::yield_now();
+        }
     });
     d.set_max_idle_tables(1);
     assert!(held(&d) <= 1);
