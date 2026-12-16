@@ -23,7 +23,7 @@
 use core::arch::wasm32::*;
 
 use super::generic_exec::{Kernels, exec_with};
-use super::{Program, vert_split};
+use super::{KIND_BOTH, KIND_FLAT, KIND_LEAF_LEFT, Program, R2S_LEN, Rec, load64, vert_split};
 
 /// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
 /// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
@@ -1107,4 +1107,257 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
         }
         right_n
     }
+}
+
+/// Error codes returned by [`DirectDec::node`].
+const DE_TRUNCATED: u8 = 1;
+const DE_SPLIT: u8 = 2;
+const DE_PADDING: u8 = 3;
+const DE_SINGLE: u8 = 4;
+
+#[cold]
+fn ones_direct(b: &[u8]) -> u32 {
+    let (c, rest) = b.as_chunks::<8>();
+    let n: u32 = c.iter().map(|w| load64(w, 0).count_ones()).sum();
+    n + rest.iter().map(|x| x.count_ones()).sum::<u32>()
+}
+
+struct DirectDec<'a> {
+    sched: &'a [Rec; 255],
+    r2s: &'a [u8; R2S_LEN],
+    input: &'a [u8],
+    arena: *mut u8,
+    dst: *mut u8,
+    pos: usize,
+    merge_err: bool,
+}
+
+impl DirectDec<'_> {
+    /// Single-pass recursive pivco decoder for `Tier::Wasm`: parses headers, validates padding
+    /// bits, and runs `merge_*` / `vert_unpack` / `nat_unpack` directly in post-order without
+    /// building or dispatching a `Program` op list.
+    ///
+    /// Merge count mismatches (`nr != kr`) are latched in `self.merge_err` rather than aborting
+    /// early so any subsequent parse/truncation/trailing error takes precedence identically to
+    /// the two-pass `Planner` + `exec_planned` path.
+    unsafe fn node(&mut self, rec: usize, k: u32, out: u32, tmp: u32, root: bool) -> u8 {
+        debug_assert!(k > 0);
+        let ku = k as usize;
+        // SAFETY: caller verified `t.valid()`, `1 <= dst.len() <= MAX_BLOCK_SIZE`, and `arena`
+        // has `2 * MAX_BLOCK_SIZE + ARENA_SLACK`. Every `input` slice is bounds-checked below.
+        unsafe {
+            let r = *self.sched.get_unchecked(rec);
+            let kind = r.kind();
+            let o_ptr = if root {
+                self.dst.add(out as usize)
+            } else {
+                self.arena.add(out as usize)
+            };
+            if kind == KIND_FLAT {
+                let d = r.flat_depth();
+                let du = usize::from(d);
+                let bits = ku * du;
+                let tb = (bits + 7) >> 3;
+                if self.input.len() - self.pos < tb {
+                    return DE_TRUNCATED;
+                }
+                let mut bm = self.pos;
+                self.pos += tb;
+                let s = bits & 7;
+                if s != 0 && (*self.input.as_ptr().add(self.pos - 1) >> s) != 0 {
+                    return DE_PADDING;
+                }
+                if d == 8 {
+                    core::ptr::copy_nonoverlapping(self.input.as_ptr().add(bm), o_ptr, ku);
+                    return 0;
+                }
+                let (n512, n128) = vert_split(ku, d);
+                let nnat = ku - n512 - n128;
+                let p0 = usize::from(r.param);
+                let lut = self.r2s.get_unchecked(p0..p0 + (1usize << du));
+                let mut op = o_ptr;
+                if n512 != 0 {
+                    let nb = (n512 * du) >> 3;
+                    vert_unpack_ln(
+                        core::slice::from_raw_parts_mut(op, n512),
+                        self.input.get_unchecked(bm..bm + nb),
+                        d,
+                        lut,
+                        64,
+                    );
+                    bm += nb;
+                    op = op.add(n512);
+                }
+                if n128 != 0 {
+                    let nb = (n128 * du) >> 3;
+                    vert_unpack_ln(
+                        core::slice::from_raw_parts_mut(op, n128),
+                        self.input.get_unchecked(bm..bm + nb),
+                        d,
+                        lut,
+                        16,
+                    );
+                    bm += nb;
+                    op = op.add(n128);
+                }
+                if nnat != 0 {
+                    // Pass full remaining `self.input[bm..]` so `nat_unpack_wasm` uses single
+                    // unaligned 16B/8B loads without exact-tail byte assembly on ~99.5% of calls.
+                    nat_unpack_wasm(
+                        core::slice::from_raw_parts_mut(op, nnat),
+                        self.input.get_unchecked(bm..),
+                        d,
+                        lut,
+                    );
+                }
+                return 0;
+            }
+            if kind == KIND_BOTH {
+                let nb = (ku + 7) >> 3;
+                if self.input.len() - self.pos < nb {
+                    return DE_TRUNCATED;
+                }
+                let at = self.pos;
+                self.pos += nb;
+                let s = ku & 7;
+                if s != 0 && (*self.input.as_ptr().add(self.pos - 1) >> s) != 0 {
+                    return DE_PADDING;
+                }
+                let idx = usize::from(r.param);
+                let (p, q) = (
+                    *self.r2s.get_unchecked(idx),
+                    *self.r2s.get_unchecked(idx + 1),
+                );
+                let bm = self.input.get_unchecked(at..self.pos);
+                if p == q && ones_direct(bm) != 0 {
+                    return DE_SINGLE;
+                }
+                Merge::merge_cc(core::slice::from_raw_parts_mut(o_ptr, ku), bm, p, q);
+                return 0;
+            }
+            if self.input.len() - self.pos < 2 {
+                return DE_TRUNCATED;
+            }
+            let ip = self.input.as_ptr().add(self.pos);
+            let kr = u32::from(u16::from_le_bytes([*ip, *ip.add(1)]));
+            self.pos += 2;
+            if kr > k {
+                return DE_SPLIT;
+            }
+            let kl = k - kr;
+            if kind == KIND_LEAF_LEFT {
+                let (rr, rtmp) = if root { (0, kr) } else { (out + kl, tmp) };
+                if kr != 0 {
+                    let e = self.node(rec + 1, kr, rr, rtmp, false);
+                    if e != 0 {
+                        return e;
+                    }
+                }
+                let nb = (ku + 7) >> 3;
+                if self.input.len() - self.pos < nb {
+                    return DE_TRUNCATED;
+                }
+                let at = self.pos;
+                self.pos += nb;
+                let s = ku & 7;
+                if s != 0 && (*self.input.as_ptr().add(self.pos - 1) >> s) != 0 {
+                    return DE_PADDING;
+                }
+                let p = *self.r2s.get_unchecked(usize::from(r.param));
+                let bm = self.input.get_unchecked(at..self.pos);
+                let nr = Merge::merge_cv(o_ptr, ku, bm, self.arena.add(rr as usize), p);
+                self.merge_err |= nr != kr as usize;
+                return 0;
+            }
+            let right_first = kr > kl;
+            let (mut first, mut second, mut kf, mut ks) =
+                (rec + usize::from(r.right), rec + 1, kr, kl);
+            if !right_first {
+                (first, second, kf, ks) = (second, first, kl, kr);
+            }
+            let (fo, ft, so, st) = if root {
+                (0, kf, kf, k)
+            } else {
+                (out + ks, tmp, tmp, out)
+            };
+            if kf != 0 {
+                let e = self.node(first, kf, fo, ft, false);
+                if e != 0 {
+                    return e;
+                }
+            }
+            if ks != 0 {
+                let e = self.node(second, ks, so, st, false);
+                if e != 0 {
+                    return e;
+                }
+            }
+            let nb = (ku + 7) >> 3;
+            if self.input.len() - self.pos < nb {
+                return DE_TRUNCATED;
+            }
+            let at = self.pos;
+            self.pos += nb;
+            let s = ku & 7;
+            if s != 0 && (*self.input.as_ptr().add(self.pos - 1) >> s) != 0 {
+                return DE_PADDING;
+            }
+            let (l, rr) = if right_first { (so, fo) } else { (fo, so) };
+            let bm = self.input.get_unchecked(at..self.pos);
+            let nr = Merge::merge_vv(
+                o_ptr,
+                ku,
+                bm,
+                self.arena.add(l as usize),
+                self.arena.add(rr as usize),
+            );
+            self.merge_err |= nr != kr as usize;
+            0
+        }
+    }
+}
+
+#[cold]
+fn direct_err(code: u8) -> crate::pivco::Error {
+    match code {
+        DE_TRUNCATED => crate::pivco::ERR_TRUNCATED,
+        DE_SPLIT => crate::pivco::ERR_SPLIT,
+        DE_PADDING => crate::pivco::ERR_PADDING,
+        _ => crate::pivco::ERR_SINGLE,
+    }
+}
+
+/// Single-pass `Tier::Wasm` pivco decoder.
+///
+/// # Safety
+/// `sched` and `r2s` must come from a built `Table`, `1 <= dst.len() <= MAX_BLOCK_SIZE`, and
+/// `arena.len() >= 2 * MAX_BLOCK_SIZE + ARENA_SLACK`.
+pub(in crate::pivco) unsafe fn decode_direct(
+    dst: &mut [u8],
+    src: &[u8],
+    arena: &mut [u8],
+    sched: &[Rec; 255],
+    r2s: &[u8; R2S_LEN],
+) -> Result<(), crate::pivco::Error> {
+    let mut dec = DirectDec {
+        sched,
+        r2s,
+        input: src,
+        arena: arena.as_mut_ptr(),
+        dst: dst.as_mut_ptr(),
+        pos: 0,
+        merge_err: false,
+    };
+    // SAFETY: caller's invariants.
+    let e = unsafe { dec.node(0, dst.len() as u32, 0, 0, true) };
+    if e != 0 {
+        return Err(direct_err(e));
+    }
+    if dec.pos != src.len() {
+        return Err(crate::pivco::ERR_TRAILING);
+    }
+    if dec.merge_err {
+        return Err(crate::pivco::ERR_MERGE);
+    }
+    Ok(())
 }

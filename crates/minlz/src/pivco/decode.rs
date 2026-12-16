@@ -96,6 +96,27 @@ impl Decoder {
             return Err(Error::InvalidTable);
         }
         self.setup();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        if self.tier == Tier::Wasm && crate::cpu::has(crate::cpu::PIVCO_WASM) {
+            let off = self
+                .arena
+                .as_ptr()
+                .align_offset(SCRATCH_ALIGN)
+                .min(SCRATCH_ALIGN);
+            #[cfg(any(test, fuzzing))]
+            RAN.set(Some(self.tier));
+            // SAFETY: caller verified `t.valid()`, `1 <= n <= MAX_BLOCK_SIZE`, and
+            // `arena[off..off + ARENA_SIZE]` holds `2 * MAX_BLOCK_SIZE + ARENA_SLACK`.
+            return unsafe {
+                super::kernel::wasm::decode_direct(
+                    dst,
+                    src,
+                    &mut self.arena[off..off + ARENA_SIZE],
+                    &t.sched,
+                    &t.r2s,
+                )
+            };
+        }
         let mut pl = Planner {
             t,
             input: src,

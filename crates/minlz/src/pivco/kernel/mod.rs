@@ -32,7 +32,7 @@ mod layout;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-mod wasm;
+pub(super) mod wasm;
 
 #[cfg(test)]
 mod tests;
