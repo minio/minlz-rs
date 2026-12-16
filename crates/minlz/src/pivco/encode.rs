@@ -38,6 +38,8 @@ pub(super) const SCRATCH_ALIGN: usize = 64;
 #[derive(Default)]
 pub struct Encoder {
     pub(super) tier: Tier,
+    /// Set by the test and benchmark tier pins, which a per-block re-read must not undo.
+    pinned: bool,
     /// Gather output and root partition input, then the right-child ranks of the walk,
     /// then the bitmap staging slots; empty until first use.
     slab: Vec<u8>,
@@ -52,15 +54,20 @@ impl Encoder {
         let mut e = Self::default();
         e.setup();
         e.tier = tier;
+        e.pinned = true;
         e
     }
 
     fn setup(&mut self) {
+        // Re-read per block so `cpu::disable` and `cpu::enable_all` take effect between blocks;
+        // a tier pinned by tests or the fuzzer holds.
+        if !self.pinned {
+            self.tier = Tier::best();
+        }
         if !self.slab.is_empty() {
             return;
         }
         self.slab = vec![0; RS + TS + STAGE_SLOTS * BS + SCRATCH_ALIGN];
-        self.tier = Tier::best();
     }
 
     /// Adds the byte counts of `src` to `hist`.

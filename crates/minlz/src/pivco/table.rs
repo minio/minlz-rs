@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::kernel::{
-    KIND_BOTH, KIND_FLAT, KIND_FULL, KIND_LEAF_LEFT, R2S_LEN, Rec, load64, store64,
-};
+use super::kernel::{KIND_BOTH, KIND_FLAT, KIND_FULL, KIND_LEAF_LEFT, R2S_LEN, Rec};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+use super::kernel::{load64, store64};
 use super::{ERR_CODE_LEN, ERR_KRAFT, ERR_NO_SYMBOLS, Error, MAX_CODE_LEN};
 
 /// Code lengths and the coding tree derived from them. The tree is a pure function of the
@@ -69,19 +69,76 @@ struct Open {
     right: bool,
 }
 
-impl Table {
-    /// Builds the table from code lengths, which must be 0..=[`MAX_CODE_LEN`] and form a
-    /// complete prefix code. A lone used symbol may have any length 1..=MAX_CODE_LEN.
-    /// On error the table is invalid.
-    pub fn set_lengths(&mut self, lens: &[u8; 256]) -> Result<(), Error> {
-        self.nsched = 0;
-        // build reads lengths as 4 bits.
+/// Reports whether any byte in `lens` has a high nibble set (`>= 16`).
+#[inline(always)]
+fn any_len_ge_16(lens: &[u8; 256]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{u8x16_splat, v128_and, v128_any_true, v128_load, v128_or};
+        let p = lens.as_ptr();
+        // SAFETY: lens has 256 bytes = 16 * 16 bytes.
+        unsafe {
+            let mut acc = v128_load(p.cast());
+            for i in 1..16 {
+                acc = v128_or(acc, v128_load(p.add(16 * i).cast()));
+            }
+            v128_any_true(v128_and(acc, u8x16_splat(0xF0)))
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
         let or = lens
             .as_chunks::<8>()
             .0
             .iter()
             .fold(0, |a, c| a | load64(c, 0));
-        if or & 0xF0F0F0F0F0F0F0F0 != 0 {
+        or & 0xF0F0F0F0F0F0F0F0 != 0
+    }
+}
+
+/// Returns one more than the index of the last 8-symbol word of `l` with a nonzero length
+/// (1..=32). Top segments with no symbols are never counted or placed.
+fn last_length_word(l: &[u8; 256]) -> usize {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, v128_load};
+        let p = l.as_ptr();
+        let zero = i8x16_splat(0);
+        // SAFETY: each load reads 16 of the 256 bytes of `l`.
+        unsafe {
+            for c in (0..16).rev() {
+                let eq = i8x16_bitmask(i8x16_eq(v128_load(p.add(16 * c).cast()), zero)) as u32;
+                if eq != 0xFFFF {
+                    let top = 31 - ((!eq) & 0xFFFF).leading_zeros() as usize;
+                    return ((16 * c + top) >> 3) + 1;
+                }
+            }
+        }
+        1
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        let mut q = 32;
+        while q > 1 && load64(l, 8 * q - 8) == 0 {
+            q -= 1;
+        }
+        q
+    }
+}
+
+impl Table {
+    /// Builds the table from code lengths, which must be 0..=[`MAX_CODE_LEN`] and form a
+    /// complete prefix code. A lone used symbol may have any length 1..=MAX_CODE_LEN.
+    /// On error the table is invalid.
+    pub fn set_lengths(&mut self, lens: &[u8; 256]) -> Result<(), Error> {
+        // Neighboring blocks often share a code-length table; the schedule is a pure function
+        // of `lens`, so a 256-byte compare skips rebuilding it.
+        if self.nsched != 0 && self.lens == *lens {
+            return Ok(());
+        }
+        self.nsched = 0;
+        // build reads lengths as 4 bits.
+        if any_len_ge_16(lens) {
             return Err(ERR_CODE_LEN);
         }
         self.lens = *lens;
@@ -132,43 +189,56 @@ impl Table {
         if !self.valid() {
             return None;
         }
+        assert!(h.len() <= 256, "pivco: histogram length exceeds 256");
         // Every record codes a range of ranks, so prefix sums of the rank counts give the
-        // symbol count of each node.
-        let mut cum = [0u64; 257];
+        // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
+        // halves the stack zeroing and uses 32-bit arithmetic on wasm32.
+        let nr = usize::from(self.nranks);
+        let mut cum = [0u32; 257];
         let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
         for (s, &f) in h.iter().enumerate() {
             if f != 0 {
                 if lens[s] == 0 {
                     return None;
                 }
-                cum[usize::from(s2r[s]) + 1] += f;
+                cum[usize::from(s2r[s]) + 1] += f as u32;
             }
         }
-        let c = &mut cum[..usize::from(self.nranks) + 1];
+        let c = &mut cum[..nr + 1];
         for r in 1..c.len() {
             c[r] += c[r - 1];
         }
-        Some(self.node_size(&cum, 0, 0, usize::from(self.nranks)))
+        Some(self.node_size(c, 0, 0, nr))
     }
 
     /// Returns the size of the regions the encoder walk writes for record rec, which codes
-    /// the ranks lo..hi-1.
-    fn node_size(&self, cum: &[u64; 257], rec: usize, lo: usize, hi: usize) -> usize {
-        let n = (cum[hi] - cum[lo]) as usize;
-        if n == 0 {
-            return 0;
-        }
-        let r = self.sched[rec];
-        let bm = (n + 7) >> 3;
-        match r.kind() {
-            KIND_FLAT => (n * usize::from(r.flat_depth()) + 7) >> 3,
-            KIND_BOTH => bm,
-            KIND_LEAF_LEFT => 2 + bm + self.node_size(cum, rec + 1, lo + 1, hi),
-            _ => {
-                let mid = usize::from(r.param) + 1;
-                2 + bm
-                    + self.node_size(cum, rec + 1, lo, mid)
-                    + self.node_size(cum, rec + usize::from(r.right), mid, hi)
+    /// the ranks lo..hi-1. Loops down `KIND_LEAF_LEFT` spines and right children.
+    fn node_size(&self, cum: &[u32], mut rec: usize, mut lo: usize, hi: usize) -> usize {
+        let mut total = 0usize;
+        loop {
+            let n = (cum[hi] - cum[lo]) as usize;
+            if n == 0 {
+                return total;
+            }
+            let r = self.sched[rec];
+            let bm = (n + 7) >> 3;
+            match r.kind() {
+                KIND_FLAT => return total + ((n * usize::from(r.flat_depth()) + 7) >> 3),
+                KIND_BOTH => return total + bm,
+                KIND_LEAF_LEFT => {
+                    total += 2 + bm;
+                    rec += 1;
+                    lo += 1;
+                }
+                _ => {
+                    let mid = usize::from(r.param) + 1;
+                    total += 2 + bm;
+                    if cum[mid] != cum[lo] {
+                        total += self.node_size(cum, rec + 1, lo, mid);
+                    }
+                    rec += usize::from(r.right);
+                    lo = mid;
+                }
             }
         }
     }
@@ -182,10 +252,7 @@ impl Table {
         // The segments only span the symbols up to the last 8 with a length: small alphabets
         // leave the rest 0, and symbols of length 0 are never placed.
         let l = &self.lens;
-        let mut q = 32;
-        while q > 1 && load64(l, 8 * q - 8) == 0 {
-            q -= 1;
-        }
+        let q = last_length_word(l);
         let mut h = [[0u8; 16]; 8];
         for i in 0..q {
             h[0][usize::from(l[i] & 15)] += 1;
@@ -198,23 +265,61 @@ impl Table {
             h[7][usize::from(l[7 * q + i] & 15)] += 1;
         }
         // The symbols past the segments have length 0.
-        h[0][0] += (256 - 8 * q) as u8;
-        let mut count = [0u16; MAX_CODE_LEN + 1];
+        h[0][0] = h[0][0].wrapping_add((256 - 8 * q) as u8);
+        let mut count = [0u16; 16];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{
+                i16x8_add, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, v128_load, v128_store,
+            };
+            let hp = h.as_ptr().cast::<u8>();
+            // SAFETY: `h` is 8 * 16 bytes; `count` is 16 * 2 bytes (2 v128s).
+            unsafe {
+                let mut lo = u16x8_extend_low_u8x16(v128_load(hp.cast()));
+                let mut hi = u16x8_extend_high_u8x16(v128_load(hp.cast()));
+                for s in 1..8 {
+                    let v = v128_load(hp.add(16 * s).cast());
+                    lo = i16x8_add(lo, u16x8_extend_low_u8x16(v));
+                    hi = i16x8_add(hi, u16x8_extend_high_u8x16(v));
+                }
+                v128_store(count.as_mut_ptr().cast(), lo);
+                v128_store(count.as_mut_ptr().add(8).cast(), hi);
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        for (ln, slot) in count.iter_mut().enumerate() {
+            *slot = h.iter().map(|s| u16::from(s[ln])).sum();
+        }
         let mut base = [0u8; 16]; // first item of each length
         let (mut n, mut kraft) = (0usize, 0usize);
         for ln in 1..=MAX_CODE_LEN {
-            let c: usize = h.iter().map(|s| usize::from(s[ln])).sum();
+            let c = usize::from(count[ln]);
             base[ln] = n as u8;
-            count[ln] = c as u16;
             n += c;
             kraft += c << (MAX_CODE_LEN - ln);
         }
-        let zeros: usize = h.iter().map(|s| usize::from(s[0])).sum();
-        if n + zeros != 256 {
+        if count[12] | count[13] | count[14] | count[15] != 0 {
             return Err(ERR_CODE_LEN); // lengths 12..15
         }
         if n == 0 {
             return Err(ERR_NO_SYMBOLS);
+        }
+        if n == 1 {
+            let s = l[..8 * q].iter().position(|&v| v != 0).unwrap_or(0) as u8;
+            self.s2r = [0xFF; 256];
+            self.sched[0] = Rec {
+                op: KIND_BOTH,
+                param: 0,
+                right: 0,
+            };
+            self.r2s = [0; R2S_LEN];
+            self.r2s[..2].fill(s);
+            self.s2r[usize::from(s)] = 0;
+            (self.nranks, self.nsched) = (2, 1);
+            return Ok(());
+        }
+        if kraft != 1 << MAX_CODE_LEN {
+            return Err(ERR_KRAFT);
         }
         // Cursors into items: per length in ascending symbol order, unused symbols last.
         // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise. A
@@ -223,14 +328,31 @@ impl Table {
         // Lane 0 sums zero counts only, of segments 0 to 6 and the symbols past the segments
         // (at most 256 - q); the zero cursors are set apart.
         let mut cur = [[0u8; 16]; 8];
-        let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
-        for (c, hk) in cur.iter_mut().zip(&h) {
-            store64(c, 0, b0);
-            store64(c, 8, b1);
-            c[0] = z;
-            z = z.wrapping_add(hk[0]);
-            b0 = b0.wrapping_add(load64(hk, 0));
-            b1 = b1.wrapping_add(load64(hk, 8));
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i8x16_add, v128_load, v128_store};
+            base[0] = n as u8;
+            // SAFETY: `base` is `[u8; 16]`.
+            let mut b = unsafe { v128_load(base.as_ptr().cast()) };
+            for (c, hk) in cur.iter_mut().zip(&h) {
+                // SAFETY: `c` and `hk` are `[u8; 16]`.
+                unsafe {
+                    v128_store(c.as_mut_ptr().cast(), b);
+                    b = i8x16_add(b, v128_load(hk.as_ptr().cast()));
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
+            for (c, hk) in cur.iter_mut().zip(&h) {
+                store64(c, 0, b0);
+                store64(c, 8, b1);
+                c[0] = z;
+                z = z.wrapping_add(hk[0]);
+                b0 = b0.wrapping_add(load64(hk, 0));
+                b1 = b1.wrapping_add(load64(hk, 8));
+            }
         }
         let mut items = [0u8; 256];
         for i in 0..q {
@@ -259,22 +381,6 @@ impl Table {
         }
 
         self.s2r = [0xFF; 256];
-        if n == 1 {
-            let s = items[0];
-            self.sched[0] = Rec {
-                op: KIND_BOTH,
-                param: 0,
-                right: 0,
-            };
-            self.r2s = [0; R2S_LEN];
-            self.r2s[..2].fill(s);
-            self.s2r[usize::from(s)] = 0;
-            (self.nranks, self.nsched) = (2, 1);
-            return Ok(());
-        }
-        if kraft != 1 << MAX_CODE_LEN {
-            return Err(ERR_KRAFT);
-        }
 
         // Each length splits into chunks by the set bits of its count, largest first,
         // taking that length's symbols in order. A count of at most 256 has at most 8 set bits.

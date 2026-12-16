@@ -40,6 +40,8 @@ thread_local! {
 #[derive(Default)]
 pub struct Decoder {
     pub(super) tier: Tier,
+    /// Set by the test and benchmark tier pins, which a per-block re-read must not undo.
+    pinned: bool,
     /// Child buffers of one block; empty until first use.
     arena: Vec<u8>,
     ops: Vec<Op>,
@@ -53,6 +55,7 @@ impl Decoder {
         let mut d = Self::default();
         d.setup();
         d.tier = tier;
+        d.pinned = true;
         d
     }
 
@@ -62,13 +65,18 @@ impl Decoder {
     pub(crate) fn set_tier(&mut self, tier: Tier) {
         self.setup();
         self.tier = tier;
+        self.pinned = true;
     }
 
     fn setup(&mut self) {
+        // Re-read per block so `cpu::disable` and `cpu::enable_all` take effect between blocks;
+        // a tier pinned by tests or the fuzzer holds.
+        if !self.pinned {
+            self.tier = Tier::best();
+        }
         if self.arena.is_empty() {
             self.arena = vec![0; ARENA_SIZE + SCRATCH_ALIGN];
             self.ops = vec![Op::default(); MAX_OPS];
-            self.tier = Tier::best();
         }
     }
 

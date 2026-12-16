@@ -24,12 +24,60 @@ use super::{
     R2S_LEN, load64,
 };
 
+/// The data-parallel kernels the op loop calls. `exec_with` owns every check, so a tier
+/// only supplies the kernels; a tier that leaves one out can still ask for the generic one.
+pub(super) trait Kernels {
+    /// # Safety
+    ///
+    /// `out` is writable for `k` bytes, `bm` holds `k.div_ceil(8)` bytes, `l` and `r` are
+    /// readable for `k` bytes, and pointers into one buffer derive from one pointer.
+    unsafe fn merge_vv(out: *mut u8, k: usize, bm: &[u8], l: *const u8, r: *const u8) -> usize;
+    /// # Safety
+    ///
+    /// As for [`Kernels::merge_vv`], without `l`.
+    unsafe fn merge_cv(out: *mut u8, k: usize, bm: &[u8], r: *const u8, c: u8) -> usize;
+    /// Writes `out[j] = bit j ? q : p`.
+    fn merge_cc(out: &mut [u8], bm: &[u8], p: u8, q: u8);
+    /// The inverse of `vert_pack`; `out.len() == 8 * LN * blocks`.
+    fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]);
+    /// The inverse of `nat_pack`.
+    fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]);
+}
+
+/// The portable kernels.
+pub(super) struct Generic;
+
+impl Kernels for Generic {
+    unsafe fn merge_vv(out: *mut u8, k: usize, bm: &[u8], l: *const u8, r: *const u8) -> usize {
+        // SAFETY: the caller's.
+        unsafe { merge_vv(out, k, bm, l, r) }
+    }
+    unsafe fn merge_cv(out: *mut u8, k: usize, bm: &[u8], r: *const u8, c: u8) -> usize {
+        // SAFETY: the caller's.
+        unsafe { merge_cv(out, k, bm, r, c) }
+    }
+    fn merge_cc(out: &mut [u8], bm: &[u8], p: u8, q: u8) {
+        merge_cc(out, bm, p, q)
+    }
+    fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+        vert_unpack::<LN>(out, src, d, lut)
+    }
+    fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+        nat_unpack(out, src, d, lut)
+    }
+}
+
 /// Checks every op's geometry against the slices before running it, so a malformed op
 /// fails closed instead of panicking.
 pub(super) fn exec_generic(p: &mut Program<'_>) -> Result<(), usize> {
+    exec_with::<Generic>(p)
+}
+
+/// Runs `p` with the kernels of `K`, checking every op against the slices first.
+pub(super) fn exec_with<K: Kernels>(p: &mut Program<'_>) -> Result<(), usize> {
     let ops = p.ops;
     for (i, op) in ops.iter().enumerate() {
-        if !exec_op(p, op) {
+        if !exec_op::<K>(p, op) {
             return Err(i);
         }
     }
@@ -48,7 +96,7 @@ fn span(b: &[u8], off: u32, n: u64) -> Option<&[u8]> {
     fits(b.len(), off, n).then(|| &b[off as usize..][..n as usize])
 }
 
-fn exec_op(p: &mut Program<'_>, op: &Op) -> bool {
+fn exec_op<K: Kernels>(p: &mut Program<'_>, op: &Op) -> bool {
     // Ops may address up to ARENA_SLACK bytes less than the arena, the over-read reserve
     // of the vector tiers.
     let alen = p.arena.len().saturating_sub(ARENA_SLACK);
@@ -72,7 +120,7 @@ fn exec_op(p: &mut Program<'_>, op: &Op) -> bool {
             // SAFETY: out, l and r are in range for k bytes of their buffers (checked above),
             // bm has ceil(k/8) bytes, and the arena pointers all derive from a.
             let nr = unsafe {
-                merge_vv(
+                K::merge_vv(
                     o.add(out),
                     ku,
                     bm,
@@ -92,14 +140,14 @@ fn exec_op(p: &mut Program<'_>, op: &Op) -> bool {
             let a = p.arena.as_mut_ptr();
             let o = if to_dst { p.dst.as_mut_ptr() } else { a };
             // SAFETY: as for OP_VV.
-            let nr = unsafe { merge_cv(o.add(out), ku, bm, a.add(op.r as usize), op.p) };
+            let nr = unsafe { K::merge_cv(o.add(out), ku, bm, a.add(op.r as usize), op.p) };
             nr == op.kr as usize
         }
         OP_CC => {
             let Some(bm) = span(src, op.bm, k.div_ceil(8)) else {
                 return false;
             };
-            merge_cc(out_slice(p, to_dst, out, ku), bm, op.p, op.q);
+            K::merge_cc(out_slice(p, to_dst, out, ku), bm, op.p, op.q);
             true
         }
         OP_V512 | OP_V128 => {
@@ -114,9 +162,9 @@ fn exec_op(p: &mut Program<'_>, op: &Op) -> bool {
             }
             let o = out_slice(p, to_dst, out, ku);
             if ln == 64 {
-                vert_unpack::<64>(o, region, op.d, lut);
+                K::vert_unpack::<64>(o, region, op.d, lut);
             } else {
-                vert_unpack::<16>(o, region, op.d, lut);
+                K::vert_unpack::<16>(o, region, op.d, lut);
             }
             true
         }
@@ -126,7 +174,7 @@ fn exec_op(p: &mut Program<'_>, op: &Op) -> bool {
             let (Some(region), Some(lut)) = (region, lut) else {
                 return false;
             };
-            nat_unpack(out_slice(p, to_dst, out, ku), region, op.d, lut);
+            K::nat_unpack(out_slice(p, to_dst, out, ku), region, op.d, lut);
             true
         }
         OP_COPY => {
