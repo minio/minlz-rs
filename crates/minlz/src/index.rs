@@ -490,7 +490,7 @@ impl Index {
             uncompressed: u,
         } = self.offsets[n];
         let mut stream = None;
-        if !self.streams.is_empty() && !self.lenient(c) {
+        if self.list_streams && !self.lenient(c) {
             // At the start of a joined index, the entry is its implicit one, which needs no
             // listed stream.
             match self.stream_at(c) {
@@ -596,8 +596,9 @@ impl Index {
     /// [`add`](Self::add).) Also if the index lists streams and an entry has none to store with
     /// it: entries [`add`](Self::add)ed before the first listed stream or into the start of one,
     /// and entries that [`load_stream`](Self::load_stream) joined from an index that lists no
-    /// streams, or where a joined index starts without a listed stream. [`index_stream`] indexes
-    /// such files.
+    /// streams, or where a joined index starts without a listed stream. And if it lists more than
+    /// the 131,072 streams that chunk 0x41 holds, as a join may. [`index_stream`] indexes such
+    /// files.
     pub fn append_to(
         &mut self,
         buf: &mut Vec<u8>,
@@ -620,6 +621,9 @@ impl Index {
         };
         if self.list_streams && !self.offsets.iter().all(|o| stored(o.compressed)) {
             return Err(Error::Invalid("entry without its stream in chunk 0x41").into());
+        }
+        if self.list_streams && self.streams.len() > MAX_INDEX_STREAMS {
+            return Err(Error::Invalid("more streams than chunk 0x41 holds").into());
         }
         self.total_uncompressed = total_uncomp;
         self.total_compressed = total_comp;
