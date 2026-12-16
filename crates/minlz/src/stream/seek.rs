@@ -35,7 +35,7 @@ use super::format::{
     CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_STREAM_IDENTIFIER,
     MAGIC_BODY, read_chunk_len,
 };
-use super::reader::clone_io_err;
+use super::reader::{app_err, clone_io_err};
 use super::{Reader, ReaderBuilder};
 
 /// Header expected at offset 4 of a fully-framed `0x40` / `0x99` index
@@ -336,6 +336,7 @@ impl<R: Read + Seek> Reader<R> {
                 _ => e,
             });
         if let Err(e) = self.r.seek(SeekFrom::Start(pos)) {
+            let e = app_err(e);
             self.err = Some(clone_io_err(&e));
             return res.and(Err(e));
         }
@@ -569,10 +570,15 @@ impl<R: Read + Seek> ReadSeeker<R> {
         };
 
         // Inside the current block, or at its end where the source already is. Before the reader
-        // has read from the source, the source may be anywhere.
+        // has read from the source, the source may be anywhere: with `ignore_stream_id` it has
+        // `header_read` from the start, so it also needs a decoded block.
         let block_start = self.reader.block_start;
         let block_end = block_start + self.reader.decoded.len() as u64;
-        if in_block && self.reader.header_read && (block_start..=block_end).contains(&abs_off) {
+        if in_block
+            && self.reader.header_read
+            && !self.reader.decoded.is_empty()
+            && (block_start..=block_end).contains(&abs_off)
+        {
             self.reader.decoded_pos = (abs_off - block_start) as usize;
             return Ok(abs_off);
         }

@@ -26,6 +26,7 @@ use super::dict_tests::{
 use super::format::{
     CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_EOF, CHUNK_TYPE_PADDING,
     CHUNK_TYPE_REMOTE_BLOCK_REF, MAGIC_BODY, make_dict_stream_header, make_stream_header,
+    read_chunk_len,
 };
 use super::{ReadSeeker, Reader, ReaderBuilder};
 use crate::block::Level;
@@ -277,10 +278,11 @@ impl Seek for CountReader<'_> {
     }
 }
 
-/// Fails the first seek to the offset `at`.
+/// Fails the first seek to the offset `at`, with an error of `kind`.
 struct FailSeekBack<'a> {
     c: Cursor<&'a [u8]>,
     at: Option<u64>,
+    kind: io::ErrorKind,
 }
 
 impl Read for FailSeekBack<'_> {
@@ -295,7 +297,7 @@ impl Seek for FailSeekBack<'_> {
             && self.at == Some(o)
         {
             self.at = None;
-            return Err(io::Error::other("seek failed"));
+            return Err(io::Error::new(self.kind, "seek failed"));
         }
         self.c.seek(pos)
     }
@@ -747,7 +749,8 @@ fn seek_skip_dict_missing() {
 }
 
 /// A reader whose source can't go back after a seek read the start of a listed stream stays
-/// stopped, as it would read on from there (Go `TestReadSeekerSeekBackFails`).
+/// stopped, as it would read on from there (Go `TestReadSeekerSeekBackFails`). Also when the seek
+/// back was interrupted: callers such as `read_to_end` retry `Interrupted` forever.
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
 fn seek_back_fails() {
@@ -756,17 +759,21 @@ fn seek_back_fails() {
     let c = Cfg::new(&d, 32 << 10);
     let stream = [c.write(&a), c.write(&b)].concat();
     let idx = index_stream(&stream[..]).unwrap();
-    let src = FailSeekBack {
-        c: Cursor::new(&stream),
-        at: None,
-    };
-    let mut rs = ReadSeeker::with_index(Reader::new(src), &idx).unwrap();
-    rs.read_exact(&mut [0; 1000]).unwrap();
-    let pos = rs.get_ref().c.position();
-    rs.get_mut().at = Some(pos);
-    assert!(rs.seek(SeekFrom::Start(a.len() as u64 + 1000)).is_err());
-    let e = rs.read(&mut [0; 10]).unwrap_err();
-    assert_eq!(e.to_string(), "seek failed");
+    for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted] {
+        let src = FailSeekBack {
+            c: Cursor::new(&stream),
+            at: None,
+            kind,
+        };
+        let mut rs = ReadSeeker::with_index(Reader::new(src), &idx).unwrap();
+        rs.read_exact(&mut [0; 1000]).unwrap();
+        let pos = rs.get_ref().c.position();
+        rs.get_mut().at = Some(pos);
+        assert!(rs.seek(SeekFrom::Start(a.len() as u64 + 1000)).is_err());
+        let e = rs.read(&mut [0; 10]).unwrap_err();
+        assert_eq!(e.to_string(), "seek failed");
+        assert_ne!(e.kind(), io::ErrorKind::Interrupted, "{kind:?}");
+    }
 }
 
 /// A reader that started at a listed entry still checks the listed streams after a seek to an
@@ -797,6 +804,7 @@ fn seek_lenient_fails() {
     let src = FailSeekBack {
         c: Cursor::new(&file),
         at: None,
+        kind: io::ErrorKind::Other,
     };
     let mut rs = ReadSeeker::new(Reader::new(src)).unwrap();
     assert_eq!(rs.index().streams().len(), 2);
@@ -1072,6 +1080,129 @@ fn listed_stream_starts() {
                     "listed empty stream, {name}: {api}: {e}"
                 ),
             }
+        }
+    }
+}
+
+/// A reader that started at an entry of an index that lists streams reports the input that ends
+/// before a listed stream after the last identifier it read: that stream has no identifier at its
+/// position (`SPEC_DICT.md` A.3), whether the input ends at its position or before.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn listed_stream_past_end() {
+    let c = Cfg::new(&new_dict(1), 32 << 10);
+    let (sa, sb) = (
+        c.write(&records(2, 100 << 10)),
+        c.write(&records(3, 100 << 10)),
+    );
+    let pad = chunk(CHUNK_TYPE_PADDING, &[0; 10]);
+    for (name, file) in [
+        ("at the end", [&sa[..], &sb].concat()),
+        ("after the end", [&sa[..], &pad, &sb].concat()),
+    ] {
+        let mut ix = Index::default();
+        ix.load(&index_stream(&file[..]).unwrap()).unwrap();
+        assert_eq!(ix.streams().len(), 2);
+        let ix = Arc::new(ix);
+        let cut = &file[..sa.len()];
+        // At entries: decode_concurrent refuses a reader in a decoded block.
+        for off in [0, ix.offsets()[1].uncompressed] {
+            let r = || {
+                ReaderBuilder::new()
+                    .build_at(Cursor::new(cut), ix.clone(), off)
+                    .unwrap()
+            };
+            for (api, res) in [
+                ("Read", r().read_to_end(&mut Vec::new()).map(drop)),
+                (
+                    "decode_concurrent",
+                    r().decode_concurrent(io::sink(), 2).map(drop),
+                ),
+                ("skip", r().skip(1 << 40)),
+            ] {
+                let e = res.unwrap_err();
+                assert!(is_corrupt(&e), "{name}, from {off}, {api}: {e}");
+            }
+        }
+    }
+}
+
+/// A seek of a reader that has not read from its source goes through the index, also when the
+/// reader reads without a stream identifier: the source may be anywhere.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn seek_before_read_ignore_stream_id() {
+    let data = records(5, 100 << 10);
+    let mut w = super::WriterBuilder::new()
+        .block_size(32 << 10)
+        .append_index()
+        .build(Vec::new())
+        .unwrap();
+    io::Write::write_all(&mut w, &data).unwrap();
+    let s = w.finish().unwrap();
+    // The second block.
+    let id = CHUNK_HEADER_SIZE + read_chunk_len(&s[1..]);
+    let at = id + CHUNK_HEADER_SIZE + read_chunk_len(&s[id + 1..]);
+    for b in [
+        ReaderBuilder::new(),
+        ReaderBuilder::new().ignore_stream_id(),
+    ] {
+        let mut c = Cursor::new(&s[..]);
+        c.set_position(at as u64);
+        let mut rs = ReadSeeker::new(b.build(c).unwrap()).unwrap();
+        assert_eq!(rs.seek(SeekFrom::Start(0)).unwrap(), 0);
+        let mut got = [0; 100];
+        rs.read_exact(&mut got).unwrap();
+        assert!(got == data[..100]);
+    }
+}
+
+/// The index that `load_stream` joins from indexes that list streams, and maybe ones that list
+/// none, is stored with `append_to` so that it loads and starts decode at each entry as the joined
+/// index does, or not at all.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn joined_index_append_to() {
+    let d = new_dict(1);
+    let write = |dict: bool, data: &[u8]| {
+        let mut b = super::WriterBuilder::new()
+            .block_size(64 << 10)
+            .append_index();
+        if dict {
+            b = b.dict(d.clone());
+        }
+        let mut w = b.build(Vec::new()).unwrap();
+        io::Write::write_all(&mut w, data).unwrap();
+        w.finish().unwrap()
+    };
+    let (a, b) = (records(2, 1500 << 10), records(3, 1500 << 10));
+    let want = [&a[..], &b].concat();
+    for (dicts, stores) in [
+        ([false, true], false),
+        ([true, false], false),
+        ([true, true], true),
+    ] {
+        let file = [write(dicts[0], &a), write(dicts[1], &b)].concat();
+        let mut joined = Index::default();
+        joined.load_stream(&mut Cursor::new(&file[..])).unwrap();
+        let mut buf = Vec::new();
+        let (tu, tc) = (joined.total_uncompressed(), joined.total_compressed());
+        if let Err(e) = joined.clone().append_to(&mut buf, tu, tc) {
+            assert!(
+                !stores && e.kind() == io::ErrorKind::InvalidData,
+                "{dicts:?}: {e}"
+            );
+            assert!(buf.is_empty(), "{dicts:?}");
+            continue;
+        }
+        let mut back = Index::default();
+        back.load(&buf)
+            .unwrap_or_else(|e| panic!("{dicts:?}: load: {e}"));
+        let back = Arc::new(back);
+        for e in back.offsets() {
+            let got = entry_read(&back, &file, e.uncompressed, &[])
+                .unwrap_or_else(|err| panic!("{dicts:?}: from {e:?}: {err}"));
+            assert!(got == want[e.uncompressed as usize..]);
         }
     }
 }

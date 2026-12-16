@@ -511,7 +511,7 @@ fn record(slot: &Arc<Mutex<Option<io::Error>>>, e: io::Error) -> io::Error {
 fn clone_io_err(e: &io::Error) -> io::Error {
     // A stream error stays one, so callers can still tell which, such as a missing dictionary.
     match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
-        Some(se) => se.clone().into(),
+        Some(se) => io::Error::new(e.kind(), se.clone()),
         None => io::Error::new(e.kind(), e.to_string()),
     }
 }

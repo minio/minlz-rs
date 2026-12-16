@@ -593,7 +593,11 @@ impl Index {
     /// # Errors
     /// [`io::ErrorKind::InvalidData`] if either total exceeds `i64::MAX`; the signed wire
     /// format cannot represent it. (Stored offsets are already bounded by
-    /// [`add`](Self::add).)
+    /// [`add`](Self::add).) Also if the index lists streams and an entry has none to store with
+    /// it: entries [`add`](Self::add)ed before the first listed stream or into the start of one,
+    /// and entries that [`load_stream`](Self::load_stream) joined from an index that lists no
+    /// streams, or where a joined index starts without a listed stream. [`index_stream`] indexes
+    /// such files.
     pub fn append_to(
         &mut self,
         buf: &mut Vec<u8>,
@@ -606,6 +610,17 @@ impl Index {
             }
         }
         self.reduce();
+        // Chunk 0x41 gives each entry the listed stream at or before it, and stores no joins.
+        let stored = |c: u64| {
+            !self.lenient(c)
+                && self.stream_at(c).is_some_and(|k| {
+                    let s = &self.streams[k];
+                    c == s.offset || !self.link_start(c) && c - s.offset >= s.start_len()
+                })
+        };
+        if self.list_streams && !self.offsets.iter().all(|o| stored(o.compressed)) {
+            return Err(Error::Invalid("entry without its stream in chunk 0x41").into());
+        }
         self.total_uncompressed = total_uncomp;
         self.total_compressed = total_comp;
         let (chunk_type, header, trailer) = if self.list_streams {
