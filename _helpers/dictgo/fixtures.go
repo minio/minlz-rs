@@ -224,8 +224,9 @@ func fixtures(path string, text []byte) error {
 			continue
 		}
 		for _, in := range inputNames {
-			for _, lv := range []int{l, l | 256} {
-				if lv&256 != 0 && (l < 4 || l > 6) {
+			for i, lv := range []int{l, l | 256} {
+				// By index: -1 has the bit 256 set too.
+				if i > 0 && (l < 4 || l > 6) {
 					continue
 				}
 				if err := block(dn, in, lv); err != nil {

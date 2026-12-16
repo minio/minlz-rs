@@ -226,7 +226,7 @@ fn blocks_encode_as_go() {
         checked.values().map(|t| t[5]).sum::<usize>(),
     );
     eprintln!("{n} blocks as Go's");
-    assert!(n >= 756 && t4 >= 10 && t5 >= 30, "only {checked:?} blocks");
+    assert!(n >= 763 && t4 >= 10 && t5 >= 30, "only {checked:?} blocks");
 }
 
 /// Every level encodes every input with every dictionary to a block that decodes.
