@@ -198,3 +198,58 @@ fn decode_concurrent_error_is_sticky() {
         ErrorKind::InvalidData
     );
 }
+
+/// An error of the sink keeps its kind, also one with a stream error inside, now and later.
+#[test]
+fn decode_concurrent_sink_error_kind() {
+    use std::io::{self, ErrorKind, Read};
+    #[derive(Debug)]
+    struct Fail;
+    impl Write for Fail {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                crate::stream::Error::Corrupt,
+            ))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut reader = Reader::new(Cursor::new(encode_mt(b"hello", 1, None)));
+    let err = reader.decode_concurrent(Fail, 2).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe, "{err}");
+    let err = reader.read(&mut [0; 1]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe, "later: {err}");
+}
+
+/// After a concurrent decode, the reader is at the end of what it decoded, as Go's `blockStart`
+/// counts it, also for a seek from there.
+#[test]
+fn decode_concurrent_offset() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    use crate::stream::{ReadSeeker, WriterBuilder};
+    let payload: Vec<u8> = (0..300u32 << 10)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let mut w = WriterBuilder::new()
+        .block_size(64 << 10)
+        .append_index()
+        .build(Vec::new())
+        .unwrap();
+    w.write_all(&payload).unwrap();
+    let stream = w.finish().unwrap();
+    let mut reader = Reader::new(Cursor::new(&stream));
+    let n = reader
+        .decode_concurrent(Vec::<u8>::new(), 2)
+        .unwrap()
+        .bytes_written;
+    assert_eq!(n, payload.len() as u64);
+    assert_eq!(reader.current_offset(), n);
+    let mut rs = ReadSeeker::new(reader).unwrap();
+    assert_eq!(rs.seek(SeekFrom::Current(-1)).unwrap(), n - 1);
+    let mut b = [0];
+    rs.read_exact(&mut b).unwrap();
+    assert_eq!(b[0], payload[payload.len() - 1]);
+}

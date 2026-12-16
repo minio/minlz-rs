@@ -21,21 +21,28 @@
 //! Snappy/S2 fallback decoder paths are out of scope.
 
 use std::io::{self, BufRead, Read};
-use std::ops::RangeInclusive;
+use std::ops::{Deref, RangeInclusive};
 
 use crate::Error as BlockError;
 use crate::block::{self, simd};
+use crate::dict::{
+    self, Dict, DictBlock, DictTag, IdDisplay, SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE,
+};
 
 use super::crc::{crc32c_update, mask_crc32c, masked_crc32c};
 use super::error::{Error, Result};
 use super::format::{
-    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
-    CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_STREAM_IDENTIFIER,
-    CHUNK_TYPE_UNCOMPRESSED_DATA, MAGIC_BODY, MAGIC_BODY_LEN, MAX_BLOCK_SIZE,
-    MAX_NON_SKIPPABLE_CHUNK, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
-    MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, STREAM_FLAG_RESERVED,
-    STREAM_FLAG_SIMD, block_size_from_indicator, get_uvarint, read_chunk_len, read_u32_le,
+    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_EOF,
+    CHUNK_TYPE_MINLZ_COMPRESSED_DATA, CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC,
+    CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_REMOTE_BLOCK_REF, CHUNK_TYPE_SEARCH_INFO,
+    CHUNK_TYPE_STREAM_IDENTIFIER, CHUNK_TYPE_UNCOMPRESSED_DATA, DICT_ID_SIZE, MAGIC_BODY,
+    MAGIC_BODY_LEN, MAX_BLOCK_SIZE, MAX_NON_SKIPPABLE_CHUNK, MAX_STREAM_ID_LEN,
+    MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_USER_NON_SKIPPABLE_CHUNK,
+    MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, StreamId, get_uvarint, parse_stream_id,
+    read_chunk_len, read_u32_le,
 };
+use super::mt_pool::Pooled;
+use super::seek::Seeking;
 
 /// Callback invoked when a user-defined chunk (`0x80..=0xfd`) is encountered.
 ///
@@ -45,6 +52,12 @@ use super::format::{
 /// The slice is borrowed from the reader's internal buffer and must not be
 /// retained beyond the callback invocation.
 pub type UserChunkCb = Box<dyn FnMut(u8, &[u8]) -> io::Result<()> + Send>;
+
+/// The most dictionaries from the resolver that a reader keeps.
+const MAX_RESOLVED: usize = 8;
+
+/// The function of [`ReaderBuilder::dict_resolver`].
+type DictResolver = Box<dyn Fn(u64) -> io::Result<Option<Dict>> + Send + Sync>;
 
 const USER_CB_COUNT: usize = (MAX_USER_NON_SKIPPABLE_CHUNK - MIN_USER_SKIPPABLE_CHUNK + 1) as usize;
 
@@ -58,6 +71,9 @@ pub struct ReaderBuilder {
     callbacks: [Option<UserChunkCb>; USER_CB_COUNT],
     /// A callback was registered for an id outside the user chunk range, reported by `build`.
     bad_callback_id: bool,
+    dicts: Vec<Dict>,
+    resolver: Option<DictResolver>,
+    max_dict_size: usize,
 }
 
 impl Default for ReaderBuilder {
@@ -68,6 +84,9 @@ impl Default for ReaderBuilder {
             ignore_crc: false,
             callbacks: std::array::from_fn(|_| None),
             bad_callback_id: false,
+            dicts: Vec::new(),
+            resolver: None,
+            max_dict_size: dict::MAX_SIZE,
         }
     }
 }
@@ -165,18 +184,63 @@ impl ReaderBuilder {
         self
     }
 
+    /// Give the reader dictionaries that streams name by their ID (chunk 0x22, see
+    /// [`WriterBuilder::dict_by_id`](super::WriterBuilder::dict_by_id)). Streams that embed their
+    /// dictionary (chunk 0x21) don't need them. Adds to the dictionaries of earlier calls.
+    /// Equivalent to Go's `ReaderDicts`.
+    ///
+    /// A stream that names a dictionary that the reader has neither here nor from the
+    /// [resolver](Self::dict_resolver) stops at the chunk that names it with
+    /// [`Error::DictMissing`], which holds the ID, in an [`io::ErrorKind::NotFound`] error. Each
+    /// stream of a file stands alone: a stream that names a dictionary needs it from the
+    /// application, also when an earlier stream of the file embeds it (`SPEC_DICT.md` 3.2).
+    pub fn dicts(mut self, dicts: impl IntoIterator<Item = Dict>) -> Self {
+        self.dicts.extend(dicts);
+        self
+    }
+
+    /// Give the reader `f`, which returns the dictionary with an ID that a stream names when
+    /// [`dicts`](Self::dicts) doesn't have it, or `None` if it has none, which the reader reports
+    /// as [`Error::DictMissing`]. An error from `f`, or a dictionary with another ID, stops the
+    /// reader. The reader keeps the last 8 dictionaries `f` returns, so streams and seeks that
+    /// name one of those don't call `f` again. Equivalent to Go's `ReaderDictResolver`, which Go
+    /// calls for each stream and seek.
+    pub fn dict_resolver<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u64) -> io::Result<Option<Dict>> + Send + Sync + 'static,
+    {
+        self.resolver = Some(Box::new(f));
+        self
+    }
+
+    /// Set the size of the largest dictionary that a stream can embed (chunk 0x21), as stored in
+    /// the stream, with its comment if the stream stores one. Writers store dictionaries without
+    /// their comments. Larger ones give [`Error::DictTooLarge`]. The default allows the largest
+    /// dictionary, about 4.4 MB. Equivalent to Go's `ReaderMaxDictSize`.
+    ///
+    /// The content and the phrase book of a dictionary can be stored compressed, so whatever its
+    /// stored size, a dictionary that the reader keeps can take up to about 4.7 MB more memory.
+    /// `0` is reported by [`build`](Self::build).
+    pub fn max_dict_size(mut self, n: usize) -> Self {
+        self.max_dict_size = n.min(dict::MAX_SIZE);
+        self
+    }
+
     /// Consume the builder and wrap `r` in a [`Reader`].
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`] if `max_block_size` is `0` or
-    /// exceeds `MAX_BLOCK_SIZE`, or a user chunk callback was registered for an id outside
-    /// `0x80..=0xfd`.
+    /// exceeds `MAX_BLOCK_SIZE`, `max_dict_size` is `0`, or a user chunk callback was registered
+    /// for an id outside `0x80..=0xfd`.
     pub fn build<R: Read>(self, r: R) -> io::Result<Reader<R>> {
         if self.bad_callback_id {
             return Err(Error::Config("user chunk callback id must be in 0x80..=0xfd").into());
         }
         if self.max_block_size == 0 || self.max_block_size > MAX_BLOCK_SIZE {
             return Err(Error::Config("max_block_size must be in (0, MAX_BLOCK_SIZE]").into());
+        }
+        if self.max_dict_size == 0 {
+            return Err(Error::Config("max_dict_size must be positive").into());
         }
         Ok(Reader::with_builder(r, self))
     }
@@ -185,8 +249,8 @@ impl ReaderBuilder {
 /// Streaming reader over a MinLZ-compressed [`Read`] source.
 pub struct Reader<R> {
     pub(super) r: R,
-    /// Decompressed payload of the current block.
-    pub(super) decoded: Vec<u8>,
+    /// Decompressed payload of the current block, after the content of the stream's dictionary.
+    pub(super) decoded: DecBuf,
     /// Read position within `decoded`.
     pub(super) decoded_pos: usize,
     /// Raw chunk-body scratch.
@@ -216,6 +280,28 @@ pub struct Reader<R> {
     /// Sticky error.  Once set, every subsequent read returns it.
     pub(super) err: Option<io::Error>,
     pub(super) callbacks: [Option<UserChunkCb>; USER_CB_COUNT],
+    /// The dictionary of the current stream, if it has one.
+    pub(super) dict: Option<Dict>,
+    /// Set after a stream identifier with the dictionary flag, until the dictionary chunk.
+    pub(super) want_dict: bool,
+    /// The dictionary of the last 0x21 chunk, which later ones with the same bytes reuse, so
+    /// decode buffers keep its content.
+    last_dict: Option<Dict>,
+    /// The application's dictionaries, see [`ReaderBuilder::dicts`].
+    dicts: Vec<Dict>,
+    resolver: Option<DictResolver>,
+    /// The last dictionaries the resolver returned, newest last.
+    resolved: Vec<Dict>,
+    pub(super) max_dict_size: usize,
+    /// The compressed offset of the next chunk: from where the reader started, or after a start
+    /// at an index entry from offset 0 of the source.
+    pub(super) cpos: u64,
+    /// Set after a start at an index entry that skipped the identifier of its stream, until the
+    /// next identifier or EOF chunk: an identifier may then follow before any output, where the
+    /// stream it starts in is found to have no EOF chunk (`SPEC.md` 4.6).
+    pub(super) jumped: bool,
+    /// The index of a reader that starts at its entries, and the streams it lists.
+    pub(super) seeking: Option<Box<Seeking>>,
 }
 
 impl<R: Read> Reader<R> {
@@ -229,7 +315,7 @@ impl<R: Read> Reader<R> {
     fn with_builder(r: R, b: ReaderBuilder) -> Self {
         Self {
             r,
-            decoded: Vec::new(),
+            decoded: DecBuf::default(),
             decoded_pos: 0,
             buf: Vec::new(),
             cb_buf: Vec::new(),
@@ -244,13 +330,29 @@ impl<R: Read> Reader<R> {
             ignore_crc: b.ignore_crc,
             err: None,
             callbacks: b.callbacks,
+            dict: None,
+            want_dict: false,
+            last_dict: None,
+            dicts: b.dicts,
+            resolver: b.resolver,
+            resolved: Vec::new(),
+            max_dict_size: b.max_dict_size,
+            cpos: 0,
+            jumped: false,
+            seeking: None,
         }
     }
 
     /// Reset the reader to consume from `r`, preserving options and buffers.
     pub fn reset(&mut self, r: R) {
         self.r = r;
-        self.decoded.clear();
+        self.decoded.reset();
+        self.dict = None;
+        self.want_dict = false;
+        self.last_dict = None;
+        self.cpos = 0;
+        self.jumped = false;
+        self.seeking = None;
         self.decoded_pos = 0;
         self.buf.clear();
         self.cb_buf.clear();
@@ -325,6 +427,9 @@ impl<R: Read> Reader<R> {
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
                 Ok(ReadOutcome::Eof) => {
+                    if let Err(e) = self.listed_end() {
+                        return self.set_io_err(e);
+                    }
                     let e = io::Error::from(io::ErrorKind::UnexpectedEof);
                     let cloned = clone_io_err(&e);
                     self.err = Some(e);
@@ -344,7 +449,7 @@ impl<R: Read> Reader<R> {
                 }
             }
 
-            let res: Result<()> = match chunk_type {
+            let res: Result<()> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {
                 CHUNK_TYPE_MINLZ_COMPRESSED_DATA | CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC => {
                     self.skip_compressed_or_decode(chunk_type, chunk_len, &mut n)
                 }
@@ -354,12 +459,14 @@ impl<R: Read> Reader<R> {
                 // reports UnexpectedEof if none does.
                 CHUNK_TYPE_EOF => self.handle_eof_chunk(chunk_len),
                 CHUNK_TYPE_STREAM_IDENTIFIER => self.handle_stream_identifier(chunk_len),
+                CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => self.read_dict(chunk_type, chunk_len),
                 t if t <= MAX_NON_SKIPPABLE_CHUNK => Err(Error::Unsupported.into()),
                 _ => self.handle_skippable(chunk_type, chunk_len),
-            };
+            });
             if let Err(e) = res {
                 return self.set_io_err::<()>(e);
             }
+            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
         }
         Ok(())
     }
@@ -380,28 +487,11 @@ impl<R: Read> Reader<R> {
         }
         self.ensure_buf(chunk_len)?;
         read_exact_or_corrupt(&mut self.r, &mut self.buf[..chunk_len])?;
-        let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
-        let body = &self.buf[CHECKSUM_SIZE..chunk_len];
-        let (dlen, _) = min_lz_chunk_len(body)?;
-        if dlen > self.max_block {
-            return Err(Error::TooLarge.into());
-        }
-        block::decoded_len_chunk_body(body).map_err(Error::Block)?;
+        let (dlen, typ, hdr) = self.check_compressed(chunk_len)?;
         if (dlen as u64) > *n {
             // Need decode for the partial block.
             self.block_start += self.decoded.len() as u64;
-            self.decoded.clear();
-            block::append_decoded_chunk_body(&mut self.decoded, body).map_err(Error::Block)?;
-            if !self.ignore_crc {
-                let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
-                    strip_dlen_varint(body)?
-                } else {
-                    &self.decoded[..]
-                };
-                if masked_crc32c(to_crc) != checksum {
-                    return Err(Error::Crc.into());
-                }
-            }
+            self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr)?;
             self.decoded_pos = *n as usize;
             *n = 0;
         } else {
@@ -417,10 +507,10 @@ impl<R: Read> Reader<R> {
     /// SIMD chunk dispatch for [`Reader::skip`], as
     /// [`skip_compressed_or_decode`](Self::skip_compressed_or_decode).
     fn skip_simd_or_decode(&mut self, chunk_len: usize, n: &mut u64) -> Result<()> {
-        let (dlen, block) = self.read_simd_chunk(chunk_len)?;
+        let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
         self.block_start += self.decoded.len() as u64;
         if (dlen as u64) > *n {
-            self.decode_simd_chunk(chunk_len, dlen, block)?;
+            self.decode_simd_chunk(chunk_len, dlen, typ, block)?;
             self.decoded_pos = *n as usize;
             *n = 0;
         } else {
@@ -448,8 +538,9 @@ impl<R: Read> Reader<R> {
             self.ensure_buf(CHECKSUM_SIZE)?;
             read_exact_or_corrupt(&mut self.r, &mut self.buf[..CHECKSUM_SIZE])?;
             let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
-            self.decoded.resize(n2, 0);
-            read_uncompressed(&mut self.r, &mut self.decoded, checksum, self.ignore_crc)?;
+            self.decoded.room(n2, self.dict.as_ref(), self.max_block);
+            let dst = self.decoded.out_mut(n2);
+            read_uncompressed(&mut self.r, dst, checksum, self.ignore_crc)?;
             self.decoded_pos = *n as usize;
             *n = 0;
         } else {
@@ -514,6 +605,11 @@ impl<R: Read> Reader<R> {
         if let Some(err) = &self.err {
             return Err(clone_io_err(err));
         }
+        // The blocks that the decode passes on count in block_start, as Go's do, so the reader
+        // ends at the end of the output, also for a seek from there.
+        self.block_start += self.decoded.len() as u64;
+        self.decoded.clear();
+        self.decoded_pos = 0;
         super::mt_reader::decode_concurrent_into(self, w, threads).or_else(|e| self.set_io_err(e))
     }
 }
@@ -529,7 +625,12 @@ impl<R: Read> Reader<R> {
             }
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
-                Ok(ReadOutcome::Eof) => return Ok(false),
+                Ok(ReadOutcome::Eof) => {
+                    return self
+                        .listed_end()
+                        .map(|()| false)
+                        .or_else(|e| self.set_io_err(e));
+                }
                 Ok(ReadOutcome::Ok) => {}
                 Err(e) => return self.set_io_err(e),
             }
@@ -544,7 +645,7 @@ impl<R: Read> Reader<R> {
                 }
             }
 
-            let res: Result<()> = match chunk_type {
+            let res: Result<()> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {
                 CHUNK_TYPE_MINLZ_COMPRESSED_DATA | CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC => {
                     self.handle_compressed_chunk(chunk_type, chunk_len)
                 }
@@ -552,12 +653,14 @@ impl<R: Read> Reader<R> {
                 CHUNK_TYPE_UNCOMPRESSED_DATA => self.handle_uncompressed_chunk(chunk_len),
                 CHUNK_TYPE_EOF => self.handle_eof_chunk(chunk_len),
                 CHUNK_TYPE_STREAM_IDENTIFIER => self.handle_stream_identifier(chunk_len),
+                CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => self.read_dict(chunk_type, chunk_len),
                 t if t <= MAX_NON_SKIPPABLE_CHUNK => Err(Error::Unsupported.into()),
                 _ => self.handle_skippable(chunk_type, chunk_len),
-            };
+            });
             if let Err(e) = res {
                 return self.set_io_err::<()>(e).map(|_| false);
             }
+            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
             // Else loop: either decoded was populated (top-of-loop returns
             // Ok(true)) or this was a metadata chunk and we read another.
         }
@@ -614,24 +717,48 @@ impl<R: Read> Reader<R> {
         self.block_start += self.decoded.len() as u64;
         self.ensure_buf(chunk_len)?;
         read_exact_or_corrupt(&mut self.r, &mut self.buf[..chunk_len])?;
-        let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
-        let body = &self.buf[CHECKSUM_SIZE..chunk_len];
+        let (dlen, typ, hdr) = self.check_compressed(chunk_len)?;
+        self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr)
+    }
 
-        // Body wire format is `[varint(dlen), compressed]` — the leading
+    /// Checks the header of the block of the MinLZ chunk (0x02, 0x03) of `chunk_len` bytes in
+    /// `self.buf`, and returns its decoded size, type and header length.
+    fn check_compressed(&self, chunk_len: usize) -> Result<(usize, u8, usize)> {
+        // Body wire format is `[varint(dlen | type << 24), compressed]` — the leading
         // `0` marker is only present in the standalone block format.
-        let (dlen, _) = min_lz_chunk_len(body)?;
+        let body = &self.buf[CHECKSUM_SIZE..chunk_len];
+        let (dlen, hdr, typ) = minlz_chunk_header(body)?;
         if dlen > self.max_block {
             return Err(Error::TooLarge.into());
         }
-        self.decoded.clear();
-        block::append_decoded_chunk_body(&mut self.decoded, body).map_err(Error::Block)?;
+        block_dict(self.dict.as_ref(), typ, dlen, self.max_block)?;
+        if dlen == 0 || dlen < body.len() - hdr {
+            return Err(Error::Corrupt.into());
+        }
+        Ok((dlen, typ, hdr))
+    }
+
+    /// Decodes the block that [`check_compressed`](Self::check_compressed) checked to
+    /// `self.decoded`, after the content of the stream's dictionary.
+    fn decode_compressed(
+        &mut self,
+        chunk_type: u8,
+        chunk_len: usize,
+        dlen: usize,
+        typ: u8,
+        hdr: usize,
+    ) -> Result<()> {
+        let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
+        let body = &self.buf[CHECKSUM_SIZE..chunk_len];
+        self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
+        decode_minlz_block(&mut self.decoded, body, dlen, typ, hdr, self.dict.as_ref())?;
         debug_assert_eq!(self.decoded.len(), dlen);
 
         if !self.ignore_crc {
             let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
                 // CRC for 0x03 chunks is over the compressed body, *after*
-                // stripping the dlen varint.  Mirror `Go reader.go:343`.
-                strip_dlen_varint(body)?
+                // stripping the varint.  Mirror `Go reader.go:343`.
+                &body[hdr..]
             } else {
                 &self.decoded[..]
             };
@@ -645,36 +772,43 @@ impl<R: Read> Reader<R> {
 
     fn handle_simd_chunk(&mut self, chunk_len: usize) -> Result<()> {
         self.block_start += self.decoded.len() as u64;
-        let (dlen, block) = self.read_simd_chunk(chunk_len)?;
-        self.decode_simd_chunk(chunk_len, dlen, block)
+        let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
+        self.decode_simd_chunk(chunk_len, dlen, typ, block)
     }
 
-    /// Reads a SIMD chunk of `chunk_len` bytes to `self.buf`, and returns its decoded size and
-    /// the offset of its SIMD block.
-    fn read_simd_chunk(&mut self, chunk_len: usize) -> Result<(usize, usize)> {
+    /// Reads a SIMD chunk of `chunk_len` bytes to `self.buf`, and returns its decoded size, block
+    /// type and the offset of its SIMD block.
+    fn read_simd_chunk(&mut self, chunk_len: usize) -> Result<(usize, u8, usize)> {
         if !self.simd {
             return Err(Error::Corrupt.into());
         }
         self.ensure_buf(chunk_len)?;
         read_exact_or_corrupt(&mut self.r, &mut self.buf[..chunk_len])?;
-        let (dlen, block) = simd_chunk_header(&self.buf[..chunk_len], self.max_block)?;
-        Ok((dlen, chunk_len - block.len()))
+        let (dlen, typ, block) = simd_chunk_block(&self.buf[..chunk_len], self.max_block)?;
+        block_dict(self.dict.as_ref(), typ, dlen, self.max_block)?;
+        Ok((dlen, typ, chunk_len - block.len()))
     }
 
     /// Decodes the SIMD chunk that [`read_simd_chunk`](Self::read_simd_chunk) read, to
-    /// `self.decoded`.
-    fn decode_simd_chunk(&mut self, chunk_len: usize, dlen: usize, block: usize) -> Result<()> {
-        // The decoder writes every byte, so a reused buffer needs no clearing.
-        self.decoded.resize(dlen, 0);
+    /// `self.decoded`, after the content of the stream's dictionary.
+    fn decode_simd_chunk(
+        &mut self,
+        chunk_len: usize,
+        dlen: usize,
+        typ: u8,
+        block: usize,
+    ) -> Result<()> {
+        self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
         self.decoded_pos = 0;
         let payload = &self.buf[..chunk_len];
-        decode_simd_chunk(
-            &mut self.decoded,
-            payload,
-            &payload[block..],
-            self.ignore_crc,
-        )
-        .inspect_err(|_| self.decoded.clear())
+        let d = block_dict(self.dict.as_ref(), typ, dlen, self.max_block)?;
+        // The decoder writes every byte, so a reused buffer needs no clearing.
+        let dst = match d {
+            Some(_) => self.decoded.with_content_mut(dlen),
+            None => self.decoded.out_mut(dlen),
+        };
+        decode_simd_chunk(dst, payload, &payload[block..], d, typ, self.ignore_crc)
+            .inspect_err(|_| self.decoded.clear())
     }
 
     fn handle_uncompressed_chunk(&mut self, chunk_len: usize) -> Result<()> {
@@ -693,8 +827,9 @@ impl<R: Read> Reader<R> {
         let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
 
         // The read overwrites the n bytes; errors are sticky, so a failed read exposes nothing.
-        self.decoded.resize(n, 0);
-        read_uncompressed(&mut self.r, &mut self.decoded, checksum, self.ignore_crc)?;
+        self.decoded.room(n, self.dict.as_ref(), self.max_block);
+        let dst = self.decoded.out_mut(n);
+        read_uncompressed(&mut self.r, dst, checksum, self.ignore_crc)?;
         self.decoded_pos = 0;
         Ok(())
     }
@@ -706,6 +841,7 @@ impl<R: Read> Reader<R> {
         }
         self.expect_eof = false;
         self.header_read = false;
+        self.jumped = false;
         // An EOF chunk with no stream identifier since this one is an empty stream.
         let end = self.block_start + self.decoded.len() as u64;
         self.stream_start = end..=end;
@@ -720,19 +856,51 @@ impl<R: Read> Reader<R> {
     }
 
     fn handle_stream_identifier(&mut self, chunk_len: usize) -> Result<()> {
-        let (simd, max_block) =
-            read_stream_identifier(&mut self.r, chunk_len, self.max_block_user)?;
-        self.simd = simd;
-        self.max_block = max_block;
+        let since_jump = self.block_start + self.decoded.len() as u64 > *self.stream_start.end();
+        self.begin_stream(chunk_len, since_jump)?;
         self.block_start += self.decoded.len() as u64;
         self.stream_start = self.block_start..=self.block_start;
         self.decoded.clear();
         self.decoded_pos = 0;
-        self.expect_eof = true;
         Ok(())
     }
 
+    /// Reads the body of a stream identifier chunk of `chunk_len` bytes, which starts a stream
+    /// (Go `readStreamID`). `since_jump` reports output since a start at an index entry that
+    /// skipped an identifier.
+    pub(super) fn begin_stream(&mut self, chunk_len: usize, since_jump: bool) -> Result<()> {
+        // A MinLZ stream ends with its EOF chunk before the next stream, as before the end of the
+        // input (SPEC.md 4.6). A start that skipped the identifier of its stream may be at the
+        // next identifier, before any output of the stream.
+        if self.expect_eof && (!self.jumped || since_jump) {
+            return Err(Error::Corrupt.into());
+        }
+        let mut tmp = [0u8; MAX_STREAM_ID_LEN];
+        let body = read_stream_identifier_body(&mut self.r, chunk_len, &mut tmp)?;
+        if let Some(s) = self.seeking.as_mut().filter(|s| s.listed) {
+            s.check_stream_id(self.cpos, body)?;
+        }
+        let id = parse_minlz_stream_id(body, self.max_block_user)?;
+        (self.simd, self.max_block) = (id.simd, id.max_block);
+        (self.dict, self.want_dict) = (None, id.dict);
+        (self.expect_eof, self.jumped) = (true, false);
+        Ok(())
+    }
+
+    /// At the end of the input after a start at an entry of an index that lists streams: a
+    /// listed stream after the last identifier read had none at its position, also one at or
+    /// after the end (`SPEC_DICT.md` A.3, Go `listedEnd`).
+    pub(super) fn listed_end(&self) -> Result<()> {
+        match &self.seeking {
+            Some(s) if s.listed && s.passed_listed(u64::MAX) => Err(Error::Corrupt.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn handle_skippable(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
+        if chunk_type == CHUNK_TYPE_REMOTE_BLOCK_REF && self.want_dict {
+            return self.dict_ref(chunk_len);
+        }
         let id = chunk_type;
         let in_user_range = (MIN_USER_SKIPPABLE_CHUNK..=MAX_USER_NON_SKIPPABLE_CHUNK).contains(&id);
         if in_user_range {
@@ -742,7 +910,7 @@ impl<R: Read> Reader<R> {
                 self.cb_buf.clear();
                 self.cb_buf.resize(chunk_len, 0);
                 let read_res = read_exact_or_corrupt(&mut self.r, &mut self.cb_buf[..]);
-                let invoke_res = read_res.and_then(|()| cb(id, &self.cb_buf));
+                let invoke_res = read_res.and_then(|()| cb(id, &self.cb_buf).map_err(app_err));
                 self.callbacks[cb_idx] = maybe_cb;
                 invoke_res?;
                 return Ok(());
@@ -756,7 +924,7 @@ impl<R: Read> Reader<R> {
         self.skip_n(chunk_len)
     }
 
-    fn skip_n(&mut self, mut n: usize) -> Result<()> {
+    pub(super) fn skip_n(&mut self, mut n: usize) -> Result<()> {
         let mut tmp = [0u8; 4096];
         while n > 0 {
             let take = n.min(tmp.len());
@@ -783,6 +951,140 @@ impl<R: Read> Reader<R> {
         crate::block::max_encoded_len(self.max_block).unwrap_or(MAX_BLOCK_SIZE) + CHECKSUM_SIZE
     }
 
+    /// Checks that chunks of type `t` are dictionary chunks exactly where one must be: directly
+    /// after a stream identifier with the dictionary flag (`SPEC_DICT.md` 3.2, Go `dictChunk`).
+    /// A sidecar has a 0x47 chunk there instead, which references the dictionary chunk, and
+    /// which only 0x44 chunks may come before (3.5, A.3). A sidecar holds no blocks: from the
+    /// first of these chunks to the EOF chunk, the stream is read as between streams, where
+    /// blocks are corrupt. So no block decodes without its dictionary.
+    pub(super) fn dict_chunk(&mut self, t: u8) -> Result<()> {
+        // A listed stream has its dictionary chunk (A.3).
+        let listed = self.seeking.as_ref().is_some_and(|s| s.listed_at.is_some());
+        if self.want_dict
+            && (t == CHUNK_TYPE_SEARCH_INFO || t == CHUNK_TYPE_REMOTE_BLOCK_REF)
+            && !listed
+        {
+            self.header_read = false;
+            return Ok(());
+        }
+        if (t == CHUNK_TYPE_DICT || t == CHUNK_TYPE_DICT_ID) != self.want_dict {
+            return Err(Error::Corrupt.into());
+        }
+        Ok(())
+    }
+
+    /// Reads the 0x47 chunk of `n` bytes that a sidecar has where a dictionary chunk must be
+    /// (Go `dictRef`). It must start with the reference to the dictionary chunk: two varints, the
+    /// second the maximum block size (`SPEC_DICT.md` 3.5). Decoders check no more of it (A.3).
+    pub(super) fn dict_ref(&mut self, n: usize) -> Result<()> {
+        self.want_dict = false;
+        let mut b = [0; 2 * MAX_VARINT_LEN_64];
+        let k = n.min(b.len());
+        read_exact_or_corrupt(&mut self.r, &mut b[..k])?;
+        let size = get_uvarint(&b[..k]).and_then(|(_, i)| get_uvarint(&b[i..k]));
+        if size.is_none_or(|(v, _)| v != self.max_block as u64) {
+            return Err(Error::Corrupt.into());
+        }
+        self.skip_n(n - k)
+    }
+
+    /// Reads a dictionary chunk of type `t` and `n` bytes, whose dictionary is that of the stream
+    /// (Go `readDict`). The chunk of a listed stream must be the listed one (`SPEC_DICT.md` A.3).
+    pub(super) fn read_dict(&mut self, t: u8, n: usize) -> Result<()> {
+        self.want_dict = false;
+        let at = self.seeking.as_mut().and_then(|s| s.listed_at.take());
+        let size = (t == CHUNK_TYPE_DICT).then_some(CHUNK_HEADER_SIZE + n);
+        if at.is_some_and(|s| s.dict_chunk_size() != size) {
+            return Err(Error::Corrupt.into());
+        }
+        let d = if t == CHUNK_TYPE_DICT {
+            self.embedded_dict(n)?
+        } else {
+            if n != DICT_ID_SIZE {
+                return Err(Error::Corrupt.into());
+            }
+            let mut id = [0; DICT_ID_SIZE];
+            read_exact_or_corrupt(&mut self.r, &mut id)?;
+            let id = u64::from_le_bytes(id);
+            if at.is_some_and(|s| s.dict_id() != Some(id)) {
+                return Err(Error::Corrupt.into());
+            }
+            self.app_dict(id)?
+        };
+        if at.is_some_and(|s| s.dict_id() != Some(d.id())) {
+            return Err(Error::Corrupt.into());
+        }
+        self.dict = Some(d);
+        Ok(())
+    }
+
+    /// Reads the dictionary of a 0x21 chunk of `n` bytes, checked as `SPEC_DICT.md` A.1 says.
+    /// One that the reader has with the same bytes stands in for it, so decode buffers that hold
+    /// its content keep it.
+    fn embedded_dict(&mut self, n: usize) -> Result<Dict> {
+        if !(DICT_ID_SIZE + 2..=dict::MAX_SIZE).contains(&n) {
+            return Err(Error::Corrupt.into());
+        }
+        if n > self.max_dict_size {
+            return Err(Error::DictTooLarge.into());
+        }
+        let mut b = vec![0; n];
+        read_exact_or_corrupt(&mut self.r, &mut b)?;
+        self.dict_of(&b)
+    }
+
+    /// Returns the dictionary stored as `b`, the data of a 0x21 chunk (Go `dictOf`): one the
+    /// reader has with the same bytes, with or without its comment, or else `b` parsed, which it
+    /// keeps.
+    pub(super) fn dict_of(&mut self, b: &[u8]) -> Result<Dict> {
+        let stored_as = |d: &&Dict| {
+            d.id().to_le_bytes() == b[..DICT_ID_SIZE] && (d.bare() == b || d.as_bytes() == b)
+        };
+        let seek_dicts = self
+            .seeking
+            .iter()
+            .flat_map(|s| s.dicts.iter().map(|(_, d)| d));
+        let have = self.last_dict.iter().chain(seek_dicts).chain(&self.dicts);
+        let d = match have.into_iter().find(stored_as) {
+            Some(d) => d.clone(),
+            None => Dict::parse(b).map_err(Error::Block)?,
+        };
+        self.last_dict = Some(d.clone());
+        Ok(d)
+    }
+
+    /// Returns the application's dictionary with ID `id`, from [`ReaderBuilder::dicts`] or else
+    /// the resolver, which joins them, or [`Error::DictMissing`]. A 0x22 chunk resolves to no other
+    /// dictionary, as streams are independent (`SPEC_DICT.md` 3.2).
+    pub(super) fn app_dict(&mut self, id: u64) -> Result<Dict> {
+        if let Some(d) = self
+            .dicts
+            .iter()
+            .chain(&self.resolved)
+            .find(|d| d.id() == id)
+        {
+            return Ok(d.clone());
+        }
+        let res = self.resolver.as_ref().map(|f| f(id).map_err(app_err));
+        match res.transpose()?.flatten() {
+            Some(d) if d.id() == id => {
+                // A resolver can read and parse a file for each call, and streams of one file
+                // often name the same dictionary. Bounded, as a file can name many.
+                if self.resolved.len() == MAX_RESOLVED {
+                    self.resolved.remove(0);
+                }
+                self.resolved.push(d.clone());
+                Ok(d)
+            }
+            Some(d) => Err(io::Error::other(format!(
+                "minlz: dictionary resolver gave dictionary {} for {}",
+                IdDisplay(d.id()),
+                IdDisplay(id)
+            ))),
+            None => Err(Error::DictMissing(id).into()),
+        }
+    }
+
     fn set_err<T>(&mut self, e: Error) -> io::Result<T> {
         self.set_io_err(e.into())
     }
@@ -799,43 +1101,107 @@ impl<R: Read> Reader<R> {
 
 // -------------------- helpers --------------------
 
-/// Returns the decoded size and the header length of the block of a MinLZ chunk (0x02, 0x03)
-/// (Go `minLZChunkLen`). The chunk type fixes the block type, so other types are corrupt, not
-/// unsupported as for the block API.
-pub(super) fn min_lz_chunk_len(block: &[u8]) -> Result<(usize, usize)> {
+/// Returns the decoded size, the header length and the type of the block of a MinLZ chunk (0x02,
+/// 0x03) (Go `minLZChunkHeader`). The chunk type fixes the block type to 0, 3 or 5, so other
+/// types are corrupt, not unsupported as for the block API.
+pub(super) fn minlz_chunk_header(block: &[u8]) -> Result<(usize, usize, u8)> {
     match get_uvarint(block) {
-        Some((v, n)) if v >> 24 == 0 => Ok((v as usize, n)),
+        Some((v, n)) if matches!(v >> 24, 0 | 3 | 5) => {
+            Ok(((v & ((1 << 24) - 1)) as usize, n, (v >> 24) as u8))
+        }
         _ => Err(Error::Corrupt.into()),
     }
 }
 
-/// Returns the decoded size and the SIMD block of the payload of a SIMD chunk
-/// (Go `simdChunkHeader`).
-pub(crate) fn simd_chunk_header(payload: &[u8], max_block: usize) -> Result<(usize, &[u8])> {
+/// Returns the dictionary of a block of type `typ` and `n` bytes in a stream with dictionary
+/// `d`, or none (Go `blockDictOf`): for types 2-5 `d`, else `None`. The stream must have one,
+/// with a phrase book for types 4 and 5, whose content and the block fit `max_block`, the
+/// maximum block size (`SPEC_DICT.md` 3.3).
+pub(super) fn block_dict(
+    d: Option<&Dict>,
+    typ: u8,
+    n: usize,
+    max_block: usize,
+) -> Result<Option<&Dict>> {
+    if typ < SIMD_DICT_BLOCK_TYPE {
+        return Ok(None);
+    }
+    match d {
+        Some(d) if typ < SIMD_PHRASE_BLOCK_TYPE || d.phrases().is_some() => {
+            if d.content_size() + n > max_block {
+                return Err(Error::TooLarge.into());
+            }
+            Ok(Some(d))
+        }
+        _ => Err(Error::Corrupt.into()),
+    }
+}
+
+/// Decodes the block of a MinLZ chunk, `body` with its header of `hdr` bytes, of type `typ` and
+/// `dlen` bytes, as the output of `dst`. Blocks of types 3 and 5 use `d`, the stream's
+/// dictionary, whose content `dst` starts with.
+pub(super) fn decode_minlz_block(
+    dst: &mut DecBuf,
+    body: &[u8],
+    dlen: usize,
+    typ: u8,
+    hdr: usize,
+    d: Option<&Dict>,
+) -> Result<()> {
+    dst.end = dst.start;
+    let n = match d.filter(|_| typ != 0) {
+        None => block::decode_chunk_body_into(&mut dst.buf, dst.start, body),
+        Some(d) => {
+            let blk = DictBlock {
+                typ,
+                size: dlen,
+                header: body,
+                body: &body[hdr..],
+            };
+            block::decode_dict_into(&mut dst.buf, dst.start, d, &blk).map(|()| dlen)
+        }
+    }
+    .map_err(Error::Block)?;
+    dst.end = dst.start + n;
+    Ok(())
+}
+
+/// Returns the decoded size, the type and the SIMD block of the payload of a SIMD chunk
+/// (Go `simdChunkBlock`). As for [`minlz_chunk_header`], types other than 1, 2 and 4 are corrupt.
+pub(super) fn simd_chunk_block(payload: &[u8], max_block: usize) -> Result<(usize, u8, &[u8])> {
     let Some(block) = payload.get(SIMD_HASH_SIZE..) else {
         return Err(Error::Corrupt.into());
     };
-    // As for min_lz_chunk_len, other block types are corrupt.
-    let (n, block) = simd::simd_header(block).map_err(|e| match e {
+    let (n, typ, block) = simd::simd_header_of(block, true).map_err(|e| match e {
         BlockError::TooLarge => Error::TooLarge,
         _ => Error::Corrupt,
     })?;
     if n > max_block {
         return Err(Error::TooLarge.into());
     }
-    Ok((n, block))
+    Ok((n, typ, block))
 }
 
 /// Decodes `block`, the SIMD block of `payload`, to `dst`, which must have the decoded size
-/// (Go `decodeSIMDChunk`). Unless `ignore_hash` is set, the decoded data must match the hash
-/// of `payload`.
+/// (Go `decodeSIMDChunkDict`). Unless `ignore_hash` is set, the decoded data must match the hash
+/// of `payload`. A block of type 2 or 4 uses `d`, the stream's dictionary: then `dst` starts with
+/// the content of `d`, and the hash is of the output after it.
 pub(super) fn decode_simd_chunk(
     dst: &mut [u8],
     payload: &[u8],
     block: &[u8],
+    d: Option<&Dict>,
+    typ: u8,
     ignore_hash: bool,
 ) -> Result<()> {
-    let h = simd::decode_simd_hash(dst, block, !ignore_hash).map_err(Error::Block)?;
+    let h = match d {
+        None => simd::decode_simd_hash(dst, block, !ignore_hash),
+        Some(d) => {
+            let phrases = typ == SIMD_PHRASE_BLOCK_TYPE;
+            simd::decode_simd_dict(dst, block, d, phrases, false, !ignore_hash)
+        }
+    }
+    .map_err(Error::Block)?;
     if !ignore_hash && payload[..SIMD_HASH_SIZE] != h.to_le_bytes() {
         return Err(Error::Crc.into());
     }
@@ -878,17 +1244,25 @@ fn read_full_or_eof<R: Read>(
     Ok(ReadOutcome::Ok)
 }
 
-/// Strip the dlen varint from a chunk body so that what remains is the raw
-/// compressed bytes (used by the 0x03 chunk type's CRC).
-fn strip_dlen_varint(body: &[u8]) -> Result<&[u8]> {
-    let (_, n) = get_uvarint(body).ok_or(Error::Corrupt)?;
-    Ok(&body[n..])
+/// Returns `e`, the error of a resolver, a chunk callback or a seek back that stops the reader,
+/// with another kind if it is `Interrupted`, as Go passes on a resolver's `io.EOF` as
+/// `io.ErrUnexpectedEOF`: the reader keeps the error for later calls, and callers such as
+/// `read_to_end` retry `Interrupted` forever.
+pub(super) fn app_err(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::Interrupted => io::Error::other(e),
+        _ => e,
+    }
 }
 
 /// `io::Error` is not `Clone`; this duplicates the kind/message so we can
 /// keep one copy as the sticky error and return another to the caller.
-fn clone_io_err(e: &io::Error) -> io::Error {
-    io::Error::new(e.kind(), e.to_string())
+pub(super) fn clone_io_err(e: &io::Error) -> io::Error {
+    // A stream error stays one, so callers can still tell which, such as a missing dictionary.
+    match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
+        Some(se) => io::Error::new(e.kind(), se.clone()),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
 }
 
 /// Reads the data of an uncompressed chunk to `buf` and checks it against `checksum` unless
@@ -917,36 +1291,39 @@ pub(super) fn read_uncompressed<R: Read>(
     Ok(())
 }
 
-/// Reads the body of a stream identifier chunk of chunk_len bytes, and returns whether the stream
-/// holds SIMD chunks and its largest block size. It fails unless the body is the MinLZ magic with
-/// bit 7 of the block size indicator clear and a block size of at most max_block_user. A longer
-/// body or bit 7, which are reserved for a later version, are unsupported rather than corrupt.
-pub(super) fn read_stream_identifier<R: Read>(
+/// Reads the body of a stream identifier chunk of chunk_len bytes to `tmp`, and returns it. A
+/// longer body than this version reads comes from a later version, so it is unsupported rather
+/// than corrupt.
+fn read_stream_identifier_body<'a, R: Read>(
     r: &mut R,
     chunk_len: usize,
-    max_block_user: usize,
-) -> Result<(bool, usize)> {
-    if chunk_len > MAGIC_BODY_LEN {
+    tmp: &'a mut [u8; MAX_STREAM_ID_LEN],
+) -> Result<&'a [u8]> {
+    if chunk_len > MAX_STREAM_ID_LEN {
         return Err(Error::Unsupported.into());
     }
-    if chunk_len != MAGIC_BODY_LEN {
+    if chunk_len < MAGIC_BODY_LEN {
         return Err(Error::Corrupt.into());
     }
-    let mut tmp = [0u8; MAGIC_BODY_LEN];
-    read_exact_or_corrupt(r, &mut tmp)?;
-    if &tmp[..MAGIC_BODY.len()] != MAGIC_BODY {
+    let body = &mut tmp[..chunk_len];
+    read_exact_or_corrupt(r, body)?;
+    Ok(body)
+}
+
+/// Returns the identifier of the stream identifier body `body`. It fails unless the body is the
+/// MinLZ magic with a valid stream info byte and extension bytes (`SPEC.md` 4.1) and a block size
+/// of at most max_block_user. Flags this version doesn't know come from a later version, so they
+/// are unsupported rather than corrupt.
+fn parse_minlz_stream_id(body: &[u8], max_block_user: usize) -> Result<StreamId> {
+    if &body[..MAGIC_BODY.len()] != MAGIC_BODY {
         // Snappy/S2 fallback is out of scope.
         return Err(Error::Unsupported.into());
     }
-    let indicator = tmp[MAGIC_BODY_LEN - 1];
-    if indicator & STREAM_FLAG_RESERVED != 0 {
-        return Err(Error::Unsupported.into());
-    }
-    let max_block = block_size_from_indicator(indicator).ok_or(Error::Corrupt)?;
-    if max_block > max_block_user {
+    let id = parse_stream_id(body)?;
+    if id.max_block > max_block_user {
         return Err(Error::TooLarge.into());
     }
-    Ok((indicator & STREAM_FLAG_SIMD != 0, max_block))
+    Ok(id)
 }
 
 /// Reads the body of an EOF chunk of chunk_len bytes, and returns the decoded stream size it
@@ -982,6 +1359,98 @@ fn read_exact_or_corrupt<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error::Corrupt.into()),
         res => res,
+    }
+}
+
+/// The buffer that a reader decodes blocks to (Go `decBuf`). In a stream with a dictionary it
+/// starts with the content, which blocks decode after (`SPEC_DICT.md` Appendix B), so the content
+/// is copied once per buffer and dictionary. Derefs to the output of the last block.
+#[derive(Default)]
+pub(super) struct DecBuf {
+    /// The content, the output, then bytes of earlier outputs. Its length only grows, so blocks
+    /// overwrite those bytes, and the zero-fill of decoders that write every byte is only where
+    /// it grows.
+    buf: Vec<u8>,
+    /// Where the output starts in `buf`: after the content of the dictionary of `tag`, or at 0.
+    start: usize,
+    /// Where the output ends in `buf`.
+    end: usize,
+    /// The dictionary whose content `buf` starts with, if any.
+    tag: Option<DictTag>,
+}
+
+impl DecBuf {
+    /// Prepares the buffer for a block of `n` bytes in a stream with dictionary `sd`, which one of
+    /// the methods below then writes (Go `decBuf.room`). The block follows the content of `sd` when both fit in
+    /// `limit`, the maximum block size, or in the buffer, as blocks of types 2-5 always do. Others,
+    /// of types 0 and 1, start at 0, which drops the content: it is copied back for the next
+    /// block that fits after it (`SPEC_DICT.md` 3.3).
+    pub(super) fn room(&mut self, n: usize, sd: Option<&Dict>, limit: usize) {
+        let cl = sd.map_or(0, Dict::content_size);
+        match sd {
+            Some(d) if cl > 0 && cl + n <= limit.max(self.buf.capacity()) => {
+                if !self.tag.as_ref().is_some_and(|t| d.is(t)) {
+                    let (c, k) = (d.content().bytes(), cl.min(self.buf.len()));
+                    self.buf[..k].copy_from_slice(&c[..k]);
+                    self.buf.extend_from_slice(&c[k..]);
+                    self.tag = Some(d.tag());
+                }
+                self.start = cl;
+            }
+            _ => {
+                self.tag = None;
+                self.start = 0;
+            }
+        }
+        self.end = self.start;
+    }
+
+    /// The output of a block of `n` bytes. It holds bytes of earlier blocks, for decoders that
+    /// write every byte.
+    pub(super) fn out_mut(&mut self, n: usize) -> &mut [u8] {
+        self.grow(n);
+        &mut self.buf[self.start..self.end]
+    }
+
+    /// The content, then the output of a block of `n` bytes, as [`out_mut`](Self::out_mut).
+    pub(super) fn with_content_mut(&mut self, n: usize) -> &mut [u8] {
+        self.grow(n);
+        &mut self.buf[..self.end]
+    }
+
+    /// Makes the output `n` bytes, zero-filled where the buffer grows.
+    fn grow(&mut self, n: usize) {
+        self.end = self.start + n;
+        if self.buf.len() < self.end {
+            self.buf.resize(self.end, 0);
+        }
+    }
+
+    /// Drops the output.
+    pub(super) fn clear(&mut self) {
+        self.end = self.start;
+    }
+
+    /// Drops the output and the content, and keeps the memory.
+    pub(super) fn reset(&mut self) {
+        (self.start, self.end, self.tag) = (0, 0, None);
+    }
+}
+
+impl Deref for DecBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
+impl Pooled for DecBuf {
+    fn with_capacity(n: usize) -> Self {
+        DecBuf {
+            buf: Vec::with_capacity(n),
+            ..DecBuf::default()
+        }
     }
 }
 

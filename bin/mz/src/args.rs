@@ -78,6 +78,13 @@ pub struct Options {
     /// `--follow` / `-follow`: re-open the input file when EOF is
     /// reached, like `tail -f`.  Sleeps 1 s between retries.
     pub follow: bool,
+    /// `--dict`, repeatable: dictionary files. Compressing takes one; decompressing splits each
+    /// value at commas, as Go's `-dict` list.
+    pub dict: Vec<String>,
+    /// `--dict.id`: streams only name the dictionary (Go `-dict.id`).
+    pub dict_id: bool,
+    /// `--dict.dir`: a directory to look for the dictionaries that streams name (Go `-dict.dir`).
+    pub dict_dir: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -105,6 +112,9 @@ impl Default for Options {
             tail: None,
             tail_next_nl: false,
             follow: false,
+            dict: Vec::new(),
+            dict_id: false,
+            dict_dir: None,
             help: false,
         }
     }
@@ -203,6 +213,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, ParseError
     if subcommand == Subcommand::Bench && opts.bench_n.is_none() {
         opts.bench_n = Some(5);
     }
+    // As in Go, an empty --dict is none.
+    opts.dict.retain(|f| !f.is_empty());
+    check_dict(subcommand, &opts)?;
 
     // Subcommand-alias defaults — match Go `cmd/mz/main.go:110` where
     // `cat` / `tail` both forward to the decompress code path with
@@ -275,6 +288,32 @@ fn write_level(opts: &Options) -> Result<Level, ParseError> {
         (Level::Ultra, _) => Level::UltraSimd,
         (simd, _) => unreachable!("level flags set only classic levels, not {simd:?}"),
     })
+}
+
+/// Refuses what Go's mz refuses with dictionaries, and more than one to compress with, which Go
+/// would take as the last.
+fn check_dict(sub: Subcommand, opts: &Options) -> Result<(), ParseError> {
+    let invalid = |name: &str, why: &str| Err(ParseError::InvalidValue(name.into(), why.into()));
+    if sub == Subcommand::Compress && opts.dict_dir.is_some() {
+        return invalid("--dict.dir", "compressing does not take it");
+    }
+    if sub != Subcommand::Compress && opts.dict_id {
+        return invalid("--dict.id", "only compressing takes it");
+    }
+    if opts.dict_id && opts.dict.is_empty() {
+        return invalid("--dict.id", "requires --dict");
+    }
+    let dict_dir = opts
+        .dict_dir
+        .as_ref()
+        .is_some_and(|d| !d.as_os_str().is_empty());
+    if opts.bench_n.is_some() && (!opts.dict.is_empty() || dict_dir) {
+        return invalid("--bench", "does not take dictionaries");
+    }
+    if sub == Subcommand::Compress && opts.dict.len() > 1 {
+        return invalid("--dict", "compressing takes one dictionary");
+    }
+    Ok(())
 }
 
 /// Widens the features `--avx2/--avx512/--neon=false` turned off to all the `minlz::cpu`
@@ -376,11 +415,12 @@ fn apply_long_flag<I: Iterator<Item = OsString>>(
         "follow" => opts.follow = on()?,
         "classic" => opts.classic = on()?,
         "simd.delta" => opts.simd_delta = on()?,
+        "dict.id" => opts.dict_id = on()?,
         "avx2" => set_cpu(opts, cpu::AVX2, on()?),
         "avx512" => set_cpu(opts, cpu::AVX512, on()?),
         "neon" => set_cpu(opts, cpu::NEON, on()?),
         "level" | "block-size" | "pad" | "o" | "output" | "bench" | "threads" | "cpu"
-        | "offset" | "tail" => {
+        | "offset" | "tail" | "dict" | "dict.dir" => {
             let val = match val {
                 Some(v) => v.to_owned(),
                 None => it
@@ -421,6 +461,8 @@ fn set_long_value(name: &str, val: &str, opts: &mut Options) -> Result<(), Parse
             )
         }
         "o" | "output" => opts.output = Some(PathBuf::from(val)),
+        "dict" => opts.dict.push(val.to_owned()),
+        "dict.dir" => opts.dict_dir = Some(PathBuf::from(val)),
         "bench" => {
             opts.bench_n = Some(
                 val.parse()
@@ -839,6 +881,42 @@ mod tests {
         let cli = parse_argv(&["cat", "--follow", "file.mz"]).unwrap();
         assert!(cli.options.follow && cli.options.stdout && cli.options.tail.is_none());
         assert!(parse_argv(&["tail", "--follow", "file.mz"]).is_err());
+    }
+
+    #[test]
+    fn dict_flags() {
+        let cli = parse_argv(&["c", "-dict", "a.mzd", "--dict.id", "x"]).unwrap();
+        assert_eq!(cli.options.dict, ["a.mzd"]);
+        assert!(cli.options.dict_id);
+        let cli = parse_argv(&["d", "--dict=a.mzd,b.mzd", "-dict", "c.mzd", "x.mz"]).unwrap();
+        assert_eq!(cli.options.dict, ["a.mzd,b.mzd", "c.mzd"]);
+        let cli = parse_argv(&["cat", "-dict.dir", "dicts", "x.mz"]).unwrap();
+        assert_eq!(cli.options.dict_dir, Some(PathBuf::from("dicts")));
+        // As in Go, an empty --dict is none.
+        let cli = parse_argv(&["c", "--dict", "", "x"]).unwrap();
+        assert!(cli.options.dict.is_empty());
+        parse_argv(&["d", "--dict.dir", "", "--bench", "1", "x.mz"]).unwrap();
+        for (argv, flag) in [
+            (&["c", "--dict.id", "x"][..], "--dict.id"),
+            (&["c", "--dict", "", "--dict.id", "x"], "--dict.id"),
+            (&["c", "--dict.dir", ".", "x"], "--dict.dir"),
+            (&["d", "--dict", "a", "--dict.id", "x.mz"], "--dict.id"),
+            (&["verify", "--dict", "a", "--dict.id", "x.mz"], "--dict.id"),
+            (&["c", "--dict", "a", "--dict", "b", "x"], "--dict"),
+            (&["c", "--dict", "a", "--bench", "1", "x"], "--bench"),
+            (&["d", "--dict.dir", ".", "--bench", "1", "x.mz"], "--bench"),
+            (&["bench", "--dict", "a", "x"], "--bench"),
+        ] {
+            let err = parse_argv(argv).unwrap_err();
+            assert!(
+                matches!(err, ParseError::InvalidValue(ref s, _) if s == flag),
+                "{argv:?}: {err:?}"
+            );
+        }
+        assert!(matches!(
+            parse_argv(&["c", "x", "--dict"]),
+            Err(ParseError::MissingValue(_))
+        ));
     }
 
     #[test]

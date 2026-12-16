@@ -19,9 +19,10 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use minlz::stream::{ConcurrentDecode, ReadSeeker, Reader};
+use minlz::stream::{ConcurrentDecode, ReadSeeker};
 
 use crate::args::Options;
+use crate::dict::Dicts;
 use crate::io_util::{
     CountingReader, CountingWriter, check_not_input, mb_per_sec, open_input, open_output,
     open_output_send, resolve_threads, sync_output,
@@ -32,28 +33,30 @@ pub fn run(opts: Options, input: Option<PathBuf>) -> io::Result<()> {
     if opts.bench_n.is_some() {
         return crate::bench::run_decompress(&opts, &input);
     }
+    let dicts = Dicts::new(&opts, &input)?;
     let is_block = opts.block || extension_matches(&input, "mzb");
     if is_block {
-        decompress_block(&input, &opts)
+        decompress_block(&input, &opts, &dicts)
     } else {
-        decompress_stream(&input, &opts)
+        decompress_stream(&input, &opts, &dicts)
     }
+    .map_err(|e| dicts.explain(e))
 }
 
-fn decompress_stream(input: &Path, opts: &Options) -> io::Result<()> {
+fn decompress_stream(input: &Path, opts: &Options, dicts: &Dicts) -> io::Result<()> {
     let threads = resolve_threads(opts.threads).get();
     if opts.follow {
-        return decompress_stream_follow(input, opts);
+        return decompress_stream_follow(input, opts, dicts);
     }
     // Random-access (offset/tail) requires the seekable ST path.
     if opts.offset.is_some() || opts.tail.is_some() {
-        return decompress_stream_seek(input, opts);
+        return decompress_stream_seek(input, opts, dicts);
     }
     // Verify mode is single-threaded — we just want to drain into sink.
     if threads <= 1 || opts.verify {
-        decompress_stream_st(input, opts)
+        decompress_stream_st(input, opts, dicts)
     } else {
-        decompress_stream_mt(input, opts, threads)
+        decompress_stream_mt(input, opts, threads, dicts)
     }
 }
 
@@ -65,13 +68,13 @@ fn decompress_stream(input: &Path, opts: &Options) -> io::Result<()> {
 ///
 /// `--offset` is supported (seek before following); `--tail` is
 /// rejected at parse time.
-fn decompress_stream_follow(input: &Path, opts: &Options) -> io::Result<()> {
+fn decompress_stream_follow(input: &Path, opts: &Options, dicts: &Dicts) -> io::Result<()> {
     let dst_path = dest_path(input, opts)?;
     if !opts.quiet {
         eprintln!("Following {} -> {}", input.display(), dst_path.display());
     }
     let follower = FollowingReader::open(input)?;
-    let reader = Reader::new(follower);
+    let reader = dicts.reader().build(follower)?;
     let dst = open_output(&dst_path)?;
     let mut counted_dst = CountingWriter::new(dst);
 
@@ -91,7 +94,7 @@ fn decompress_stream_follow(input: &Path, opts: &Options) -> io::Result<()> {
     Ok(())
 }
 
-fn decompress_stream_seek(input: &Path, opts: &Options) -> io::Result<()> {
+fn decompress_stream_seek(input: &Path, opts: &Options, dicts: &Dicts) -> io::Result<()> {
     if input == Path::new("-") {
         return Err(io::Error::other(
             "--offset / --tail require a seekable input (not stdin)",
@@ -99,7 +102,7 @@ fn decompress_stream_seek(input: &Path, opts: &Options) -> io::Result<()> {
     }
     let file = File::open(input)?;
     let src = BufReader::with_capacity(256 * 1024, file);
-    let reader = Reader::new(src);
+    let reader = dicts.reader().build(src)?;
     let mut rs = ReadSeeker::new(reader).map_err(|e| {
         io::Error::other(format!(
             "--offset / --tail require an index in the stream: {e}"
@@ -163,7 +166,7 @@ fn seek_range(opts: &Options, total: u64) -> (u64, u64) {
     }
 }
 
-fn decompress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
+fn decompress_stream_st(input: &Path, opts: &Options, dicts: &Dicts) -> io::Result<()> {
     let (src, _) = open_input(input)?;
     let dst_path = dest_path(input, opts)?;
     let mut counted_src = CountingReader::new(src);
@@ -176,7 +179,7 @@ fn decompress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
         );
     }
 
-    let mut reader = Reader::new(&mut counted_src);
+    let mut reader = dicts.reader().build(&mut counted_src)?;
     let start = Instant::now();
     if opts.verify {
         let mut sink = io::sink();
@@ -204,7 +207,12 @@ fn decompress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
     Ok(())
 }
 
-fn decompress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Result<()> {
+fn decompress_stream_mt(
+    input: &Path,
+    opts: &Options,
+    threads: usize,
+    dicts: &Dicts,
+) -> io::Result<()> {
     let (src, _) = open_input(input)?;
     let dst_path = dest_path(input, opts)?;
     let mut counted_src = CountingReader::new(src);
@@ -218,7 +226,7 @@ fn decompress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Res
         );
     }
     let start = Instant::now();
-    let mut reader = Reader::new(&mut counted_src);
+    let mut reader = dicts.reader().build(&mut counted_src)?;
     let ConcurrentDecode {
         bytes_written: decoded_bytes,
         writer: _w,
@@ -235,7 +243,7 @@ fn decompress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Res
     Ok(())
 }
 
-fn decompress_block(input: &Path, opts: &Options) -> io::Result<()> {
+fn decompress_block(input: &Path, opts: &Options, dicts: &Dicts) -> io::Result<()> {
     let (mut src, _) = open_input(input)?;
     let mut buf = Vec::new();
     if input == Path::new("-") {
@@ -259,7 +267,7 @@ fn decompress_block(input: &Path, opts: &Options) -> io::Result<()> {
     }
     let start = Instant::now();
     let mut dec = Vec::with_capacity(buf.len() * 2);
-    minlz::decode(&mut dec, &buf).map_err(io::Error::other)?;
+    dicts.decode_block(&mut dec, &buf)?;
     let elapsed = start.elapsed();
     // Go clamps block offsets, so an offset past the end gives no output; streams fail there.
     let (off, n) = seek_range(opts, dec.len() as u64);

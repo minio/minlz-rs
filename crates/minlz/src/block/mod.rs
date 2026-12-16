@@ -35,9 +35,9 @@
 //! * Decoders for format v1.0 cannot read SIMD blocks. Use the classic levels for data that every
 //!   MinLZ decoder must read.
 //! * The decoder picks its tier once: AVX-512 on x86-64 CPUs with AVX-512 (F, BW, VL, VBMI,
-//!   VBMI2), POPCNT, AVX2 and BMI2; AVX2 on CPUs with AVX2 and BMI2; NEON on little-endian
+//!   VBMI2), POPCNT, AVX2 and BMI2; AVX2 on CPUs with AVX2 and BMI2; NEON on 64-bit little-endian
 //!   aarch64. Other targets, and Miri, run portable code. The encoders' output does not depend on
-//!   the tier, and is the same as the Go encoders'.
+//!   the tier.
 //!
 //! This function writes SIMD blocks only where they pay off:
 //!
@@ -70,17 +70,22 @@ mod encode_l0;
 mod encode_l1;
 mod encode_l2;
 mod encode_l3;
+mod encode_phrase;
 mod encode_ultra;
-mod format;
+pub(crate) mod format;
 mod hash;
 mod load_store;
 mod match_len;
 pub(crate) mod simd;
 mod table_pool;
 
+pub(crate) use encode_l3::REHASH_MAX as BEST_REHASH_MAX;
+pub(crate) use encode_phrase::phrase_keys;
+pub(crate) use encode_ultra::{Snap as UltraSnap, hash_bits as ultra_hash_bits};
 pub use format::{MAX_BLOCK_SIZE, max_encoded_len};
 
 use crate::Error;
+use crate::dict::{Dict, DictBlock, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLOCK_TYPE};
 
 /// Spare bytes the classic encoders get past [`max_encoded_len`]. Like Go's `encodeBlockBest`,
 /// L3 checks its size limit before it writes a literal header and a copy, so its last emission
@@ -203,6 +208,12 @@ impl From<Level> for i32 {
     }
 }
 
+/// Options of how blocks are encoded, beyond their [`Level`]. None exist yet: the functions that
+/// take them take `None`. Equivalent to Go's `EncodeOption`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EncodeOptions {}
+
 /// Encode `src` as a MinLZ block, *replacing* the contents of `dst`.
 ///
 /// Equivalent to Go's `Encode(dst, src, level)`.  `dst` is cleared and then
@@ -245,7 +256,7 @@ pub fn append_encoded(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(),
 /// Reserves the encoders' room after `dst`. An empty `dst`, such as one made with Go's idiom
 /// `with_capacity(max_encoded_len(n))`, grows by the slack instead of doubling; appends keep
 /// amortized growth.
-fn reserve_room(dst: &mut Vec<u8>, max: usize) {
+pub(crate) fn reserve_room(dst: &mut Vec<u8>, max: usize) {
     if dst.is_empty() {
         dst.reserve_exact(max + ENCODE_SLACK);
     } else {
@@ -339,9 +350,13 @@ pub fn append_decoded(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
 }
 
 /// Decodes `src` into `dst` from `start`, keeping `dst[..start]`, all `dst` keeps on error.
-fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
+pub(crate) fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
     let (body, dlen) = match parse_header(src).inspect_err(|_| dst.truncate(start))? {
         Header::Simd { block, size } => return simd::decode_at(dst, start, size, block),
+        Header::Dict { .. } => {
+            dst.truncate(start);
+            return Err(Error::DictMissing);
+        }
         Header::Literal(lits) => {
             dst.truncate(start);
             dst.extend_from_slice(lits);
@@ -362,16 +377,144 @@ fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns the uncompressed length of a MinLZ block.
+/// Decodes `src`, a block that uses no dictionary, to `buf[start..]`, and returns its decoded
+/// size. Unlike [`decode_at`], it keeps the bytes `buf` holds past the output, so SIMD blocks
+/// zero-fill only where `buf` grows past its largest output. On error, `buf` keeps its length,
+/// but for a SIMD block, which may have grown it.
 ///
-/// Equivalent to Go's `DecodedLen(src)`.
+/// # Panics
+/// If `buf` is shorter than `start`.
+pub(crate) fn decode_into(buf: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<usize, Error> {
+    assert!(buf.len() >= start);
+    let (body, dlen) = match parse_header(src)? {
+        Header::Dict { .. } => return Err(Error::DictMissing),
+        Header::Simd { block, size } => {
+            if buf.len() < start + size {
+                buf.resize(start + size, 0);
+            }
+            simd::decode_simd(&mut buf[start..start + size], block)?;
+            return Ok(size);
+        }
+        Header::Literal(lits) => {
+            let n = lits.len().min(buf.len() - start);
+            buf[start..start + n].copy_from_slice(&lits[..n]);
+            buf.extend_from_slice(&lits[n..]);
+            return Ok(lits.len());
+        }
+        Header::Classic { body, dlen } => (body, dlen),
+    };
+    let end = start + dlen;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: `buf` has room for `end` bytes, and the decoder fills `buf[start..end]` on
+    // success, so `buf[..end]` is initialised then.
+    unsafe {
+        decode::minlz_decode(buf.as_mut_ptr().add(start), dlen, body)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
+    }
+    Ok(dlen)
+}
+
+/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, into `dst` from `start`, keeping
+/// `dst[..start]`, all `dst` keeps on error.
+///
+/// The content stays in `dict` (the relocating layout): `dst` gets the output alone, and copies
+/// from before the block read the content in `dict`.
+pub(crate) fn decode_dict_at(
+    dst: &mut Vec<u8>,
+    start: usize,
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    dst.truncate(start);
+    let book = minlz_dict_book(dict, blk)?;
+    dst.reserve(blk.size);
+    // SAFETY: `blk.size` bytes are writable at `start`, and the decoder fills them on success.
+    // The content is padded, and the book is the dictionary's, whose directory leaves PAD bytes
+    // after each offset; neither is in `dst`. The dictionary's repeat offset is at least 1.
+    unsafe {
+        let dst_ptr = dst.as_mut_ptr().add(start);
+        let cont = dict.content().padded();
+        decode::minlz_decode_reloc(dst_ptr, blk.size, blk.body, dict.repeat(), cont, book)?;
+        dst.set_len(start + blk.size);
+    }
+    Ok(())
+}
+
+/// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, to `buf[start..start + blk.size]`,
+/// after the content of `dict`, `buf[start - cl..start]` (the contiguous layout of `SPEC_DICT.md`
+/// Appendix B), which it doesn't check against `dict` and never writes. Copies don't reach
+/// before the content. It keeps the bytes `buf` holds past the output, and on error its length.
+///
+/// # Panics
+/// If `buf` is shorter than `start`, or the content doesn't fit before `start`.
+pub(crate) fn decode_dict_into(
+    buf: &mut Vec<u8>,
+    start: usize,
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    let cl = dict.content_size();
+    assert!(
+        start >= cl && buf.len() >= start,
+        "buf holds no content of {cl} bytes before {start}"
+    );
+    let book = minlz_dict_book(dict, blk)?;
+    let end = start + blk.size;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: the content's `cl` bytes before `start` are initialised and `buf` has room for
+    // `end` bytes, which the decoder fills from `start` on success, so `buf[..end]` is
+    // initialised then. The book is the dictionary's, whose directory leaves PAD bytes after
+    // each offset, outside `buf`. The dictionary's repeat offset is at least 1.
+    unsafe {
+        let base = buf.as_mut_ptr().add(start - cl);
+        decode::minlz_decode_after(base, cl, cl + blk.size, blk.body, dict.repeat(), book)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
+    }
+    Ok(())
+}
+
+/// Returns the phrase book that `blk`, a MinLZ block of `dict`, reads: none for type 3, that of
+/// `dict` for type 5. Checks the rule of `SPEC_DICT.md` 2.2 that the decoder doesn't: a block
+/// is not larger than its decoded size.
+fn minlz_dict_book<'a>(
+    dict: &'a Dict,
+    blk: &DictBlock<'_>,
+) -> Result<Option<decode::Book<'a>>, Error> {
+    if blk.body.len() > blk.size {
+        return Err(Error::Corrupt("compressed larger than decoded size"));
+    }
+    match blk.typ {
+        MINLZ_DICT_BLOCK_TYPE => Ok(None),
+        MINLZ_PHRASE_BLOCK_TYPE => match dict.phrases() {
+            Some(p) => Ok(Some(decode::Book {
+                buf: p.book(),
+                dir: p.dir(),
+            })),
+            None => Err(Error::Corrupt(
+                "block uses a phrase book the dictionary lacks",
+            )),
+        },
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// Returns the uncompressed length of a MinLZ block, also of one that uses a dictionary, which only
+/// [`Dict::decode`](crate::Dict::decode) decodes.
+///
+/// Equivalent to Go's `DecodedLen(src)`, which gives the length of such a block with
+/// `ErrDictMissing`.
 pub fn decoded_len(src: &[u8]) -> Result<usize, Error> {
     Ok(parse_header(src)?.decoded_len())
 }
 
 /// Returns `Some(uncompressed_size)` if `src` looks like a MinLZ block (leading
 /// 0 byte), or `None` if it does not (e.g. a Snappy/S2 stream, which is out of
-/// scope). `Err` only on a malformed MinLZ header.
+/// scope). `Err` only on a malformed MinLZ header. A block that uses a dictionary is a MinLZ
+/// block with its size, which only [`Dict::decode`](crate::Dict::decode) decodes.
 ///
 /// Replaces a bare `(bool, usize)`: the size is meaningful exactly when the
 /// answer is "yes", which `Option` expresses directly. Full validation still
@@ -395,6 +538,8 @@ enum Header<'a> {
     Classic { body: &'a [u8], dlen: usize },
     /// A SIMD block from its flags byte, and its decoded size.
     Simd { block: &'a [u8], size: usize },
+    /// A block of type 2-5, which uses a dictionary: its decoded size, without the content.
+    Dict { size: usize },
 }
 
 impl Header<'_> {
@@ -402,7 +547,7 @@ impl Header<'_> {
         match *self {
             Header::Literal(lits) => lits.len(),
             Header::Classic { dlen, .. } => dlen,
-            Header::Simd { size, .. } => size,
+            Header::Simd { size, .. } | Header::Dict { size } => size,
         }
     }
 }
@@ -426,6 +571,13 @@ fn parse_header(src: &[u8]) -> Result<Header<'_>, Error> {
     let (v, n) =
         format::get_uvarint(after_magic).ok_or(Error::Corrupt("bad decoded-length varint"))?;
     if v >= 1 << 24 {
+        if (2..=5).contains(&(v >> 24)) {
+            return match (v & ((1 << 24) - 1)) as usize {
+                0 => Err(Error::Corrupt("bad size of a dictionary block")),
+                size if size > MAX_BLOCK_SIZE => Err(Error::TooLarge),
+                size => Ok(Header::Dict { size }),
+            };
+        }
         let (size, block) = simd::simd_header(after_magic)?;
         return Ok(Header::Simd { block, size });
     }
@@ -448,7 +600,7 @@ fn parse_header(src: &[u8]) -> Result<Header<'_>, Error> {
     Ok(Header::Classic { body, dlen })
 }
 
-fn encode_uncompressed(dst: &mut Vec<u8>, src: &[u8]) {
+pub(crate) fn encode_uncompressed(dst: &mut Vec<u8>, src: &[u8]) {
     if src.is_empty() {
         dst.push(0);
         return;
@@ -492,6 +644,54 @@ pub(crate) fn encode_chunk_body(
     Ok(if n < src.len() { n } else { 0 })
 }
 
+/// The chunk that a stream stores a block in, by the block's type: MinLZ blocks (types 0, 3 and
+/// 5) in chunk 0x02, SIMD blocks (types 1, 2 and 4) in chunk 0x10 (`SPEC_DICT.md` 3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkBlock {
+    MinLz,
+    Simd,
+}
+
+/// Encodes a block with the dictionary `dict` as a stream-chunk body to `dst[start..]`, as
+/// [`encode_chunk_body`] does without one, and returns its size and the chunk it goes in. The size
+/// is 0 if the block doesn't compress; the stream then stores it in a 0x01 chunk.
+///
+/// `src` is the content of `dict` followed by the block, `src[dict.content_size()..]`: stream
+/// writers keep the content in front of each input buffer, so encoders can resume after it where
+/// the block is. The content and the block fit [`MAX_BLOCK_SIZE`].
+///
+/// The encoders that fill this in keep to:
+/// - The body is the block without its indicator byte: for [`ChunkBlock::MinLz`] the header
+///   varint (the decoded size of the block or'ed with its type << 24) and the body of a block of
+///   type 0, 3 or 5; for [`ChunkBlock::Simd`] a SIMD block of type 1, 2 or 4.
+/// - SIMD blocks only at the SIMD levels, whose streams have the SIMD flag.
+/// - The size is less than that of the block, else 0.
+/// - `dst` grows to what the encoder needs past `start` and keeps its length: streams reuse it
+///   without zeroing it again, as with [`encode_chunk_body`].
+/// - The writer computes the checksum or hash, of the block alone.
+pub(crate) fn encode_chunk_body_dict(
+    dst: &mut Vec<u8>,
+    start: usize,
+    src: &[u8],
+    dict: &Dict,
+    level: Level,
+) -> Result<(usize, ChunkBlock), Error> {
+    let cl = dict.content_size();
+    debug_assert!(
+        src[..cl] == *dict.content().bytes(),
+        "no content before the block"
+    );
+    if level.is_simd() {
+        let n = crate::dict::encode::encode_simd_chunk(dict, dst, start, src, level)?;
+        return Ok((n, ChunkBlock::Simd));
+    }
+    if let Some(n) = crate::dict::encode::encode_minlz_chunk(dict, dst, start, src, level) {
+        return Ok((n, ChunkBlock::MinLz));
+    }
+    let n = encode_chunk_body(dst, start, &src[cl..], level)?;
+    Ok((n, ChunkBlock::MinLz))
+}
+
 /// Writes `src` to `dst` as `varint(len) + body` at the classic levels, or as a SIMD block, and
 /// returns its size, or 0 if it doesn't compress into `dst` less its last [`ENCODE_SLACK`] bytes.
 fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
@@ -518,25 +718,105 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
     if n > 0 && h + n <= room { h + n } else { 0 }
 }
 
-/// Decode a MinLZ stream-chunk body (`varint(dlen) + body`).  `dst` is
-/// appended with the decoded bytes.
-pub(crate) fn append_decoded_chunk_body(dst: &mut Vec<u8>, body: &[u8]) -> Result<(), Error> {
-    let (dlen, compressed) = split_chunk_body(body)?;
-    let start = dst.len();
-    dst.reserve(dlen);
-    // SAFETY: same invariants as `decode_at` — we just reserved `dlen`
-    // writable bytes past `start`.
-    unsafe {
-        let dst_ptr = dst.as_mut_ptr().add(start);
-        decode::minlz_decode(dst_ptr, dlen, compressed)?;
-        dst.set_len(start + dlen);
+/// Encodes the block after the content of d in buf at a classic level to dst, which has room for
+/// the block plus 2 + [`ENCODE_SLACK`] bytes, as a block of type 5 if the level takes entries of
+/// the phrase book of d (`Dict::uses_phrases`), else of type 3. It returns the size, or 0 if the
+/// encoder gives up, and whether the block has entries. The dictionary levels of Go's
+/// `encodeMinLZBlock`.
+pub(crate) fn encode_dict_block<S: Sink>(
+    dst: &mut [u8],
+    buf: &[u8],
+    d: &Dict,
+    level: Level,
+) -> (usize, bool) {
+    let t5 = d.uses_phrases(level);
+    match level {
+        Level::Fastest if t5 => encode_phrase::encode_block5::<S>(dst, buf, d),
+        Level::Balanced if t5 => encode_phrase::encode_better5::<S>(dst, buf, d),
+        Level::SuperFast => (encode_l0::encode_dict(dst, buf, d), false),
+        Level::Fastest => (encode_l1::encode_dict(dst, buf, d), false),
+        Level::Balanced => (encode_l2::encode_dict(dst, buf, d), false),
+        Level::Smallest => encode_l3::encode_dict::<S>(dst, buf, d),
+        Level::Ultra => encode_ultra::encode_dict::<S>(dst, buf, d),
+        _ => unreachable!("{level:?} is a SIMD level"),
     }
-    Ok(())
 }
 
-/// Return the uncompressed length of a MinLZ stream-chunk body.
-pub(crate) fn decoded_len_chunk_body(body: &[u8]) -> Result<usize, Error> {
-    split_chunk_body(body).map(|(dlen, _)| dlen)
+/// Gets what the encoders do with a block after the content of a dictionary, for the dictionary
+/// builder: the entries of the phrase book that they copy, the copies and repeats that they write,
+/// in block order, and the streams of SIMD blocks. Go's `dictSink`, whose sites these are. The
+/// encoders of blocks of type 5 report entries and copies, but Fastest's no copies, and Smallest
+/// and Ultra report copies also in blocks of type 3; the SIMD encoder reports all three. The
+/// encoders are generic over it, and call it only if [`Sink::ON`]: `()` takes nothing, so they
+/// compile as without one. A sink is a type, not a value, so that closures of the encoders
+/// capture nothing more; the builder's keeps what it gets per thread.
+pub(crate) trait Sink {
+    /// Whether the sink takes anything.
+    const ON: bool = false;
+
+    /// Gets an operation that copies entry idx of the phrase book.
+    fn entry(_idx: usize) {}
+
+    /// Gets a copy, or a repeat of the offset before, of n bytes at offset off that starts at
+    /// pos in the block. Copies from the content start before the block, at pos - off < 0.
+    fn copy(_pos: usize, _n: usize, _off: usize, _repeat: bool) {}
+
+    /// Reports whether the sink takes copies, which makes the SIMD parsers emit each match as
+    /// operations of its own (Go's `e.copies`).
+    fn copies() -> bool {
+        false
+    }
+
+    /// Gets a stream of a SIMD block that put can code: its layout, the counts of its values, the
+    /// mode put chose and the bytes it stored, the data and a new table, and the settings put
+    /// chose with: the encoder's fast_code, table bits and lit_save (Go's `add`).
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        _layout: usize,
+        _h: &[u64],
+        _mode: usize,
+        _size: usize,
+        _fast_code: usize,
+        _table_bits: usize,
+        _lit_save: u32,
+    ) {
+    }
+
+    /// Starts a parse that the block may not take, LevelUltraSimd's fallback: what the sink gets
+    /// until [`Sink::join`] is kept apart.
+    fn fork() {}
+
+    /// Ends the parse that [`Sink::fork`] started: what the sink got in it replaces what it had
+    /// if keep, else it is dropped.
+    fn join(_keep: bool) {}
+}
+
+impl Sink for () {}
+
+/// Decodes a MinLZ stream-chunk body (`varint(dlen) + body`) to `buf[start..]`, and returns its
+/// decoded size. As [`decode_into`], it keeps the bytes `buf` holds past the output, and on error
+/// its length.
+///
+/// # Panics
+/// If `buf` is shorter than `start`.
+pub(crate) fn decode_chunk_body_into(
+    buf: &mut Vec<u8>,
+    start: usize,
+    body: &[u8],
+) -> Result<usize, Error> {
+    assert!(buf.len() >= start);
+    let (dlen, compressed) = split_chunk_body(body)?;
+    let end = start + dlen;
+    buf.reserve(end.saturating_sub(buf.len()));
+    // SAFETY: `buf` has room for `end` bytes, and the decoder fills `buf[start..end]` on
+    // success, so `buf[..end]` is initialised then.
+    unsafe {
+        decode::minlz_decode(buf.as_mut_ptr().add(start), dlen, compressed)?;
+        if buf.len() < end {
+            buf.set_len(end);
+        }
+    }
+    Ok(dlen)
 }
 
 /// Split a chunk body into `dlen` and the compressed bytes.  Unlike a
@@ -585,5 +865,7 @@ pub fn overlap_tail_block(offset: usize, length: usize, trailing: usize) -> (Vec
     (encoded, want)
 }
 
+#[cfg(test)]
+mod dict_tests;
 #[cfg(test)]
 mod tests;

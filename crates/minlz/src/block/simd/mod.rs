@@ -19,30 +19,42 @@
 
 mod decode;
 #[cfg(test)]
-mod decode_tests;
+pub(crate) mod decode_tests;
 mod exec;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod exec_avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod exec_avx512;
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(miri)
+))]
 mod exec_neon;
 
-pub(crate) use decode::{decode_simd, decode_simd_hash};
+pub(crate) use decode::{
+    decode_dict_at, decode_simd, decode_simd_dict, decode_simd_hash, in_place_class, table_lens,
+};
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
+#[cfg(all(test, target_arch = "x86_64", not(target_vendor = "apple"), not(miri)))]
+pub(super) use exec_avx512::page_aligned;
 
 use super::format::get_uvarint;
 use crate::Error;
+use crate::dict::{SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 
 mod encode;
 mod parse_best;
 mod parse_better;
 mod parse_block;
 mod parse_fast;
+mod parse_phrases;
 mod parse_ultra;
 
-pub(crate) use encode::{MAX_LONG, encode_block_simd};
+pub(crate) use encode::{MAX_LONG, encode_block_simd, encode_block_simd_dict, match_at, model};
+pub(crate) use parse_phrases::phrase_keys;
 
 /// Decodes block, a SIMD block from its flags byte that decodes to size bytes, into dst from
 /// start, keeping `dst[..start]`, which is all dst keeps on error.
@@ -58,13 +70,19 @@ pub(crate) fn decode_at(
     size: usize,
     block: &[u8],
 ) -> Result<(), Error> {
+    decode_simd(output(dst, start, size), block).inspect_err(|_| dst.truncate(start))
+}
+
+/// Returns the size bytes of dst from start for an output, keeping `dst[..start]`, and the bytes
+/// dst holds after it: zero-filled only past them.
+fn output(dst: &mut Vec<u8>, start: usize, size: usize) -> &mut [u8] {
     if start == 0 && dst.capacity() < size {
         // Zeroed allocations of large blocks get fresh zero pages instead of a fill.
         *dst = vec![0; size];
     } else {
         dst.resize(start + size, 0);
     }
-    decode_simd(&mut dst[start..], block).inspect_err(|_| dst.truncate(start))
+    &mut dst[start..]
 }
 
 pub(crate) const BLOCK_TYPE: u64 = 1;
@@ -76,6 +94,11 @@ pub(crate) const MAX_CHUNKS: usize = 128;
 /// The most literal blocks of a block.
 pub(crate) const MAX_LIT_BLOCKS: usize = 1024;
 pub(crate) const MAX_LEN: usize = 32;
+/// The number of token values of blocks with entries (`SPEC_DICT.md` 2.4).
+pub(crate) const ENT_TOKS: usize = 200;
+/// The match length code of entry numbers without raw bits: codes ENT_CODE to ENT_CODE + 15 copy
+/// entries (`SPEC_DICT.md` 2.4).
+pub(crate) const ENT_CODE: usize = MAX_LEN + 2;
 /// How far the fast loops write past the end of an operation: the AVX-512 loops for chunks with
 /// many escapes copy 64 bytes at a time.
 pub(crate) const SLACK: usize = 64;
@@ -140,6 +163,12 @@ pub(crate) static LAYOUTS: [Layout; 6] = [
     new_layout(DELTA, 0, 255),
 ];
 
+/// The layout of the match length codes of blocks with entries, 0-49 (`SPEC_DICT.md` 2.4, Go
+/// `simdTok4`): the groups of `LAYOUTS[TOK]`, then 4 of entry codes.
+pub(crate) static TOK4_LAYOUT: Layout = new_layout(TOK4, 0, 49);
+/// Only a class layout, [`TOK4_LAYOUT`].
+const TOK4: usize = 6;
+
 const fn bits_len(x: usize) -> usize {
     (usize::BITS - x.leading_zeros()) as usize
 }
@@ -186,6 +215,12 @@ const fn lit_class(b: u8) -> usize {
 const fn class_of(k: usize, v: usize) -> usize {
     match k {
         TOK => class_bounds(&[0, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33], v),
+        TOK4 => class_bounds(
+            &[
+                0, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33, 37, 41, 45, 49,
+            ],
+            v,
+        ),
         LL => class_bounds(&[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 33], v),
         OFFC if v < 16 => bits_len(v) - 1,
         OFFC => (v + 16) >> 3,
@@ -257,11 +292,21 @@ pub(crate) fn rvarint(b: &[u8]) -> Option<(u64, usize)> {
 /// Parses the header of a SIMD block without its indicator byte.
 /// Returns the decoded size and the block from its flags byte.
 pub(crate) fn simd_header(src: &[u8]) -> Result<(usize, &[u8]), Error> {
+    simd_header_of(src, false).map(|(size, _, block)| (size, block))
+}
+
+/// Is [`simd_header`], which also takes the types of SIMD blocks with a dictionary (2 and 4) if
+/// dict is set, and returns the type (Go `simdHeaderOf`). The decoded size is that of the block
+/// alone, and the block must be 64 bytes smaller than it (`SPEC_DICT.md` 2.2).
+pub(crate) fn simd_header_of(src: &[u8], dict: bool) -> Result<(usize, u8, &[u8]), Error> {
     let (v, n) = match get_uvarint(src) {
         Some((v, n)) if n < src.len() && v <= u32::MAX as u64 => (v, n),
         _ => return Err(Error::Corrupt("bad SIMD block header")),
     };
-    if v >> 24 != BLOCK_TYPE {
+    let t = (v >> 24) as u8;
+    if t != BLOCK_TYPE as u8
+        && !(dict && (t == SIMD_DICT_BLOCK_TYPE || t == SIMD_PHRASE_BLOCK_TYPE))
+    {
         return Err(Error::Unsupported);
     }
     let size = (v & ((1 << 24) - 1)) as usize;
@@ -272,7 +317,7 @@ pub(crate) fn simd_header(src: &[u8]) -> Result<(usize, &[u8]), Error> {
     if src.len() + MIN_SAVING > size || f & 0xe0 != 0 || f & 7 > 6 {
         return Err(Error::Corrupt("bad SIMD block flags or size"));
     }
-    Ok((size, &src[n..]))
+    Ok((size, t, &src[n..]))
 }
 
 #[cfg(test)]

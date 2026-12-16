@@ -28,7 +28,8 @@
 //! other processes interrupted. Pin the process to one core (`taskset -c 5` on Linux,
 //! `start /affinity 20` on Windows): the runs it starts inherit the pin.
 //!
-//! The cases decode blocks at every level, and read and write streams at level Fastest. The
+//! The cases encode and decode blocks at every level, and read and write streams at level
+//! Fastest. The
 //! inputs are Tom Sawyer repeated to 4 MB and the Snappy benchmark files in `testdata/bench`,
 //! which `cargo bench` downloads.
 
@@ -46,6 +47,8 @@ use minlz::stream::{Reader, WriterBuilder};
 /// The operation of a case.
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    /// `minlz::encode` of the blocks.
+    BlockEncode,
     /// `minlz::decode` of the block encoding.
     BlockDecode,
     /// A `Reader` over the stream encoding.
@@ -57,6 +60,7 @@ enum Op {
 impl Op {
     fn name(self) -> &'static str {
         match self {
+            Op::BlockEncode => "block-encode",
             Op::BlockDecode => "block-decode",
             Op::StreamRead => "stream-read",
             Op::StreamWrite => "stream-write",
@@ -69,8 +73,8 @@ struct Case {
     op: Op,
     input: &'static str,
     level: Level,
-    /// For a block decode, the bytes of each block the input is cut into, each encoded on its
-    /// own; 0 encodes the input as one block.
+    /// For a block encode or decode, the bytes of each block the input is cut into, each encoded
+    /// on its own; 0 encodes the input as one block.
     block: usize,
 }
 
@@ -89,7 +93,13 @@ impl Case {
 fn cases() -> Vec<Case> {
     let mut v = Vec::new();
     for input in ["twain-4m", "corpus"] {
-        for level in [Level::Fastest, Level::Balanced, Level::Smallest] {
+        for level in [
+            Level::Fastest,
+            Level::Balanced,
+            Level::Smallest,
+            Level::BalancedSimd,
+            Level::FastestSimdDelta,
+        ] {
             v.push(Case {
                 op: Op::BlockDecode,
                 input,
@@ -101,10 +111,40 @@ fn cases() -> Vec<Case> {
     // The corpus cut into small blocks, the sizes a block cache holds, so the end of each
     // block's output weighs as it does there rather than once per megabyte.
     for block in [4 << 10, 32 << 10] {
-        for level in [Level::Fastest, Level::Balanced, Level::Smallest] {
+        for level in [
+            Level::Fastest,
+            Level::Balanced,
+            Level::Smallest,
+            Level::BalancedSimd,
+        ] {
             v.push(Case {
                 op: Op::BlockDecode,
                 input: "corpus",
+                level,
+                block,
+            });
+        }
+    }
+    let levels = [
+        Level::SuperFast,
+        Level::Fastest,
+        Level::Balanced,
+        Level::Smallest,
+        Level::Ultra,
+        Level::SuperFastSimd,
+        Level::FastestSimd,
+        Level::BalancedSimd,
+        Level::SmallestSimd,
+        Level::UltraSimd,
+        Level::SuperFastSimdDelta,
+        Level::FastestSimdDelta,
+        Level::BalancedSimdDelta,
+    ];
+    for (input, block) in [("twain-4m", 0), ("corpus", 4 << 10), ("corpus", 64 << 10)] {
+        for level in levels {
+            v.push(Case {
+                op: Op::BlockEncode,
+                input,
                 level,
                 block,
             });
@@ -220,7 +260,33 @@ fn run(case: &Case, secs: f64) -> (f64, usize, u64) {
         w.write_all(src).expect("write");
         w.finish().expect("finish")
     };
+    let blocks = |src: &[u8]| -> Vec<Vec<u8>> {
+        if case.block == 0 {
+            vec![src.to_vec()]
+        } else {
+            src.chunks(case.block).map(<[u8]>::to_vec).collect()
+        }
+    };
     let (ns, enc) = match case.op {
+        Op::BlockEncode => {
+            let blocks = blocks(&src);
+            let mut out = Vec::new();
+            let (ns, _) = measure(secs, || {
+                for b in &blocks {
+                    minlz::encode(&mut out, black_box(b), case.level).expect("encode");
+                    black_box(&out);
+                }
+            });
+            let encs: Vec<Vec<u8>> = blocks
+                .iter()
+                .map(|b| {
+                    let mut enc = Vec::new();
+                    minlz::encode(&mut enc, b, case.level).expect("encode");
+                    enc
+                })
+                .collect();
+            (ns, encs.concat())
+        }
         Op::BlockDecode => {
             let blocks: Vec<&[u8]> = if case.block == 0 {
                 vec![&src[..]]
@@ -358,7 +424,12 @@ fn compare(base: &Path, pairs: usize, secs: f64, only: &str) -> Result<(), Strin
         logs.push((case.op, ratio.ln()));
     }
     println!();
-    for op in [Op::BlockDecode, Op::StreamRead, Op::StreamWrite] {
+    for op in [
+        Op::BlockEncode,
+        Op::BlockDecode,
+        Op::StreamRead,
+        Op::StreamWrite,
+    ] {
         let l: Vec<f64> = logs.iter().filter(|x| x.0 == op).map(|x| x.1).collect();
         if !l.is_empty() {
             let g = (l.iter().sum::<f64>() / l.len() as f64).exp();

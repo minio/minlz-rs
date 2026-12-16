@@ -20,10 +20,11 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 
-use minlz::Level;
 use minlz::stream::{Reader, WriterBuilder};
+use minlz::{Dict, Level};
 
 #[path = "../src/unzip.rs"]
 mod unzip;
@@ -113,6 +114,51 @@ fn simd_decode_allocs() {
     let before = ALLOCS.with(Cell::get);
     drop(std::hint::black_box(vec![0u8; 100]));
     assert!(ALLOCS.with(Cell::get) > before);
+}
+
+/// Go's `TestDictDecodeAllocs`: after warmup, `Dict::decode` of blocks of types 2 and 4 does not
+/// allocate, in place or after the content. The SIMD blocks of the Go fixtures stand in for Go's
+/// built block. In turn with several dictionaries, small blocks with a large content decode in
+/// place, and the others after the content in the scratch buffer, which holds the content of
+/// another dictionary each time.
+#[test]
+fn dict_decode_allocs() {
+    let files: HashMap<String, Vec<u8>> = unzip::dict_fixtures().into_iter().collect();
+    let manifest = std::str::from_utf8(&files["manifest.txt"]).unwrap();
+    let mut blocks = Vec::new();
+    for l in manifest.lines().filter(|l| l.starts_with("block ")) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let block = &files[f[5]];
+        // The 4th byte of the header varint holds bits 21-27: the type << 3 and size >> 21.
+        if ["c64k", "c128k", "S6", "phrases", "L6"].contains(&f[1])
+            && matches!(block.get(4).map(|b| b >> 3), Some(2 | 4))
+        {
+            let d = Dict::parse(&files[&format!("dicts/{}.mzd", f[1])]).unwrap();
+            blocks.push((d, block));
+        }
+    }
+    assert!(blocks.len() > 50, "{} blocks", blocks.len());
+    let mut dst = Vec::with_capacity(minlz::MAX_BLOCK_SIZE);
+    let mut run = || {
+        for (d, b) in &blocks {
+            d.decode(&mut dst, b).unwrap();
+        }
+    };
+    for mask in [
+        0,
+        minlz::cpu::AVX512,
+        minlz::cpu::AVX512 | minlz::cpu::AVX2 | minlz::cpu::NEON,
+    ] {
+        minlz::cpu::disable(mask);
+        run(); // warm up
+        let before = ALLOCS.with(Cell::get);
+        for _ in 0..20 {
+            run();
+        }
+        let n = ALLOCS.with(Cell::get) - before;
+        minlz::cpu::enable_all();
+        assert_eq!(n, 0, "tiers without {mask:#x}: {n} allocs in 20 runs");
+    }
 }
 
 /// Go checks `decodeSIMDHash`, which the stream reader decodes SIMD chunks with, directly; here a

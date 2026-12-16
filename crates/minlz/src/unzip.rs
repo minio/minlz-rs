@@ -60,3 +60,14 @@ pub fn simd_fixtures() -> Vec<(String, Vec<u8>)> {
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/simd.zip");
     unzip(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}")))
 }
+
+/// The files of `tests/fixtures/dict.zip`: the dictionaries, inputs, blocks and streams of the Go
+/// implementation, and their `manifest.txt`, written by `_helpers/dictgo`.
+#[allow(
+    dead_code,
+    reason = "not every test that includes this file reads them"
+)]
+pub fn dict_fixtures() -> Vec<(String, Vec<u8>)> {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dict.zip");
+    unzip(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}")))
+}

@@ -68,7 +68,7 @@ fn fuzz_decode_simd(extra: u32, body: &[u8]) {
 }
 
 /// Applies 1 to 4 random edits: bit flips, byte overwrites, cuts and short appends.
-fn mutate(rng: &mut Rng, b: &[u8]) -> Vec<u8> {
+pub(super) fn mutate(rng: &mut Rng, b: &[u8]) -> Vec<u8> {
     let mut d = b.to_vec();
     for _ in 0..1 + rng.intn(4) {
         if d.is_empty() {

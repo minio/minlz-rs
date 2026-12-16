@@ -17,12 +17,13 @@
 
 use super::encode::{Encoder, match_back};
 use super::parse_block::Entry;
+use crate::block::Sink;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash8;
 use crate::block::load_store::{load32, load64};
 use crate::block::table_pool::{self, U16_13, U32_13};
 
-impl<'a> Encoder<'a> {
+impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// Parses src like Go's function `encodeFastBlockGo`, without its size and offset limits.
     pub(super) fn encode_fast_block(&mut self, src: &'a [u8]) {
         let mut table = table_pool::get(&U32_13);
@@ -39,22 +40,26 @@ impl<'a> Encoder<'a> {
     }
 
     /// The body of encode_fast_block and encode_fast_block_64k, which differ only in their tables.
+    /// A block after the content of a dictionary starts at self.pos, and table holds the content.
     ///
-    /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s and the entries
-    /// of the zeroed table stay at most s_limit, and candidates and repeat sources are below s.
+    /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
+    /// s and the entries of the table stay at most s_limit, and candidates and repeat sources are
+    /// below s: the table holds 0, positions of the content or positions it stored.
     // Not inlined into the callers, whose unwinding drops the table: a function with a landing
     // pad keeps a frame pointer on Windows, a register the loop needs.
     #[inline(never)]
-    fn parse_fast<E: Entry, const N: usize>(&mut self, src: &'a [u8], table: &mut [E; N]) {
+    pub(super) fn parse_fast<E: Entry, const N: usize>(
+        &mut self,
+        src: &'a [u8],
+        table: &mut [E; N],
+    ) {
         const SKIP_LOG: usize = 5;
         const CHECK_REP: usize = 1;
         let table_bits = N.trailing_zeros();
         let s_limit = src.len() - INPUT_MARGIN;
-        let mut next_emit = 0;
-        let mut s = 1;
-        // SAFETY: src.len() > MIN_SAVING.
+        let (mut next_emit, mut s, mut repeat) = (self.pos, self.pos.max(1), self.rep);
+        // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
-        let mut repeat = 1;
         'outer: loop {
             let mut candidate;
             loop {

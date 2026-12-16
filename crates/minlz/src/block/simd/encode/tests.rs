@@ -1093,7 +1093,7 @@ fn simd_entropy_bits() {
             low as f64 <= h,
             "{name} layout {layout}: bound {low} above entropy {h:.3}"
         );
-        c.tmp[0].set_code(k, &c.hist);
+        c.tmp[0].set_code(&c.hist, syms);
         c.tmp[1].set_class(layout, &c.hist, syms);
         for (i, size) in [CODE_BYTES[k], CLASS_BYTES[layout]].into_iter().enumerate() {
             let (cost, ok) = c.tmp[i].cost(&c.hist, syms);
@@ -1148,7 +1148,7 @@ fn simd_entropy_bits() {
         for src in input.chunks(64 << 10) {
             for level in 0..3 {
                 let mut out = vec![0; max_encoded_len(src.len()).unwrap()];
-                let mut e = Encoder::with_scratch(&mut out, s);
+                let mut e = Encoder::<()>::with_scratch(&mut out, s);
                 e.reset(src, 0, 0);
                 match level {
                     0 => e.encode_fast_block_64k(src),
@@ -1504,7 +1504,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, short);
+            parse_simd(&mut u, b, 0, 1, (None, false), None, short);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1548,7 +1548,7 @@ fn ultra_simd_ops() {
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
     let mut u = Parser::new();
-    parse_simd(&mut u, src, false);
+    parse_simd(&mut u, src, 0, 1, (None, false), None, false);
     let mut first = Stats::new();
     first.init(src);
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
@@ -1602,7 +1602,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), None, short);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1619,7 +1619,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), None, true);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,
@@ -1634,7 +1634,7 @@ fn ultra_short_repeats() {
     }
     u.ms = vec![Match { off: REP, len: 3 }];
     let r0 = u.rep_for(REP, 0);
-    u.relax(0, 3, r0);
+    u.relax::<false>(0, 3, r0);
     assert_eq!(
         u.opt[3].mlen, 0,
         "priced a repeat of {} bytes without literals",
@@ -1701,4 +1701,172 @@ fn ultra_fallback_gate() {
         smallest.len()
     );
     assert!(decode_block(&ultra) == Ok(hex), "roundtrip mismatch");
+}
+
+/// put with dictionary tables (Go's TestDictEncodeSIMDTables at put): the dictionary table that
+/// codes a stream best is taken with the mode that selects it and no table bytes, also for delta
+/// literals, which take the tables of the literals, and never becomes current, while a table of
+/// the block's own does. The current table is tried first, so it keeps a tie.
+#[test]
+fn put_takes_dict_tables() {
+    use super::super::decode_tests::TestDictTab;
+    use super::super::decode_tests::dict::{Tabs, test_simd_dict};
+    let code = |v: &[u8], syms: usize| {
+        let mut h = [0u64; 256];
+        v.iter().for_each(|&b| h[b as usize] += 1);
+        let mut lens = [0; 256];
+        assert!(pivco::build_lengths(&h[..syms], &mut lens));
+        TestDictTab {
+            mode: CODE_LENS,
+            l: lens[..syms].to_vec(),
+        }
+    };
+    let ll: Vec<u8> = (0..2000).map(|i| [1, 1, 1, 2, 2, 3, 5, 9][i % 8]).collect();
+    // Literal lengths of 0 have no code, as decoders check.
+    let all_ll: Vec<u8> = (1..2 * CODE_BYTES[LL] as u8).collect();
+    let lits: Vec<u8> = b"to be or not to be".repeat(100);
+    let mut tabs = Tabs::default();
+    tabs[LL] = vec![
+        code(&all_ll, 2 * CODE_BYTES[LL]),
+        code(&ll, 2 * CODE_BYTES[LL]),
+    ];
+    tabs[LITS] = vec![code(&lits, 256)];
+    let d = test_simd_dict(b"content", None, Some(&tabs), None).0;
+    let mut s = Scratch::new();
+    let mut buf = vec![0; 1 << 16];
+    let mut out = Out {
+        b: &mut buf,
+        n: 0,
+        limit: 1 << 16,
+    };
+    let pc = PutCfg {
+        fast_code: 0,
+        lit_save: 0,
+        table_bits: TABLE_BITS,
+        tabs: d.tables(),
+        tok4: false,
+    };
+    // Returns the mode of the record of a put, and the bytes of its table.
+    let mut put = |c: &mut Coder, k: usize, v: &[u8], pc: PutCfg| {
+        let mut recs = Vec::new();
+        c.put::<()>(&mut out, &mut recs, k, v, pc);
+        let (e, n) = get_uvarint(&recs).unwrap();
+        ((e & 7) as usize, recs.len() - n)
+    };
+    assert_eq!(put(&mut s.c, LL, &ll, pc), (5, 0));
+    assert!(!s.c.have[LL], "a dictionary table became current");
+    assert_eq!(put(&mut s.c, LITS, &lits, pc), (5, 0));
+    assert_eq!(put(&mut s.c, DELTA, &lits, pc), (5, 0));
+    // Without them, the stream takes a table of its own, which becomes current and keeps a tie.
+    let (mode, table) = put(&mut s.c, LL, &ll, PutCfg { tabs: None, ..pc });
+    assert!(mode == CODE_LENS || mode == CLASS_LENS, "mode {mode}");
+    assert!(table > 0 && s.c.have[LL]);
+    assert_eq!(put(&mut s.c, LL, &ll, pc), (CURRENT, 0));
+}
+
+/// The token tables that put builds for blocks with entries (`SPEC_DICT.md` 2.4): code and class
+/// lengths of 200 tokens never give the entry flags 1 and 3 a code, also when the entries have one
+/// flag or there are none, and decoders read them as built. The tables that blocks have while
+/// they have no entries, of 136 tokens, expand to the tables of 200 tokens that the same tokens
+/// get. Go's `TestDictTokenTables`.
+#[test]
+#[cfg_attr(miri, ignore = "2000 histograms")]
+fn token_tables() {
+    let mut rng = Rng(8);
+    let (mut recs, mut tabs_at) = (Vec::new(), Vec::new());
+    for i in 0..2000 {
+        let mut h = [0u64; 256];
+        match i % 3 {
+            // A single token, where codes need a second length.
+            0 => h[rng.intn(136)] = 1 + rng.intn(100) as u64,
+            1 => {
+                for _ in 0..1 + rng.intn(10) {
+                    h[rng.intn(136)] += 1 + rng.intn(1000) as u64;
+                }
+            }
+            _ => {
+                for v in &mut h[..136] {
+                    if rng.intn(3) == 0 {
+                        *v = (rng.exp_f64() * 300.0) as u64;
+                    }
+                }
+            }
+        }
+        // Entries with literals, without, both, or none.
+        let flags: &[usize] = [&[0][..], &[2], &[0, 2], &[]][i / 3 % 4];
+        for _ in 0..flags.len() * (1 + rng.intn(5)) {
+            let f = flags[rng.intn(flags.len())];
+            h[(ENT_CODE + rng.intn(16)) << 2 | f] += 1 + rng.intn(200) as u64;
+        }
+        let ents = !flags.is_empty();
+        if h.iter().all(|&c| c == 0) {
+            h[0] = 1;
+        }
+        let mut tabs: [[Table; 2]; 2] = Default::default();
+        for (j, syms) in [136, ENT_TOKS].into_iter().enumerate() {
+            if ents && syms == 136 {
+                continue;
+            }
+            tabs[j][0].set_code(&h, syms);
+            tabs[j][1].set_class(TOK, &h, syms);
+            for (k, tab) in tabs[j].iter().enumerate() {
+                let name = format!(
+                    "histogram {i}, {syms} tokens, {}",
+                    ["code lengths", "class lengths"][k]
+                );
+                let mut lens = [0; 256];
+                let n =
+                    super::super::table_lens(TOK, tab.mode, &tab.b[..tab.n], syms > 136, &mut lens);
+                assert!(
+                    n == Some(tab.n) && lens == tab.lens,
+                    "{name}: decoded table {n:?}, built {} bytes",
+                    tab.n
+                );
+                pivco::Table::default()
+                    .set_lengths(&lens)
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                for (v, &f) in h.iter().enumerate() {
+                    assert!(
+                        !(f > 0 && lens[v] == 0 || v >= 136 && v & 1 == 1 && lens[v] != 0),
+                        "{name}: token {v} (count {f}) has length {}",
+                        lens[v]
+                    );
+                }
+            }
+            let b = &tabs[j][1].b;
+            assert!(
+                syms == 136 || b[13] & 15 == 1 && b[14] == 1,
+                "histogram {i}: entry flag code {:x} {:x}",
+                b[13] >> 4,
+                b[14]
+            );
+        }
+        if ents {
+            continue;
+        }
+        // Records around the two tables, as end_chunk writes them, with a junk byte between.
+        let [code, class] = &tabs[0];
+        recs.clear();
+        recs.extend_from_slice(&[1, 2]);
+        recs.extend_from_slice(&class.b[..class.n]);
+        recs.push(3);
+        recs.extend_from_slice(&code.b[..code.n]);
+        recs.extend_from_slice(&[4, 5]);
+        tabs_at.clear();
+        tabs_at.extend([2 << 1 | 1, (3 + class.n) << 1]);
+        expand_tok_tabs(&mut recs, &mut tabs_at);
+        let [code, class] = &tabs[1];
+        let want = [
+            &[1, 2][..],
+            &class.b[..class.n],
+            &[3],
+            &code.b[..code.n],
+            &[4, 5],
+        ]
+        .concat();
+        assert!(
+            recs == want && tabs_at.is_empty(),
+            "histogram {i}: expanded {recs:x?}, want {want:x?}"
+        );
+    }
 }

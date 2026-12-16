@@ -20,6 +20,8 @@
 
 pub use crate::block::MAX_BLOCK_SIZE;
 
+use super::Error;
+
 /// Minimum block size accepted by [`crate::stream::WriterBuilder::block_size`].
 pub const MIN_BLOCK_SIZE: usize = 4 << 10;
 
@@ -51,7 +53,17 @@ pub(crate) const CHUNK_TYPE_MINLZ_COMPRESSED_DATA: u8 = 0x02;
 pub(crate) const CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC: u8 = 0x03;
 pub(crate) const CHUNK_TYPE_MINLZ_SIMD: u8 = 0x10;
 pub(crate) const CHUNK_TYPE_EOF: u8 = 0x20;
+/// A dictionary, embedded (`SPEC_DICT.md` 3.2).
+pub(crate) const CHUNK_TYPE_DICT: u8 = 0x21;
+/// The ID of a dictionary that the application gives (`SPEC_DICT.md` 3.2).
+pub(crate) const CHUNK_TYPE_DICT_ID: u8 = 0x22;
 pub(crate) const MAX_NON_SKIPPABLE_CHUNK: u8 = 0x3f;
+/// The search info chunk of search tables, which a sidecar has after its identifier (`SPEC_DICT.md` 3.5).
+pub(crate) const CHUNK_TYPE_SEARCH_INFO: u8 = 0x44;
+/// A remote block reference, with which a sidecar references the dictionary chunk (`SPEC_DICT.md` 3.5).
+pub(crate) const CHUNK_TYPE_REMOTE_BLOCK_REF: u8 = 0x47;
+/// The size of the data of a 0x22 chunk.
+pub(crate) const DICT_ID_SIZE: usize = 8;
 
 pub(crate) const CHECKSUM_SIZE: usize = 4;
 pub(crate) const CHUNK_HEADER_SIZE: usize = 4;
@@ -61,8 +73,12 @@ pub(crate) const SIMD_HASH_SIZE: usize = 8;
 
 /// The stream identifier flag of streams with SIMD chunks.
 pub(crate) const STREAM_FLAG_SIMD: u8 = 1 << 6;
-/// Reserved for a later version: this one can't read streams that set it.
-pub(crate) const STREAM_FLAG_RESERVED: u8 = 1 << 7;
+/// Announces an extension byte, in the stream info byte and in extension bytes (`SPEC.md` 4.1.2).
+pub(crate) const STREAM_FLAG_EXT: u8 = 1 << 7;
+/// The flag of the first extension byte of streams with a dictionary (`SPEC_DICT.md` 3.1).
+pub(crate) const STREAM_FLAG_DICT: u8 = 1 << 0;
+/// The longest stream identifier body the readers read. Only later versions can have longer ones.
+pub(crate) const MAX_STREAM_ID_LEN: usize = 16;
 
 pub(crate) const MAGIC_BODY: &[u8] = b"MinLz";
 /// Magic body + 1-byte block-size indicator.
@@ -96,6 +112,48 @@ pub(crate) fn block_size_from_indicator(indicator: u8) -> Option<usize> {
     Some(1usize << n)
 }
 
+/// A MinLZ stream identifier (`SPEC.md` 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamId {
+    pub(crate) max_block: usize,
+    pub(crate) simd: bool,
+    /// A dictionary chunk follows the identifier (`SPEC_DICT.md` 3.1).
+    pub(crate) dict: bool,
+}
+
+/// Parses `b`, the body of a MinLZ stream identifier: its magic, stream info byte and extension
+/// bytes. Flags it doesn't know are unsupported, and extension bytes that don't match the length
+/// are corrupt (Go `parseStreamID`).
+pub(crate) fn parse_stream_id(b: &[u8]) -> Result<StreamId, Error> {
+    let (info, ext) = (b[MAGIC_BODY.len()], &b[MAGIC_BODY_LEN..]);
+    let mut id = StreamId {
+        max_block: 0,
+        simd: info & STREAM_FLAG_SIMD != 0,
+        dict: false,
+    };
+    let mut n = 0;
+    let mut more = info & STREAM_FLAG_EXT != 0;
+    while more {
+        let &e = ext.get(n).ok_or(Error::Corrupt)?;
+        let flags = e & !STREAM_FLAG_EXT;
+        // Only the first extension byte has a flag yet.
+        if flags & !STREAM_FLAG_DICT != 0 || n > 0 && flags != 0 {
+            return Err(Error::Unsupported);
+        }
+        more = e & STREAM_FLAG_EXT != 0;
+        if !more && flags == 0 {
+            return Err(Error::Corrupt);
+        }
+        id.dict |= flags != 0;
+        n += 1;
+    }
+    if n != ext.len() {
+        return Err(Error::Corrupt);
+    }
+    id.max_block = block_size_from_indicator(info).ok_or(Error::Corrupt)?;
+    Ok(id)
+}
+
 /// Build the 10-byte stream-identifier chunk for `block_size`. `simd` sets the flag of streams
 /// with SIMD chunks.
 pub(crate) fn make_stream_header(block_size: usize, simd: bool) -> [u8; STREAM_HEADER_LEN] {
@@ -113,6 +171,21 @@ pub(crate) fn make_stream_header(block_size: usize, simd: bool) -> [u8; STREAM_H
         MAGIC_BODY[4],
         block_size_indicator(block_size) | if simd { STREAM_FLAG_SIMD } else { 0 },
     ]
+}
+
+/// Build the stream-identifier chunk of a stream with a dictionary: that of
+/// [`make_stream_header`] with an extension byte that holds the dictionary flag
+/// (`SPEC_DICT.md` 3.1).
+pub(crate) fn make_dict_stream_header(
+    block_size: usize,
+    simd: bool,
+) -> [u8; STREAM_HEADER_LEN + 1] {
+    let mut h = [0; STREAM_HEADER_LEN + 1];
+    h[..STREAM_HEADER_LEN].copy_from_slice(&make_stream_header(block_size, simd));
+    h[1] += 1;
+    h[STREAM_HEADER_LEN - 1] |= STREAM_FLAG_EXT;
+    h[STREAM_HEADER_LEN] = STREAM_FLAG_DICT;
+    h
 }
 
 /// Decode a 3-byte little-endian chunk length.
@@ -190,6 +263,11 @@ mod tests {
             &[0xff, 0x06, 0x00, 0x00, b'M', b'i', b'n', b'L', b'z', 0x0b]
         );
         assert_eq!(make_stream_header(DEFAULT_BLOCK_SIZE, true)[9], 0x4b);
+        // makeHeader(64<<10, true, true): the length 7, bit 7 of the info byte, then the extension byte.
+        let h = make_dict_stream_header(64 << 10, true);
+        assert_eq!(&h, b"\xff\x07\x00\x00MinLz\xc6\x01");
+        let id = parse_stream_id(&h[CHUNK_HEADER_SIZE..]).unwrap();
+        assert!(id.dict && id.simd && id.max_block == 64 << 10);
     }
 
     #[test]

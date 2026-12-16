@@ -577,6 +577,38 @@ fn best_tables_clean() {
     }
 }
 
+/// The Smallest tables also go back clean after blocks with a dictionary whose content setups C
+/// and A put into them: `put_tables` clears the slots of the content and the block, or all of them
+/// past `REHASH_MAX` bytes.
+#[test]
+#[cfg_attr(miri, ignore = "10 MiB tables")]
+fn best_tables_clean_dict() {
+    use super::encode_l3::REHASH_MAX as R;
+    use super::table_pool::{self, U64_18, U64_20};
+    use crate::dict::encode::{Setup, force_setup};
+    let Some(text) = twain_expanded(1 << 20) else {
+        eprintln!("skip: testdata Mark.Twain-Tom.Sawyer.txt not found");
+        return;
+    };
+    let cs = 100 << 10;
+    let d = crate::Dict::from_content(&text[..cs], Some(1000)).unwrap();
+    for setup in [Setup::C, Setup::A] {
+        let _g = force_setup(Some(setup));
+        for n in [100, 64 << 10, R - cs, R - cs + 1] {
+            d.encode(&mut Vec::new(), &text[cs..][..n], Level::Smallest, None)
+                .unwrap();
+            let l = U64_20.take().expect("the encoder returns the long table");
+            let s = U64_18.take().expect("the encoder returns the short table");
+            assert!(
+                l.iter().chain(s.iter()).all(|&v| v == 0),
+                "{setup:?}, size {n}: tables not clean"
+            );
+            table_pool::put(&U64_20, l);
+            table_pool::put(&U64_18, s);
+        }
+    }
+}
+
 /// Ports `TestEncodeBetterLTableClean` (minio/minlz#119): Balanced returns the long table of
 /// blocks up to 64 KiB clean, as in [`best_tables_clean`]. A slot left behind could point past
 /// the end of the next block.
@@ -1718,7 +1750,7 @@ fn encode_chunk_body_reuses_dirty_buffer() {
                 blk.extend_from_slice(&fresh[7..7 + n]);
                 decode(&mut dec, &blk).unwrap();
             } else {
-                append_decoded_chunk_body(&mut dec, &fresh[7..7 + n]).unwrap();
+                decode_chunk_body_into(&mut dec, 0, &fresh[7..7 + n]).unwrap();
             }
             assert!(dec == *src, "{level:?} input {i}: round trip");
         }
@@ -2073,3 +2105,225 @@ fn ultra_offsets() {
         }
     }
 }
+
+/// Inputs of [`classic_output_unchanged`]: text records from a few words, or the same with runs
+/// of noise, and long repeats at offsets past 64 KiB.
+fn unchanged_input(kind: u8, n: usize) -> Vec<u8> {
+    const WORDS: [&str; 12] = [
+        "alpha", "beta", "gamma", "delta", "zeta", "theta", "kappa", "omega", "user", "tags",
+        "score", "id",
+    ];
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64 ^ kind as u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut b = Vec::with_capacity(n + 64);
+    while b.len() < n {
+        let r = next();
+        if kind == 1 && r % 7 == 0 {
+            b.extend((0..r % 300).map(|_| next() as u8));
+        } else if kind == 1 && r % 11 == 0 && b.len() > 100 << 10 {
+            let from = b.len() - (70 << 10) - ((r >> 40) % 1000) as usize;
+            b.extend_from_within(from..from + 200 + ((r >> 20) % 400) as usize);
+        } else {
+            let w = |i: u64| WORDS[(i % WORDS.len() as u64) as usize];
+            b.extend_from_slice(
+                format!(
+                    "{{\"id\":{},\"user\":\"{}_{}\",\"tags\":[\"{}\"],\"score\":{}}}\n",
+                    r % 1_000_000,
+                    w(r >> 20),
+                    w(r >> 24),
+                    w(r >> 28),
+                    r >> 40 & 1023
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    b.truncate(n);
+    b
+}
+
+/// The classic levels encode without a dictionary as before the encoders took the content of
+/// a dictionary: the XXH3 of each block, recorded from the encoders before that change.
+#[test]
+#[cfg_attr(miri, ignore = "large inputs")]
+fn classic_output_unchanged() {
+    let sizes = [
+        16, 20, 33, 100, 300, 1000, 2048, 2049, 4096, 30000, 65536, 65537, 200_000, 700_000,
+    ];
+    let mut got = String::new();
+    for kind in [0, 1] {
+        for n in sizes {
+            let src = unchanged_input(kind, n);
+            for level in [
+                Level::SuperFast,
+                Level::Fastest,
+                Level::Balanced,
+                Level::Smallest,
+                Level::Ultra,
+            ] {
+                if level == Level::Ultra && n > 200_000 {
+                    continue;
+                }
+                let mut enc = Vec::new();
+                encode(&mut enc, &src, level).unwrap();
+                got += &format!(
+                    "{kind} {n} {} {} {:016x}\n",
+                    level as i32,
+                    enc.len(),
+                    crate::xxh3::hash(&enc)
+                );
+            }
+        }
+    }
+    assert!(
+        got == CLASSIC_UNCHANGED,
+        "blocks differ from those recorded; now:\n{got}"
+    );
+}
+
+/// Kind, size, level, block size and XXH3 of the blocks of [`classic_output_unchanged`].
+const CLASSIC_UNCHANGED: &str = "\
+0 16 -1 18 1238ed65d1a52283
+0 16 1 18 1238ed65d1a52283
+0 16 2 18 1238ed65d1a52283
+0 16 3 18 1238ed65d1a52283
+0 16 8 18 1238ed65d1a52283
+0 20 -1 22 c334c8c1486c9f5f
+0 20 1 22 c334c8c1486c9f5f
+0 20 2 22 c334c8c1486c9f5f
+0 20 3 22 c334c8c1486c9f5f
+0 20 8 22 c334c8c1486c9f5f
+0 33 -1 35 e8629b615b96dd1b
+0 33 1 35 e8629b615b96dd1b
+0 33 2 35 e8629b615b96dd1b
+0 33 3 35 e8629b615b96dd1b
+0 33 8 35 e8629b615b96dd1b
+0 100 -1 102 ab8c0eaba3e3b27e
+0 100 1 90 44a72c325eb4f355
+0 100 2 83 92ed7c6ab2c766bc
+0 100 3 92 8c6deb47da2924ab
+0 100 8 85 2e67d9109d7953cb
+0 300 -1 212 6dfdb3eac70fbbe0
+0 300 1 183 bc5ce63c5678119f
+0 300 2 169 b00b51192be27cac
+0 300 3 173 d3e3cbb14c312e49
+0 300 8 169 e272eb8d7aa0e408
+0 1000 -1 489 057dbe023d747528
+0 1000 1 431 335bc68ee5be87a0
+0 1000 2 400 8c2f14f703b3bb80
+0 1000 3 383 18fc66b85ba53261
+0 1000 8 379 72d03313bf0f5487
+0 2048 -1 861 8d43e2be197db665
+0 2048 1 794 dcda2f7ef649186f
+0 2048 2 741 9a9e1673965286a0
+0 2048 3 684 777d7b2d1c6a339e
+0 2048 8 659 c51b232470f816e8
+0 2049 -1 860 32d6b1f37499a15c
+0 2049 1 787 b7505891f71e9ff1
+0 2049 2 742 f9d316f34135c8e5
+0 2049 3 685 7bfd5a03e16a8afd
+0 2049 8 659 5254948cb9779376
+0 4096 -1 1517 18ce513f7f498eff
+0 4096 1 1440 875ec95224d0fad7
+0 4096 2 1355 ec2278d67725692b
+0 4096 3 1209 9dad37fe09528952
+0 4096 8 1168 698ce59dd20b0e6d
+0 30000 -1 9084 b9b40d8d30871ccc
+0 30000 1 9420 39fb06087938bf3a
+0 30000 2 8747 29c1d5e31bd8947b
+0 30000 3 7542 9f7620b4884c4430
+0 30000 8 6904 14fba792ee0fbfa9
+0 65536 -1 18796 7ed009a21d4f5d36
+0 65536 1 19928 13e003ef1192b88a
+0 65536 2 18228 d8679ad9c500128a
+0 65536 3 15623 4775eed9df8917e6
+0 65536 8 13823 a0654625205750bc
+0 65537 -1 18418 b10dd25e446d4348
+0 65537 1 18993 c8711480cae3d84f
+0 65537 2 16582 135d19c61c5cff8d
+0 65537 3 15624 536811f76ed88890
+0 65537 8 13823 473cf39cd478dcaa
+0 200000 -1 53188 f0d1ed9a2d446c6b
+0 200000 1 55231 9066e1c6d5884658
+0 200000 2 48471 aaf3d6b1ed4228c6
+0 200000 3 45178 3a2609452664305f
+0 200000 8 38312 b5450f9b3728c7ab
+0 700000 -1 181286 25de37e7587e50ca
+0 700000 1 187412 8ba01eaff7245f44
+0 700000 2 165246 4d59011d3c33a9a7
+0 700000 3 153496 8dd5473f0d2c59de
+1 16 -1 18 1474781a9af2243a
+1 16 1 18 1474781a9af2243a
+1 16 2 18 1474781a9af2243a
+1 16 3 18 1474781a9af2243a
+1 16 8 18 1474781a9af2243a
+1 20 -1 22 40a91ed52b8b335a
+1 20 1 22 40a91ed52b8b335a
+1 20 2 22 40a91ed52b8b335a
+1 20 3 22 40a91ed52b8b335a
+1 20 8 22 40a91ed52b8b335a
+1 33 -1 35 c3ae0fa71a5dfdc1
+1 33 1 35 c3ae0fa71a5dfdc1
+1 33 2 35 c3ae0fa71a5dfdc1
+1 33 3 35 c3ae0fa71a5dfdc1
+1 33 8 35 c3ae0fa71a5dfdc1
+1 100 -1 102 75cb7c38ff9131e1
+1 100 1 102 75cb7c38ff9131e1
+1 100 2 102 75cb7c38ff9131e1
+1 100 3 102 75cb7c38ff9131e1
+1 100 8 102 75cb7c38ff9131e1
+1 300 -1 302 53803dd21d3da3e4
+1 300 1 302 53803dd21d3da3e4
+1 300 2 276 c90c9832d5a6d40b
+1 300 3 276 9d6e20259641dd91
+1 300 8 277 03680cc2a9c1f21f
+1 1000 -1 681 7e5e846573e1dfef
+1 1000 1 600 4db03053c4909094
+1 1000 2 535 950b8d362392c881
+1 1000 3 518 dcf365a8ef0853c1
+1 1000 8 516 3a2a1010976e8c67
+1 2048 -1 1333 32a8b4c33ee8ecf9
+1 2048 1 1197 1d08080be272cbfe
+1 2048 2 1113 b112d627864a53d1
+1 2048 3 1057 41a2f2d45bd1d34e
+1 2048 8 1045 f8d337ec1b1d1f58
+1 2049 -1 1334 529371c3bf6c500e
+1 2049 1 1193 2fe60353223ac786
+1 2049 2 1114 4ddacf85be3cbc50
+1 2049 3 1058 21dd6ab385f85b4a
+1 2049 8 1046 3639beba82538881
+1 4096 -1 2755 01b9ec4c7780dbce
+1 4096 1 2569 6c942e47803c6416
+1 4096 2 2434 bf9f246ad85b0628
+1 4096 3 2341 74b041eb56cad5d6
+1 4096 8 2311 65c576b38b60fe2b
+1 30000 -1 17171 e41275ae8f6f7e02
+1 30000 1 16602 5efd232c6c40a675
+1 30000 2 15860 1b7d64bca4960a54
+1 30000 3 15068 5c60ff07408637c4
+1 30000 8 14667 5c4d094ae61fd1f5
+1 65536 -1 35015 efa1b85ef9b7ea27
+1 65536 1 34355 b0977045f8273504
+1 65536 2 32688 0ceb5198353eb2fd
+1 65536 3 30608 f7aa56159149a063
+1 65536 8 29451 ba638481aa45b47c
+1 65537 -1 34048 e4e0f304cbe1c4b7
+1 65537 1 33510 1c83757ec6459cba
+1 65537 2 31413 70944b0225721e20
+1 65537 3 30609 b2c290169e6810fd
+1 65537 8 29452 9aa63daccb02f8e1
+1 200000 -1 89004 1dd065f74adeb53e
+1 200000 1 86362 25096682c4be86dd
+1 200000 2 80819 2e491929b552ecf8
+1 200000 3 78077 77c5b6e7dd747150
+1 200000 8 74527 0bd7d6a508e095d9
+1 700000 -1 289455 84a18a6ad851e320
+1 700000 1 276676 f3f59e683e2014d3
+1 700000 2 258113 6c9b5251d94453d2
+1 700000 3 248350 0ba19b72031d59ee
+";

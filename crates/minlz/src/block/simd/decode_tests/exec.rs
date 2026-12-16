@@ -348,6 +348,72 @@ fn simd_exec_random() {
     }
 }
 
+/// The vector loops stay inside the raw bits on chunks with offset symbols that the stats reject:
+/// 0, and 176 and above, to which the AVX-512 expansion gives 21 to 30 raw bits each. raw ends at
+/// a guard page where memory rule 3 puts its end for the bits `OFF_TAB` counts, none for them.
+#[test]
+#[cfg_attr(miri, ignore = "guard pages")]
+fn simd_exec_invalid_offsets() {
+    let mut rng = Rng(21);
+    let mut g = Buffer::new(1 << 16).unwrap();
+    let mut lits = vec![0; 300 * (MAX_LEN + 1) + PAD];
+    rng.read(&mut lits);
+    for tier in Tier::tiers() {
+        for i in 0..2000 {
+            let (delta, flat) = (i & 1 != 0, i & 2 != 0);
+            let n = 1 + rng.intn(200);
+            // Literals and a new offset in every operation, and no escapes.
+            let tok: Vec<u8> = (0..n + 7)
+                .map(|_| (2 | rng.intn(MAX_LEN + 1) << 2) as u8)
+                .collect();
+            let ll: Vec<u8> = (0..n + 8).map(|_| 1 + rng.intn(MAX_LEN) as u8).collect();
+            let offc: Vec<u8> = (0..n + 8)
+                .map(|_| match rng.intn(4) {
+                    0 => 1 + rng.intn(175),
+                    1 => 0,
+                    _ => 176 + rng.intn(80),
+                } as u8)
+                .collect();
+            let bits = offc[..n]
+                .iter()
+                .map(|&s| (OFF_TAB[usize::from(s)] >> 24) as usize)
+                .sum();
+            let raw = g.slice(bits / 8 + 8, true);
+            rng.read(raw);
+            let c = Chunk {
+                tok: &tok,
+                ll: &ll,
+                offc: &offc,
+                esc: &[],
+                raw,
+                n_tok: n,
+                n_ll: n,
+                n_off: n,
+                n_esc: 0,
+                bits,
+                delta,
+                flat,
+            };
+            let d0 = MAX_LEN + rng.intn(100);
+            let mut dst = vec![0; d0 + n * 2 * (MAX_LEN + 1) + SLACK];
+            let mut st = [d0, 0, 1, 0];
+            // SAFETY: the tier comes from Tier::tiers; the counts are what the tokens read as the
+            // stats count them, raw holds them, and dst and lits have room past the operations.
+            unsafe {
+                if flat {
+                    tier.exec_flat(&mut dst, &lits, &c, 0, n, [0; 4], &mut st);
+                } else {
+                    tier.exec(&mut dst, &lits, &c, n, &mut st);
+                }
+            }
+            assert!(
+                st[0] <= dst.len() - SLACK,
+                "{tier:?} case {i}: state {st:?}"
+            );
+        }
+    }
+}
+
 /// Chunk::run's split hands Tier::exec counts above what the first k tokens read; the loops
 /// only need them to be at least that.
 #[test]

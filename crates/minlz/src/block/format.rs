@@ -56,7 +56,7 @@ pub(super) const INPUT_MARGIN: usize = 8;
 
 /// Minimum input size that the L1/L2 encoders will compress; smaller inputs
 /// are emitted uncompressed (Go `minNonLiteralBlockSize`).
-pub(super) const MIN_NON_LITERAL_BLOCK_SIZE: usize = 16;
+pub(crate) const MIN_NON_LITERAL_BLOCK_SIZE: usize = 16;
 
 /// Returns the maximum encoded length for a `src` of length `n`, or `None`
 /// if `n` exceeds [`MAX_BLOCK_SIZE`].
@@ -77,7 +77,7 @@ pub fn max_encoded_len(n: usize) -> Option<usize> {
 }
 
 /// Append the unsigned LEB128 (Go-style `binary.PutUvarint`) of `v` to `dst`.
-pub(super) fn put_uvarint(dst: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_uvarint(dst: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         dst.push((v as u8) | 0x80);
         v >>= 7;
@@ -86,7 +86,7 @@ pub(super) fn put_uvarint(dst: &mut Vec<u8>, mut v: u64) {
 }
 
 /// Write the unsigned LEB128 of `v` to the start of `dst`; returns its size.
-pub(super) fn put_uvarint_at(dst: &mut [u8], mut v: u64) -> usize {
+pub(crate) fn put_uvarint_at(dst: &mut [u8], mut v: u64) -> usize {
     let mut i = 0;
     while v >= 0x80 {
         dst[i] = (v as u8) | 0x80;
@@ -102,7 +102,7 @@ pub(super) fn put_uvarint_at(dst: &mut [u8], mut v: u64) -> usize {
 /// Returns `Some((value, bytes_read))` on success, `None` if the buffer is
 /// too short or the value overflows 64 bits.  Matches Go's `binary.Uvarint`
 /// rejection set: `n <= 0` becomes `None`.
-pub(super) fn get_uvarint(src: &[u8]) -> Option<(u64, usize)> {
+pub(crate) fn get_uvarint(src: &[u8]) -> Option<(u64, usize)> {
     const MAX_VARINT_LEN_64: usize = 10;
     let mut x: u64 = 0;
     let mut s: u32 = 0;

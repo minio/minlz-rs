@@ -35,6 +35,48 @@ pub fn is_simd(b: &[u8]) -> bool {
     false
 }
 
+/// Go's `binary.Uvarint`: the value and its size, or `None` if `b` holds no varint of 64 bits.
+pub fn uvarint(b: &[u8]) -> Option<(u64, usize)> {
+    let mut v = 0u64;
+    for (i, &c) in b.iter().take(10).enumerate() {
+        if c < 0x80 {
+            return (i < 9 || c <= 1).then_some((v | u64::from(c) << (7 * i), i + 1));
+        }
+        v |= u64::from(c & 0x7f) << (7 * i);
+    }
+    None
+}
+
+/// Returns the dictionary `b` without its comment section and flag, if it has a comment section
+/// that fits in it.
+pub fn without_comment(b: &[u8]) -> Option<Vec<u8>> {
+    let (&flags, rest) = b.get(8..)?.split_first()?;
+    let (v, n) = uvarint(rest).filter(|_| flags & 8 != 0)?;
+    let after = rest.get(n..)?.get(usize::try_from(v).ok()?..)?;
+    Some([&b[..8], &[flags & !8], after].concat())
+}
+
+/// Sets the ID of the dictionary `b` to the hash of its bytes after the ID, without the comment
+/// section if it has one (Go's `testDictID`, `SPEC_DICT.md` 1.1), so that mutants pass the ID
+/// check. The parsers are tested on wrong IDs in the crate.
+pub fn fix_id(b: &[u8]) -> Vec<u8> {
+    let mut b = b.to_vec();
+    if b.len() >= 8 {
+        let id = minlz::xxh3::hash(&without_comment(&b).as_deref().unwrap_or(&b)[8..]);
+        b[..8].copy_from_slice(&id.to_le_bytes());
+    }
+    b
+}
+
+/// Returns the type and the decoded size in the header of `b`, a block that starts with its
+/// indicator byte, if it is a block that uses a dictionary: of type 2 or more, which the
+/// dictionary decoders handle.
+pub fn dict_block(b: &[u8]) -> Option<(u8, usize)> {
+    let (v, _) = uvarint(b.strip_prefix(&[0])?)?;
+    (v >> 24 >= 2 && v <= u64::from(u32::MAX))
+        .then_some(((v >> 24) as u8, (v & 0xff_ffff) as usize))
+}
+
 /// Fills `dst` with `fill` to its capacity, so output must not depend on what dst held, as Go's
 /// fuzzers fill dst before decoding. `decode` decodes SIMD blocks over the fill, and classic
 /// blocks into the memory under it; `encode` zeroes its output first.

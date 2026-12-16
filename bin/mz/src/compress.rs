@@ -20,9 +20,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use minlz::stream::{MAX_BLOCK_SIZE, MtWriterBuilder, Reader, WriterBuilder};
+use minlz::Dict;
+use minlz::stream::{MAX_BLOCK_SIZE, MtWriterBuilder, ReaderBuilder, WriterBuilder};
 
 use crate::args::Options;
+use crate::dict;
 use crate::io_util::{
     CountingReader, CountingWriter, check_not_input, mb_per_sec, open_input, open_output,
     open_output_send, resolve_threads, sync_output,
@@ -44,26 +46,59 @@ pub fn run(opts: Options, input: Option<PathBuf>) -> io::Result<()> {
         return crate::bench::run_compress(&opts, &input);
     }
 
+    let dict = opts
+        .dict
+        .first()
+        .map(|f| dict::load(Path::new(f)))
+        .transpose()?;
+    if let Some(d) = &dict {
+        check_dict(&input, &opts, d)?;
+    }
     if opts.block {
-        compress_block(&input, &opts)
+        compress_block(&input, &opts, dict.as_ref())
     } else {
-        compress_stream(&input, &opts)
+        compress_stream(&input, &opts, dict.as_ref())
     }
 }
 
-fn compress_stream(input: &Path, opts: &Options) -> io::Result<()> {
+/// Refuses, before an output is opened, a block size that leaves no room after the content, and
+/// `--rm` of the dictionary file when decoding the output needs it (Go `mainCompress`).
+fn check_dict(input: &Path, opts: &Options, d: &Dict) -> io::Result<()> {
+    let bs = opts.block_size.unwrap_or(CLI_DEFAULT_BLOCK_SIZE);
+    if !opts.block && bs <= d.content_size() {
+        return Err(io::Error::other(format!(
+            "block size {bs} too small for a dictionary content of {} bytes",
+            d.content_size()
+        )));
+    }
+    // Only regular files are compared: opening a FIFO blocks.
+    if opts.remove
+        && (opts.dict_id || opts.block)
+        && input != Path::new("-")
+        && input.is_file()
+        && same_file::is_same_file(input, &opts.dict[0]).unwrap_or(false)
+    {
+        return Err(io::Error::other(format!(
+            "--rm would remove {}, which decompressing the output needs",
+            input.display()
+        )));
+    }
+    Ok(())
+}
+
+fn compress_stream(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::Result<()> {
     let threads = resolve_threads(opts.threads).get();
     if threads <= 1 {
-        compress_stream_st(input, opts)
+        compress_stream_st(input, opts, dict)
     } else {
-        compress_stream_mt(input, opts, threads)
+        compress_stream_mt(input, opts, threads, dict)
     }
 }
 
-fn compress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
+fn compress_stream_st(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::Result<()> {
     let (mut src, _src_size) = open_input(input)?;
     let dst_path = dest_path(input, opts, EXT_STREAM)?;
-    let (dst, verifier) = verify_to(open_output(&dst_path)?, opts.verify)?;
+    let (dst, verifier) = verify_to(open_output(&dst_path)?, opts.verify, dict)?;
 
     let mut counted_src = CountingReader::new(&mut src);
     let mut counted_dst = CountingWriter::new(dst);
@@ -81,6 +116,13 @@ fn compress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
         builder = builder.append_index();
     } else {
         builder = builder.generate_index(false);
+    }
+    if let Some(d) = dict {
+        builder = if opts.dict_id {
+            builder.dict_by_id(d.clone())
+        } else {
+            builder.dict(d.clone())
+        };
     }
 
     if !opts.quiet {
@@ -106,10 +148,15 @@ fn compress_stream_st(input: &Path, opts: &Options) -> io::Result<()> {
     Ok(())
 }
 
-fn compress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Result<()> {
+fn compress_stream_mt(
+    input: &Path,
+    opts: &Options,
+    threads: usize,
+    dict: Option<&Dict>,
+) -> io::Result<()> {
     let (mut src, _src_size) = open_input(input)?;
     let dst_path = dest_path(input, opts, EXT_STREAM)?;
-    let (dst, verifier) = verify_to(open_output_send(&dst_path)?, opts.verify)?;
+    let (dst, verifier) = verify_to(open_output_send(&dst_path)?, opts.verify, dict)?;
 
     let mut builder = MtWriterBuilder::new();
     builder = match opts.level {
@@ -126,6 +173,13 @@ fn compress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Resul
         builder = builder.append_index();
     } else {
         builder = builder.generate_index(false);
+    }
+    if let Some(d) = dict {
+        builder = if opts.dict_id {
+            builder.dict_by_id(d.clone())
+        } else {
+            builder.dict(d.clone())
+        };
     }
 
     if !opts.quiet {
@@ -152,7 +206,7 @@ fn compress_stream_mt(input: &Path, opts: &Options, threads: usize) -> io::Resul
     Ok(())
 }
 
-fn compress_block(input: &Path, opts: &Options) -> io::Result<()> {
+fn compress_block(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::Result<()> {
     let (src, src_size) = open_input(input)?;
     if let Some(sz) = src_size
         && sz > MAX_BLOCK_SIZE as u64
@@ -165,6 +219,16 @@ fn compress_block(input: &Path, opts: &Options) -> io::Result<()> {
     if buf.len() > MAX_BLOCK_SIZE {
         return Err(io::Error::other("maximum block size of 8 MiB exceeded"));
     }
+    // Stored blocks don't use the dictionary.
+    if let Some(d) = dict
+        && opts.level.is_some()
+        && buf.len() + d.content_size() > MAX_BLOCK_SIZE
+    {
+        return Err(io::Error::other(format!(
+            "maximum block size of 8 MiB minus the {} bytes of dictionary content exceeded",
+            d.content_size()
+        )));
+    }
     let dst_path = dest_path(input, opts, EXT_BLOCK)?;
     let mut dst = open_output(&dst_path)?;
     if !opts.quiet {
@@ -173,11 +237,14 @@ fn compress_block(input: &Path, opts: &Options) -> io::Result<()> {
     let start = Instant::now();
     // `encode` sizes `enc` with room past `max_encoded_len`, so pre-sizing to it reallocates.
     let mut enc = Vec::new();
-    match opts.level {
-        Some(level) => minlz::encode(&mut enc, &buf, level).map_err(io::Error::other)?,
+    match (opts.level, dict) {
+        (Some(level), Some(d)) => d
+            .encode(&mut enc, &buf, level, None)
+            .map_err(io::Error::other)?,
+        (Some(level), None) => minlz::encode(&mut enc, &buf, level).map_err(io::Error::other)?,
         // Go's encodeUncompressed; `Level` has no uncompressed variant.
-        None if buf.is_empty() => enc.push(0),
-        None => {
+        (None, _) if buf.is_empty() => enc.push(0),
+        (None, _) => {
             enc.extend_from_slice(&[0, 0]);
             enc.extend_from_slice(&buf);
         }
@@ -188,7 +255,11 @@ fn compress_block(input: &Path, opts: &Options) -> io::Result<()> {
     print_compress_summary(opts, buf.len() as u64, enc.len() as u64, elapsed);
     if opts.verify {
         let mut dec = Vec::with_capacity(buf.len());
-        minlz::decode(&mut dec, &enc).map_err(io::Error::other)?;
+        match dict {
+            Some(d) => d.decode(&mut dec, &enc),
+            None => minlz::decode(&mut dec, &enc),
+        }
+        .map_err(io::Error::other)?;
         if dec != buf {
             return Err(io::Error::other("verify: decoded content mismatch"));
         }
@@ -208,17 +279,26 @@ fn compress_block(input: &Path, opts: &Options) -> io::Result<()> {
 
 type Verifier = Option<JoinHandle<io::Result<u64>>>;
 
-/// Go's `verifyTo`: decodes the output on another thread while it is written. Every chunk
-/// carries a checksum of its input, so a clean decode verifies it.
-fn verify_to<W: Write>(out: W, verify: bool) -> io::Result<(Tee<W>, Verifier)> {
+/// Go's `verifyTo`: decodes the output on another thread while it is written, with `dict`, which
+/// streams may only name. Every chunk carries a checksum of its input, so a clean decode verifies
+/// it.
+fn verify_to<W: Write>(
+    out: W,
+    verify: bool,
+    dict: Option<&Dict>,
+) -> io::Result<(Tee<W>, Verifier)> {
     if !verify {
         return Ok((Tee { out, pipe: None }, None));
     }
     let (mut r, w) = io::pipe()?;
     let failed = Arc::new(OnceLock::new());
     let f = failed.clone();
+    let dict = dict.cloned();
     let h = thread::spawn(move || {
-        let res = io::copy(&mut Reader::new(&mut r), &mut io::sink());
+        let res = ReaderBuilder::new()
+            .dicts(dict)
+            .build(&mut r)
+            .and_then(|mut rd| io::copy(&mut rd, &mut io::sink()));
         if let Err(e) = &res {
             let _ = f.set(e.to_string());
         }
@@ -305,7 +385,7 @@ mod tests {
 
     #[test]
     fn verify_error_stops_writes() {
-        let (mut tee, verifier) = verify_to(io::sink(), true).unwrap();
+        let (mut tee, verifier) = verify_to(io::sink(), true, None).unwrap();
         // Not a MinLZ stream, so the decoder fails on the first chunk.
         let junk = [0u8; 64 << 10];
         let err = (0..1024)
