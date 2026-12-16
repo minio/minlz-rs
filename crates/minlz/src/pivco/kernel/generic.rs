@@ -31,6 +31,7 @@ pub(super) fn gather_generic(ranks: &mut [u8], src: &[u8], s2r: &[u8; 256]) -> u
 // the in-place compaction safe and keeps it inside ranks[:n]; the dead right store lands
 // in right[nr:n].
 
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline(never))]
 pub(super) fn part_full_generic(
     ranks: &mut [u8],
     right: &mut [u8],
@@ -59,6 +60,7 @@ pub(super) fn part_full_generic(
     nr
 }
 
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline(never))]
 pub(super) fn part_right_generic(ranks: &[u8], right: &mut [u8], bm: &mut [u8], thr: u8) -> usize {
     let n = ranks.len();
     let (right, bm) = (&mut right[..n], &mut bm[..n.div_ceil(8)]);
@@ -77,6 +79,7 @@ pub(super) fn part_right_generic(ranks: &[u8], right: &mut [u8], bm: &mut [u8], 
     nr
 }
 
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline(never))]
 pub(super) fn part_none_generic(ranks: &[u8], bm: &mut [u8], thr: u8) -> usize {
     let bm = &mut bm[..ranks.len().div_ceil(8)];
     let mut nr = 0;
