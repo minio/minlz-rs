@@ -308,4 +308,9 @@ mod tests {
         // SIGSEGV, or SIGBUS (7 on Linux, 10 on macOS).
         matches!(s.signal(), Some(11 | 7 | 10))
     }
+
+    #[cfg(not(any(unix, windows)))]
+    fn faulted(_: std::process::ExitStatus) -> bool {
+        false
+    }
 }

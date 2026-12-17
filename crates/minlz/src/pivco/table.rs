@@ -74,6 +74,11 @@ impl Table {
     /// complete prefix code. A lone used symbol may have any length 1..=MAX_CODE_LEN.
     /// On error the table is invalid.
     pub fn set_lengths(&mut self, lens: &[u8; 256]) -> Result<(), Error> {
+        // Neighboring blocks often share a code-length table; the schedule is a pure function
+        // of `lens`, so a 256-byte compare skips rebuilding it.
+        if self.nsched != 0 && self.lens == *lens {
+            return Ok(());
+        }
         self.nsched = 0;
         // build reads lengths as 4 bits.
         let or = lens
@@ -132,43 +137,56 @@ impl Table {
         if !self.valid() {
             return None;
         }
+        assert!(h.len() <= 256, "pivco: histogram length exceeds 256");
         // Every record codes a range of ranks, so prefix sums of the rank counts give the
-        // symbol count of each node.
-        let mut cum = [0u64; 257];
+        // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
+        // halves the stack zeroing and uses 32-bit arithmetic on wasm32.
+        let nr = usize::from(self.nranks);
+        let mut cum = [0u32; 257];
         let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
         for (s, &f) in h.iter().enumerate() {
             if f != 0 {
                 if lens[s] == 0 {
                     return None;
                 }
-                cum[usize::from(s2r[s]) + 1] += f;
+                cum[usize::from(s2r[s]) + 1] += f as u32;
             }
         }
-        let c = &mut cum[..usize::from(self.nranks) + 1];
+        let c = &mut cum[..nr + 1];
         for r in 1..c.len() {
             c[r] += c[r - 1];
         }
-        Some(self.node_size(&cum, 0, 0, usize::from(self.nranks)))
+        Some(self.node_size(c, 0, 0, nr))
     }
 
     /// Returns the size of the regions the encoder walk writes for record rec, which codes
-    /// the ranks lo..hi-1.
-    fn node_size(&self, cum: &[u64; 257], rec: usize, lo: usize, hi: usize) -> usize {
-        let n = (cum[hi] - cum[lo]) as usize;
-        if n == 0 {
-            return 0;
-        }
-        let r = self.sched[rec];
-        let bm = (n + 7) >> 3;
-        match r.kind() {
-            KIND_FLAT => (n * usize::from(r.flat_depth()) + 7) >> 3,
-            KIND_BOTH => bm,
-            KIND_LEAF_LEFT => 2 + bm + self.node_size(cum, rec + 1, lo + 1, hi),
-            _ => {
-                let mid = usize::from(r.param) + 1;
-                2 + bm
-                    + self.node_size(cum, rec + 1, lo, mid)
-                    + self.node_size(cum, rec + usize::from(r.right), mid, hi)
+    /// the ranks lo..hi-1. Loops down `KIND_LEAF_LEFT` spines and right children.
+    fn node_size(&self, cum: &[u32], mut rec: usize, mut lo: usize, hi: usize) -> usize {
+        let mut total = 0usize;
+        loop {
+            let n = (cum[hi] - cum[lo]) as usize;
+            if n == 0 {
+                return total;
+            }
+            let r = self.sched[rec];
+            let bm = (n + 7) >> 3;
+            match r.kind() {
+                KIND_FLAT => return total + ((n * usize::from(r.flat_depth()) + 7) >> 3),
+                KIND_BOTH => return total + bm,
+                KIND_LEAF_LEFT => {
+                    total += 2 + bm;
+                    rec += 1;
+                    lo += 1;
+                }
+                _ => {
+                    let mid = usize::from(r.param) + 1;
+                    total += 2 + bm;
+                    if cum[mid] != cum[lo] {
+                        total += self.node_size(cum, rec + 1, lo, mid);
+                    }
+                    rec += usize::from(r.right);
+                    lo = mid;
+                }
             }
         }
     }
@@ -198,7 +216,7 @@ impl Table {
             h[7][usize::from(l[7 * q + i] & 15)] += 1;
         }
         // The symbols past the segments have length 0.
-        h[0][0] += (256 - 8 * q) as u8;
+        h[0][0] = h[0][0].wrapping_add((256 - 8 * q) as u8);
         let mut count = [0u16; MAX_CODE_LEN + 1];
         let mut base = [0u8; 16]; // first item of each length
         let (mut n, mut kraft) = (0usize, 0usize);
@@ -215,6 +233,23 @@ impl Table {
         }
         if n == 0 {
             return Err(ERR_NO_SYMBOLS);
+        }
+        if n == 1 {
+            let s = l[..8 * q].iter().position(|&v| v != 0).unwrap_or(0) as u8;
+            self.s2r = [0xFF; 256];
+            self.sched[0] = Rec {
+                op: KIND_BOTH,
+                param: 0,
+                right: 0,
+            };
+            self.r2s = [0; R2S_LEN];
+            self.r2s[..2].fill(s);
+            self.s2r[usize::from(s)] = 0;
+            (self.nranks, self.nsched) = (2, 1);
+            return Ok(());
+        }
+        if kraft != 1 << MAX_CODE_LEN {
+            return Err(ERR_KRAFT);
         }
         // Cursors into items: per length in ascending symbol order, unused symbols last.
         // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise. A
@@ -259,22 +294,6 @@ impl Table {
         }
 
         self.s2r = [0xFF; 256];
-        if n == 1 {
-            let s = items[0];
-            self.sched[0] = Rec {
-                op: KIND_BOTH,
-                param: 0,
-                right: 0,
-            };
-            self.r2s = [0; R2S_LEN];
-            self.r2s[..2].fill(s);
-            self.s2r[usize::from(s)] = 0;
-            (self.nranks, self.nsched) = (2, 1);
-            return Ok(());
-        }
-        if kraft != 1 << MAX_CODE_LEN {
-            return Err(ERR_KRAFT);
-        }
 
         // Each length splits into chunks by the set bits of its count, largest first,
         // taking that length's symbols in order. A count of at most 256 has at most 8 set bits.

@@ -278,6 +278,14 @@ fn table_rebuild() {
     }
 }
 
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "requires panic = unwind")]
+#[should_panic(expected = "histogram length exceeds 256")]
+fn block_size_oversized_hist_panics() {
+    let tb = must_table(&lens_from(&[(0, 1), (1, 1)]));
+    let _ = tb.block_size(&[0u64; 257]);
+}
+
 /// Go FuzzTable's seeds: 128 bytes of length nibbles, then a payload.
 pub(super) fn table_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();

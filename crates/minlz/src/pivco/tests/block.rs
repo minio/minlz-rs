@@ -14,6 +14,7 @@
 
 //! Port of Go's `block_test.go`.
 
+#[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::pivco::encode::HIST_DIRECT;
@@ -265,6 +266,7 @@ fn block_errors() {
             assert_eq!(got, Err(want), "decode {n} symbols");
         }
         // A dst of the wrong size is a programming error.
+        #[cfg(panic = "unwind")]
         for size in [1, 3] {
             let r = catch_unwind(AssertUnwindSafe(|| {
                 c.enc.encode(&mut vec![0; size], b"abc", &tb)
@@ -317,6 +319,7 @@ fn histogram() {
 /// Shares one Table between threads, each with its own coders.
 #[test]
 #[cfg_attr(miri, ignore)] // slow under Miri
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn concurrent_table() {
     let h = dist_of("english");
     let tb = must_table(&lens_of(&h));

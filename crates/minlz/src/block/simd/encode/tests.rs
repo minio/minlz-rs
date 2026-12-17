@@ -440,6 +440,7 @@ fn scratch_is_small() {
 /// can hand out a new encoder at any time.
 #[test]
 #[cfg_attr(miri, ignore)]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn simd_encode_reuse() {
     let mut rng = Rng(1);
     let inputs = [
