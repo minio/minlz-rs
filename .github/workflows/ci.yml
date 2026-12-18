@@ -116,7 +116,7 @@ jobs:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=. --dir=${{ github.workspace }}
         run: |
           cargo test -p minio-minlz --lib --release --target wasm32-wasip1 -- \
-            --test-threads=1 block:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
+            --test-threads=1 block:: guard:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
           cargo test -p minio-minlz --test simd_fixtures --features unstable-internals,reference \
             --release --target wasm32-wasip1 -- --test-threads=1
       - name: cargo test (wasm32-wasip1, +simd128)
@@ -125,7 +125,7 @@ jobs:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=. --dir=${{ github.workspace }}
         run: |
           cargo test -p minio-minlz --lib --release --target wasm32-wasip1 -- \
-            --test-threads=1 block:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
+            --test-threads=1 block:: guard:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
           cargo test -p minio-minlz --test simd_fixtures --features unstable-internals,reference \
             --release --target wasm32-wasip1 -- --test-threads=1
 
