@@ -129,7 +129,8 @@ thread_local! {
 /// The size, in sixteenths of the content size, from which a block of a dictionary whose content
 /// the scratch buffer doesn't hold loads it, or None if blocks always decode in place: for blocks
 /// of type 3; of type 5, which always decode in place; and of types 2 and 4 by
-/// [`in_place_class`](simd::in_place_class): with AVX-512, with AVX2 or NEON, with the Go loops.
+/// [`in_place_class`](simd::in_place_class): with AVX-512, with AVX2 or NEON, with the Go loops
+/// or wasm.
 ///
 /// From timing (`examples/dict_decode.rs`, Zen 5; NEON not timed, taken to be as AVX2): with the
 /// content there, blocks of 1 KiB to 1 MiB of type 3 decode 0-15% faster after it, the copy of

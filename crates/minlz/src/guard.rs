@@ -15,15 +15,20 @@
 //! Test memory between inaccessible pages, so accesses outside a buffer fault.
 //! Port of Go's `internal/guard`.
 
+/// Canary bytes placed before and after the body on platforms without page guards.
+const CANARY_LEN: usize = 128;
+const CANARY_BYTE: u8 = 0xA5;
+
 /// Memory between two inaccessible pages. Where page protection is unsupported (other
-/// platforms, Miri), the memory is a plain allocation and not guarded.
+/// platforms, Miri), the allocation is flanked by leading and trailing canary bytes checked
+/// on [`Drop`] to catch stray writes past either end.
 pub(crate) struct Buffer {
     body: *mut u8,
     len: usize,
     #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
     map: (*mut u8, usize),
     // Owns the allocation `body` points into where pages are not guarded.
-    _fallback: Vec<u8>,
+    fallback: Vec<u8>,
 }
 
 /// Reports whether [`Buffer`]s are guarded here.
@@ -48,13 +53,7 @@ impl Buffer {
     /// Returns a Buffer with room for at least `size` bytes, or `None` if mapping failed.
     pub(crate) fn new(size: usize) -> Option<Buffer> {
         if !supported() {
-            let mut fallback = vec![0u8; size.max(1)];
-            return Some(Buffer {
-                body: fallback.as_mut_ptr(),
-                len: size,
-                map: (core::ptr::null_mut(), 0),
-                _fallback: fallback,
-            });
+            return Some(Self::new_fallback(size));
         }
         let pg = sys::page_size();
         let body = size.div_ceil(pg).max(1) * pg;
@@ -67,19 +66,53 @@ impl Buffer {
             body: unsafe { base.add(pg) },
             len: body,
             map: (base, total),
-            _fallback: Vec::new(),
+            fallback: Vec::new(),
         };
         ok.then_some(buf)
     }
 
-    /// Returns `n` bytes flush against the inaccessible page after them if `at_end`,
+    fn new_fallback(size: usize) -> Buffer {
+        let mut fallback = vec![CANARY_BYTE; CANARY_LEN + size + CANARY_LEN];
+        fallback[CANARY_LEN..CANARY_LEN + size].fill(0);
+        let body = fallback[CANARY_LEN..].as_mut_ptr();
+        Buffer {
+            body,
+            len: size,
+            map: (core::ptr::null_mut(), 0),
+            fallback,
+        }
+    }
+
+    /// Returns `n` bytes flush against the inaccessible page (or canary) after them if `at_end`,
     /// else against the one before them.
     pub(crate) fn slice(&mut self, n: usize, at_end: bool) -> &mut [u8] {
         let len = self.len;
         assert!(n <= len, "guard: {n} bytes do not fit {len}");
         let off = if at_end { len - n } else { 0 };
-        // SAFETY: [off, off+n) lies inside the mapped (or allocated) body, which self owns.
+        if !self.fallback.is_empty() {
+            return &mut self.fallback[CANARY_LEN + off..CANARY_LEN + off + n];
+        }
+        // SAFETY: [off, off+n) lies inside the mapped body, which self owns.
         unsafe { core::slice::from_raw_parts_mut(self.body.add(off), n) }
+    }
+
+    fn check_canaries(&self) -> Result<(), &'static str> {
+        if self.fallback.is_empty() {
+            return Ok(());
+        }
+        if !self.fallback[..CANARY_LEN]
+            .iter()
+            .all(|&b| b == CANARY_BYTE)
+        {
+            return Err("guard: write before buffer corrupted leading canary");
+        }
+        if !self.fallback[CANARY_LEN + self.len..]
+            .iter()
+            .all(|&b| b == CANARY_BYTE)
+        {
+            return Err("guard: write past buffer corrupted trailing canary");
+        }
+        Ok(())
     }
 }
 
@@ -89,6 +122,11 @@ impl Drop for Buffer {
         if !self.map.0.is_null() {
             // SAFETY: map is the region sys::map returned, unmapped once.
             unsafe { sys::unmap(self.map.0, self.map.1) };
+        }
+        if !std::thread::panicking()
+            && let Err(msg) = self.check_canaries()
+        {
+            panic!("{msg}");
         }
     }
 }
@@ -246,9 +284,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "requires panic = unwind")]
     #[should_panic(expected = "do not fit")]
     fn oversized_slice_panics() {
         Buffer::new(16).unwrap().slice(1 << 20, true);
+    }
+
+    #[test]
+    fn fallback_canaries_ok() {
+        for size in [0, 1, 16, 128] {
+            let mut g = Buffer::new_fallback(size);
+            assert!(g.slice(size, true).iter().all(|&b| b == 0));
+            g.slice(size, true).fill(0x55);
+            g.slice(size, false).fill(0x33);
+            assert!(g.check_canaries().is_ok());
+        }
+    }
+
+    #[test]
+    fn fallback_canary_detects_stray_writes() {
+        let mut g = Buffer::new_fallback(16);
+        assert!(g.check_canaries().is_ok());
+        g.fallback[CANARY_LEN - 1] ^= 1;
+        assert!(g.check_canaries().is_err());
+        g.fallback[CANARY_LEN - 1] ^= 1;
+        g.fallback[CANARY_LEN + g.len] ^= 1;
+        assert!(g.check_canaries().is_err());
+        g.fallback[CANARY_LEN + g.len] ^= 1;
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "requires panic = unwind")]
+    #[should_panic(expected = "trailing canary")]
+    fn fallback_canary_drop_panics_on_overflow() {
+        let mut g = Buffer::new_fallback(16);
+        let idx = CANARY_LEN + g.len;
+        g.fallback[idx] = 0;
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "requires panic = unwind")]
+    #[should_panic(expected = "leading canary")]
+    fn fallback_canary_drop_panics_on_underflow() {
+        let mut g = Buffer::new_fallback(16);
+        g.fallback[CANARY_LEN - 1] = 0;
     }
 
     #[test]
@@ -307,5 +386,10 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         // SIGSEGV, or SIGBUS (7 on Linux, 10 on macOS).
         matches!(s.signal(), Some(11 | 7 | 10))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn faulted(_: std::process::ExitStatus) -> bool {
+        false
     }
 }

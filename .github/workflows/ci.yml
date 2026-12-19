@@ -78,6 +78,57 @@ jobs:
         # Release inlining changes the encoders' stack frames.
         run: cargo test -p minio-minlz --release --test encode_stack --verbose
 
+  # ---- WebAssembly (scalar + simd128) -------------------------------------
+  wasm:
+    name: Test (wasm32)
+    needs: lint
+    runs-on: ubuntu-latest
+    env:
+      # Match the toolchain where `dtolnay/rust-toolchain` installs the wasm targets
+      # (`rust-toolchain.toml` otherwise outranks `rustup default`).
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+      - uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
+        with:
+          version: "48.0.11"
+      - name: cargo clippy (wasm32-wasip1, scalar + simd128)
+        run: |
+          cargo clippy -p minio-minlz --target wasm32-wasip1 --lib --tests -- -D warnings
+          RUSTFLAGS="-D warnings -C target-feature=+simd128" \
+            cargo clippy -p minio-minlz --target wasm32-wasip1 --lib --tests -- -D warnings
+          RUSTFLAGS="-D warnings -C target-feature=+simd128" \
+            cargo clippy -p minio-minlz --target wasm32-wasip1 --tests --features unstable-internals,reference -- -D warnings
+      - name: cargo build (wasm32-unknown-unknown, scalar + simd128)
+        run: |
+          cargo build -p minio-minlz --target wasm32-unknown-unknown
+          RUSTFLAGS="-D warnings -C target-feature=+simd128" \
+            cargo build -p minio-minlz --target wasm32-unknown-unknown
+      - name: cargo test (wasm32-wasip1, scalar)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=. --dir=${{ github.workspace }}
+        run: |
+          cargo test -p minio-minlz --lib --release --target wasm32-wasip1 -- \
+            --test-threads=1 block:: guard:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
+          cargo test -p minio-minlz --test simd_fixtures --features unstable-internals,reference \
+            --release --target wasm32-wasip1 -- --test-threads=1
+      - name: cargo test (wasm32-wasip1, +simd128)
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+simd128
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=. --dir=${{ github.workspace }}
+        run: |
+          cargo test -p minio-minlz --lib --release --target wasm32-wasip1 -- \
+            --test-threads=1 block:: guard:: pivco:: reference:: index:: xxh3:: stream::crc:: stream::format::
+          cargo test -p minio-minlz --test simd_fixtures --features unstable-internals,reference \
+            --release --target wasm32-wasip1 -- --test-threads=1
+
   # ---- Docs ---------------------------------------------------------------
   docs:
     name: rustdoc

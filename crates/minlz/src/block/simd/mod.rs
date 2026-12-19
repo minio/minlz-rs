@@ -32,6 +32,8 @@ mod exec_avx512;
     not(miri)
 ))]
 mod exec_neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+mod exec_wasm;
 
 pub(crate) use decode::{
     decode_dict_at, decode_simd, decode_simd_dict, decode_simd_hash, in_place_class, table_lens,
@@ -149,6 +151,8 @@ pub(crate) struct Layout {
     pub(crate) class: [u8; 256],
     /// The in-class code length of each value.
     pub(crate) inlen: [u8; 256],
+    /// Maximum allowed class code length `MAX_CODE_LEN - max(inlen[v] for v in class c)`.
+    pub(crate) lim: [u8; 24],
     /// The number of classes.
     pub(crate) n: usize,
 }
@@ -242,9 +246,11 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
     let mut l = Layout {
         class: [0xff; 256],
         inlen: [0; 256],
+        lim: [0; 24],
         n: 0,
     };
     let (mut cnt, mut idx) = ([0usize; 24], [0usize; 24]);
+    let mut max_in = [0u8; 24];
     let mut v = lo;
     while v <= hi {
         let c = class_of(k, v);
@@ -263,8 +269,16 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
         if idx[c] >= (1 << (k + 1)) - cnt[c] {
             l.inlen[v] += 1;
         }
+        if l.inlen[v] > max_in[c] {
+            max_in[c] = l.inlen[v];
+        }
         idx[c] += 1;
         v += 1;
+    }
+    let mut c = 0;
+    while c < l.n {
+        l.lim[c] = crate::pivco::MAX_CODE_LEN as u8 - max_in[c];
+        c += 1;
     }
     l
 }

@@ -697,6 +697,7 @@ fn stream_samples() {
 /// `ReadAt` reads what is at the offset, and fails with UnexpectedEof past the end. Files reject
 /// offsets above `i64::MAX` as invalid.
 #[test]
+#[cfg(any(unix, windows))]
 #[cfg_attr(miri, ignore = "Miri isolates the file system")]
 fn read_at() {
     let data: Vec<u8> = (0..=255).collect();

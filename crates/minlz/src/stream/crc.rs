@@ -153,12 +153,25 @@ fn crc32c_hw_x86_64_safe(crc: u32, data: &[u8]) -> u32 {
 /// Bytes per parallel stream in the 3-way pipelined inner loop.  Chunk
 /// size = `3 * STRIDE_BYTES`.  Chosen so the three accumulators live in
 /// registers and the 4×256×u32 shift table (4 KiB) stays in L1.
+#[cfg(any(
+    test,
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 const STRIDE_BYTES: usize = 1024;
 
 /// Precomputed `x^(8 * STRIDE_BYTES) mod G(x)` byte-multiplication table
 /// for CRC32C.  Used to combine three independent CRC streams into one.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 const SHIFT_TABLE: [[u32; 256]; 4] = build_shift_table::<{ STRIDE_BYTES }>();
 
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 const fn build_shift_table<const ZB: usize>() -> [[u32; 256]; 4] {
     let mut table = [[0u32; 256]; 4];
     let mut k = 0;
@@ -183,6 +196,10 @@ const fn build_shift_table<const ZB: usize>() -> [[u32; 256]; 4] {
 
 /// `shift_crc(c) = c * x^(8 * STRIDE_BYTES) mod G(x)`.  Equivalent to
 /// advancing the CRC by `STRIDE_BYTES` zero bytes.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[inline(always)]
 fn shift_crc(crc: u32) -> u32 {
     SHIFT_TABLE[0][(crc & 0xff) as usize]

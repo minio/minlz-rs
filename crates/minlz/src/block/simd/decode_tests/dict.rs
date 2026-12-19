@@ -366,6 +366,7 @@ fn paired_tiers(mut f: impl FnMut(Tier, PivcoTier)) {
             Tier::Avx2 => PivcoTier::Avx2,
             Tier::Avx512 | Tier::Avx512Esc => PivcoTier::Avx512,
             Tier::Neon | Tier::NeonBatch => PivcoTier::Neon,
+            Tier::Wasm => PivcoTier::Wasm,
         };
         if p == want || p == PivcoTier::Generic && !PivcoTier::tiers().contains(&want) {
             f(t, p);
@@ -892,12 +893,21 @@ fn simd_exec_ent_random() {
             }
         }
         assert!(
-            tier == Tier::Go || ran[0] > 0 && ran[1] > 0,
+            !ent_tiers().contains(&tier) || ran[0] > 0 && ran[1] > 0,
             "{tier:?}: the entry loops ran operations of {} chunks with the content copied and {} in place",
             ran[0],
             ran[1]
         );
     }
+}
+
+/// The usable tiers that have entry loops: [`Tier::exec_ent_asm`] runs none on the Go and wasm
+/// tiers.
+fn ent_tiers() -> Vec<Tier> {
+    Tier::tiers()
+        .into_iter()
+        .filter(|t| !matches!(t, Tier::Go | Tier::Wasm))
+        .collect()
 }
 
 /// The entry loops of every tier keep to the memory rules for any stream bytes (see the module
@@ -918,10 +928,7 @@ fn simd_exec_ent_any_bytes() {
     let bk = gb.slice(ph.book().len(), true);
     bk.copy_from_slice(ph.book());
     let book = Book::at(ph, bk);
-    let tiers: Vec<Tier> = Tier::tiers()
-        .into_iter()
-        .filter(|&t| t != Tier::Go)
-        .collect();
+    let tiers = ent_tiers();
     // The operations each tier ran.
     let mut ran = vec![0; tiers.len()];
     for i in 0..20000 {
@@ -1068,7 +1075,7 @@ fn simd_exec_ent_flat_head() {
     };
     let cx = ent_ctx(0, 1, None, None);
     let lits = [0; PAD];
-    for tier in Tier::tiers().into_iter().filter(|&t| t != Tier::Go) {
+    for tier in ent_tiers() {
         let mut dst = vec![0; 4096];
         let mut st = [5, 0, 3, 0];
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

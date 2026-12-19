@@ -32,6 +32,10 @@ pub const PIVCO_AVX2: u32 = 8;
 pub const PIVCO_AVX512: u32 = 16;
 /// The pivco AVX-512 GFNI/BITALG histogram (Go kernel `hasHistAVX512`).
 pub const PIVCO_HIST_AVX512: u32 = 32;
+/// The SIMD128 exec loops and stats on wasm32 (`-C target-feature=+simd128`).
+pub const WASM_SIMD: u32 = 64;
+/// The SIMD128 pivco kernels on wasm32.
+pub const PIVCO_WASM: u32 = 128;
 
 static DISABLED: AtomicU32 = AtomicU32::new(0);
 
@@ -136,6 +140,12 @@ fn detect() -> u32 {
     NEON
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+fn detect() -> u32 {
+    // A wasm module built with +simd128 declares the feature, so the host runs both tiers.
+    WASM_SIMD | PIVCO_WASM
+}
+
 #[cfg(any(
     miri,
     not(any(
@@ -144,7 +154,8 @@ fn detect() -> u32 {
             target_arch = "aarch64",
             target_endian = "little",
             target_pointer_width = "64"
-        )
+        ),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))
 ))]
 fn detect() -> u32 {

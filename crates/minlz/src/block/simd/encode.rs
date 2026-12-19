@@ -1610,8 +1610,7 @@ impl Table {
             "empty histogram"
         );
         self.mode = CODE_LENS;
-        let lens = self.lens;
-        self.set_nibbles(&lens[..syms]);
+        self.n = pack_nibbles(&mut self.b, &self.lens[..syms]);
     }
 
     /// Sets t to the class lengths of h for layout k (SPEC_SIMD.md 2.3). The values of the stream
@@ -1627,36 +1626,36 @@ impl Table {
             };
         } else {
             let lay = &LAYOUTS[k];
-            let (mut w, mut lim) = ([0u64; 24], [0u8; 24]);
+            let mut w = [0u64; 24];
             for (v, &c) in lay.class[..syms].iter().enumerate() {
                 if c != 0xff {
                     w[c as usize] += h[v];
-                    lim[c as usize] = lim[c as usize].max(lay.inlen[v]);
                 }
             }
             n = lay.n;
-            for l in &mut lim[..n] {
-                *l = pivco::MAX_CODE_LEN as u8 - *l;
-            }
-            limited_lens(&w[..n], &lim[..n], &mut cl[..n]);
+            limited_lens(&w[..n], &lay.lim[..n], &mut cl[..n]);
             self.lens = [0; 256];
             for (v, &c) in lay.class[..syms].iter().enumerate() {
-                if c != 0xff && cl[c as usize] != 0 {
-                    self.lens[v] = cl[c as usize] + lay.inlen[v];
+                if c != 0xff {
+                    let x = cl[c as usize];
+                    self.lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
                 }
             }
         }
         self.mode = if k == DELTA { DELTA_LENS } else { CLASS_LENS };
-        self.set_nibbles(&cl[..n]);
+        self.n = pack_nibbles(&mut self.b, &cl[..n]);
     }
+}
 
-    fn set_nibbles(&mut self, l: &[u8]) {
-        self.n = l.len().div_ceil(2);
-        self.b[..self.n].fill(0);
-        for (i, &v) in l.iter().enumerate() {
-            self.b[i / 2] |= v << (4 * (i & 1));
-        }
+fn pack_nibbles(b: &mut [u8], l: &[u8]) -> usize {
+    let (pairs, rem) = l.as_chunks::<2>();
+    for (dst, &[lo, hi]) in b[..pairs.len()].iter_mut().zip(pairs) {
+        *dst = lo | (hi << 4);
     }
+    if let [lo] = *rem {
+        b[pairs.len()] = lo;
+    }
+    pairs.len() + rem.len()
 }
 
 /// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. The
@@ -1679,10 +1678,16 @@ fn tok_class_lens<const SYMS: usize>(
     let fset = |ml: usize| (ml >> 5) + usize::from(ml >= ENT_CODE);
     let mut w = [0u64; 18];
     let mut fw = [[0u64; 4]; 2];
-    for v in 0..syms {
-        w[grp.class[v >> 2] as usize] += h[v];
-        if v < 136 {
-            fw[v >> 7][v & 3] += h[v];
+    for ml in 0..syms / 4 {
+        let base = ml << 2;
+        let (h0, h1, h2, h3) = (h[base], h[base + 1], h[base + 2], h[base + 3]);
+        w[grp.class[ml] as usize] += h0 + h1 + h2 + h3;
+        if ml < 34 {
+            let fwi = &mut fw[ml >> 5];
+            fwi[0] += h0;
+            fwi[1] += h1;
+            fwi[2] += h2;
+            fwi[3] += h3;
         }
     }
     let mut f = [[0u8; 4]; 3];
@@ -1709,11 +1714,16 @@ fn tok_class_lens<const SYMS: usize>(
         cl[groups + 4 * i..groups + 4 * i + 4].copy_from_slice(f);
     }
     *lens = [0; 256];
-    for v in 0..syms {
-        let ml = v >> 2;
-        let (g, fl) = (cl[grp.class[ml] as usize], f[fset(ml)][v & 3]);
-        if g != 0 && fl != 0 {
-            lens[v] = g + grp.inlen[ml] + fl;
+    for ml in 0..syms / 4 {
+        let g = cl[grp.class[ml] as usize];
+        if g != 0 {
+            let base_len = g + grp.inlen[ml];
+            let fi = &f[fset(ml)];
+            let dst = &mut lens[ml << 2..(ml << 2) + 4];
+            for j in 0..4 {
+                let fj = fi[j];
+                dst[j] = (base_len + fj) & ((fj + 15) >> 4).wrapping_neg();
+            }
         }
     }
     n
@@ -1774,12 +1784,19 @@ fn expand_tok_tabs(recs: &mut Vec<u8>, tabs: &mut Vec<usize>) {
 fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
     l.fill(0);
     let mut sym = [0u8; 24];
-    let (mut n, mut max_lim) = (0, 0u8);
+    let mut ws = [0u64; 24];
+    let mut ls = [0u8; 24];
+    let (mut n, mut max_lim, mut min_lim, mut sum) = (0usize, 0u8, u8::MAX, 0u64);
     for (i, &x) in w.iter().enumerate() {
         if x > 0 {
             sym[n] = i as u8;
+            ws[n] = x;
+            let li = lim[i];
+            ls[n] = li;
             n += 1;
-            max_lim = max_lim.max(lim[i]);
+            max_lim = max_lim.max(li);
+            min_lim = min_lim.min(li);
+            sum = sum.saturating_add(x);
         }
     }
     if n < 2 {
@@ -1793,14 +1810,94 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         }
         return;
     }
-    let s = &mut sym[..n];
+    if n == 2 && min_lim >= 1 {
+        l[sym[0] as usize] = 1;
+        l[sym[1] as usize] = 1;
+        return;
+    }
+    // Stable insertion sort by ascending weight.
     for i in 1..n {
+        let (sc, wc, lc) = (sym[i], ws[i], ls[i]);
         let mut j = i;
-        while j > 0 && w[s[j] as usize] < w[s[j - 1] as usize] {
-            s.swap(j, j - 1);
+        while j > 0 && ws[j - 1] > wc {
+            sym[j] = sym[j - 1];
+            ws[j] = ws[j - 1];
+            ls[j] = ls[j - 1];
             j -= 1;
         }
+        sym[j] = sc;
+        ws[j] = wc;
+        ls[j] = lc;
     }
+    // Exact closed forms for n == 3 and n == 4, with identical tie-breaking to package-merge.
+    if n == 3 && min_lim >= 2 {
+        l[sym[0] as usize] = 2;
+        l[sym[1] as usize] = 2;
+        l[sym[2] as usize] = 1;
+        return;
+    }
+    if n == 4 && min_lim >= 3 {
+        // `ws` is sorted ascending, so `ws[3] >= ws[1]` and `ws[3] - ws[1]` cannot underflow.
+        if ws[0] < ws[3] - ws[1] {
+            l[sym[0] as usize] = 3;
+            l[sym[1] as usize] = 3;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 1;
+        } else {
+            l[sym[0] as usize] = 2;
+            l[sym[1] as usize] = 2;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 2;
+        }
+        return;
+    }
+    // Fast O(n) two-queue Huffman (leaves win ties, matching package-merge's minimum-variance
+    // tie-breaking). When every depth fits inside `ls[i]`, the unconstrained tree is identical
+    // to package-merge and skips its O(max_lim * n) stack tables.
+    if sum <= u32::MAX as u64 && min_lim >= 1 {
+        #[inline(always)]
+        fn pop_min(nf: &[u32; 47], n: usize, li: &mut usize, ih: &mut usize, ni: usize) -> usize {
+            if *li < n && (*ih == ni || nf[*li] <= nf[*ih]) {
+                let i = *li;
+                *li += 1;
+                i
+            } else {
+                let i = *ih;
+                *ih += 1;
+                i
+            }
+        }
+        let mut nf = [0u32; 47];
+        let mut par = [0u8; 47];
+        for i in 0..n {
+            nf[i] = ws[i] as u32;
+        }
+        let (mut li, mut ih, mut ni) = (0usize, n, n);
+        for _ in 0..n - 1 {
+            let a = pop_min(&nf, n, &mut li, &mut ih, ni);
+            let b = pop_min(&nf, n, &mut li, &mut ih, ni);
+            nf[ni] = nf[a] + nf[b];
+            par[a] = ni as u8;
+            par[b] = ni as u8;
+            ni += 1;
+        }
+        let mut dep = [0u8; 47];
+        for i in (0..ni - 1).rev() {
+            dep[i] = dep[par[i] as usize] + 1;
+        }
+        if (0..n).all(|i| dep[i] <= ls[i]) {
+            for i in 0..n {
+                l[sym[i] as usize] = dep[i];
+            }
+            return;
+        }
+    }
+    limited_lens_pm(n, max_lim, &sym[..n], w, lim, l);
+}
+
+#[cold]
+#[inline(never)]
+fn limited_lens_pm(n: usize, max_lim: u8, s: &[u8], w: &[u64], lim: &[u8], l: &mut [u8]) {
     // items holds the symbol of each item of a level, or -1 for a package of two items of the
     // level below. The selected items of a level are a prefix, and so are the items their
     // packages select below.
@@ -1895,9 +1992,9 @@ pub(crate) mod model {
 
     /// The nibbles that store the lengths l.
     pub(crate) fn nibbles(l: &[u8]) -> Vec<u8> {
-        let mut t = Table::default();
-        t.set_nibbles(l);
-        t.b[..t.n].to_vec()
+        let mut b = vec![0; l.len().div_ceil(2)];
+        super::pack_nibbles(&mut b, l);
+        b
     }
 }
 
