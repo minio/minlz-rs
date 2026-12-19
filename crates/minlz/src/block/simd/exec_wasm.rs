@@ -23,9 +23,18 @@
 //! The operation loops follow the [memory rules](super::exec) of `exec_vec` / `exec_flat_vec`,
 //! running batches of 8 tokens expanded with `i8x16_swizzle`, sharing one 64-bit raw-bit load
 //! per pair of operations, and copying literals and matches 32 bytes at a time.
+//!
+//! The entry loops ([`batch_ent`], as `exec_neon`'s) run chunks of blocks of type 4 and,
+//! relocating, of blocks whose content stays in place (see the [module docs](super::exec) of
+//! exec): batched as above, with a stop before an operation that could write at end or later,
+//! and a branch for entries. Sources before the output read the content at their address plus
+//! Go's DELTA, through exposed provenance. Unlike NEON's, they compare positions, not
+//! addresses: a wasm32 heap can start below the largest content, so the address of position 0
+//! can wrap.
 
 use core::arch::wasm32::*;
 
+use super::exec::{EntFn, EntStatsFn};
 use super::{MAX_LEN, OFF_TAB};
 
 #[inline(always)]
@@ -121,6 +130,40 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
         bits = u32x4_add(bits, u32x4_extadd_pairwise_u16x8(acc16));
     }
     (hsum(bits), n, !v128_any_true(bad_v))
+}
+
+/// Returns the statistics of b, tokens of a block of type 4 whose length is a multiple of 16, as
+/// [`EntStatsFn`] has them (Go `simdEntStatsNEON`): the sum of the match length codes, twice the
+/// tokens with the literal bit, the repeats, the escaped matches (code 33), the entries (tokens
+/// from 136 on) and the sum of their codes. ok is false for tokens above 199, and for entries
+/// with bit 0 set.
+pub(crate) fn ent_stats(b: &[u8]) -> (usize, usize, usize, usize, usize, usize, bool) {
+    let (mut codes, mut entc) = (u32x4_splat(0), u32x4_splat(0));
+    let (mut lit, mut rep, mut esc, mut ent, mut bad) = (0, 0, 0, 0, 0);
+    let mut big = u8x16_splat(0);
+    let (c136, c199) = (u8x16_splat(136), u8x16_splat(199));
+    // Over <= 256 vectors, max u16 lane sum is 256 * 2 * 63 = 32,256 <= u16::MAX.
+    for grp in b.as_chunks::<16>().0.chunks(256) {
+        let (mut acc, mut acce) = (u16x8_splat(0), u16x8_splat(0));
+        for c in grp {
+            let v = ld16_arr(c);
+            let (ml, e) = (u8x16_shr(v, 2), u8x16_ge(v, c136));
+            // Bits 1, 0 and 2 of each byte in its bit 7, as in tok_stats.
+            let (eb, rb) = (i8x16_bitmask(e), i8x16_bitmask(i16x8_shl(v, 7)));
+            lit += i8x16_bitmask(i16x8_shl(v, 6)).count_ones() as usize;
+            rep += rb.count_ones() as usize;
+            esc += (i8x16_bitmask(v128_and(i16x8_shl(v, 5), v)) & !eb).count_ones() as usize;
+            ent += eb.count_ones() as usize;
+            bad |= eb & rb;
+            big = v128_or(big, u8x16_sub_sat(v, c199));
+            acc = u16x8_add(acc, u16x8_extadd_pairwise_u8x16(ml));
+            acce = u16x8_add(acce, u16x8_extadd_pairwise_u8x16(v128_and(ml, e)));
+        }
+        codes = u32x4_add(codes, u32x4_extadd_pairwise_u16x8(acc));
+        entc = u32x4_add(entc, u32x4_extadd_pairwise_u16x8(acce));
+    }
+    let ok = bad == 0 && !v128_any_true(big);
+    (hsum(codes), 2 * lit, rep, esc, ent, hsum(entc), ok)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -524,9 +567,483 @@ pub(super) unsafe fn exec_flat_delta_wasm(
     unsafe { exec_loop::<true, true>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
 }
 
+// ---------------------------------------------------------------------------------------
+// Entry loops: chunks of blocks of type 4, and of blocks whose content stays in place.
+
+/// Stores the 32 literals (a, b) at dst added to their references, which start in the content
+/// at s, with x + 1 bytes of it left, continue in the output at out and repeat every r bytes
+/// (Go's dcross).
+#[cold]
+#[inline(never)]
+unsafe fn store_delta_cross(
+    dst: *mut u8,
+    s: *const u8,
+    x: usize,
+    out: *const u8,
+    r: usize,
+    a: v128,
+    b: v128,
+) {
+    let mut lv = [0u8; 32];
+    // SAFETY: the reference's r bytes are the x + 1 left in the content at s, r > x, and those
+    // of the output before dst; dst has 32 writable bytes.
+    unsafe {
+        v128_store(lv.as_mut_ptr().cast(), a);
+        v128_store(lv.as_mut_ptr().add(16).cast(), b);
+        for (j, v) in lv.iter_mut().enumerate() {
+            let k = j % r;
+            let p = if k <= x { s.add(k) } else { out.add(k - x - 1) };
+            *v = v.wrapping_add(*p);
+        }
+        copy32(dst, lv.as_ptr());
+    }
+}
+
+/// Copies a match of ml bytes from the content at s, with x + 1 < ml bytes of it left, then from
+/// the output at out on (Go's cross and crossbytes): byte by byte, as past the output's bytes
+/// before dst it copies those it wrote.
+#[cold]
+#[inline(never)]
+unsafe fn copy_cross(dst: *mut u8, s: *const u8, x: usize, out: *const u8, ml: usize) {
+    // SAFETY: the content has x + 1 bytes at s; past them, byte j is in the output before
+    // dst + j, as the offset is above 0; dst has ml writable bytes.
+    unsafe {
+        for j in 0..ml {
+            let p = if j <= x { s.add(j) } else { out.add(j - x - 1) };
+            *dst.add(j) = *p;
+        }
+    }
+}
+
+/// Copies an escaped match of ml bytes from src 32 bytes at a time, the last step ending exactly.
+#[cold]
+#[inline(never)]
+unsafe fn copy_long(dst: *mut u8, src: *const u8, ml: usize) {
+    // SAFETY: ml > 32; src has ml readable bytes, in the content or before dst + ml, and dst ml
+    // writable bytes.
+    unsafe {
+        let mut i = 0;
+        while i + 32 < ml {
+            copy32(dst.add(i), src.add(i));
+            i += 32;
+        }
+        copy32(dst.add(ml - 32), src.add(ml - 32));
+    }
+}
+
+/// The state of an entry loop (Go `functionEnt`): that of [`exec_loop`], with BASE the address
+/// of position 0, LIM the last position an operation may start at without writing at END or
+/// later, and with RELOC the output at OUT, which starts at position CL, and DELTA, the distance
+/// from position 0 to the content; and the phrase book.
+struct EntLoop<'a> {
+    base: usize,
+    dp: *mut u8,
+    lits: *const u8,
+    litp: *const u8,
+    raw: *const u8,
+    pos: usize,
+    esc: *const u8,
+    last: usize,
+    st: &'a mut [usize; 4],
+    lim: usize,
+    end: usize,
+    out: *const u8,
+    cl: usize,
+    delta: usize,
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+}
+
+impl<'a> EntLoop<'a> {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn new(
+        out: *mut u8,
+        lits: *const u8,
+        raw: *const u8,
+        esc: *const u8,
+        pos: usize,
+        st: &'a mut [usize; 4],
+        book: *const u8,
+        dir: *const u32,
+        mask: usize,
+        end: usize,
+        cont: *const u8,
+        cl: usize,
+    ) -> Self {
+        let base = out.addr().wrapping_sub(cl);
+        EntLoop {
+            base,
+            dp: out.wrapping_add(st[0] - cl),
+            lits,
+            litp: lits.wrapping_add(st[1]),
+            raw,
+            pos,
+            esc,
+            last: st[2],
+            st,
+            // An operation writes 32 literals, and up to 64 bytes after up to 32 literals.
+            lim: end.saturating_sub(96),
+            end,
+            out,
+            cl,
+            // Sources before the output are read in the content, at their address plus DELTA, as
+            // in Go: from another allocation, so through exposed provenance.
+            delta: cont.expose_provenance().wrapping_sub(base),
+            book,
+            dir,
+            mask,
+        }
+    }
+
+    /// The output position.
+    #[inline(always)]
+    fn d(&self) -> usize {
+        self.dp.addr().wrapping_sub(self.base)
+    }
+
+    /// Writes the state back.
+    #[inline(always)]
+    fn done(self) {
+        self.st[0] = self.d();
+        self.st[1] = self.litp.addr() - self.lits.addr();
+        self.st[2] = self.last;
+    }
+
+    /// Returns the address of the source s, in the content when it is before the output, and
+    /// the bytes of the content left from s, minus 1: above any length when s is in the output,
+    /// where it wraps (Go's `relocate`).
+    #[inline(always)]
+    fn reloc(&self, s: *const u8) -> (*const u8, usize) {
+        let x = self.out.addr().wrapping_sub(s.addr()).wrapping_sub(1);
+        let a = if x < self.cl {
+            core::ptr::with_exposed_provenance(s.addr().wrapping_add(self.delta))
+        } else {
+            s
+        };
+        (a, x)
+    }
+
+    /// Stores the first 32 literals of an operation at position d, added to their references
+    /// with DELTA as [`step_op`] does; with RELOC, references before the output read the content,
+    /// and those with fewer than 32 bytes of it left continue in the output.
+    #[inline(always)]
+    unsafe fn lits<const DELTA: bool, const FLAT: bool, const RELOC: bool>(&mut self, d: usize) {
+        // SAFETY: rule 2 covers the literals, and the operation starts 96 bytes before end;
+        // r <= d keeps the reference at position 0 or later, in the content with its padding
+        // or in the output, and its 32 bytes end at most at dp + 32.
+        unsafe {
+            if !DELTA {
+                return copy32(self.dp, self.litp);
+            }
+            let (a, b) = (ld16(self.litp), ld16(self.litp.add(16)));
+            let r = if FLAT {
+                self.last.max(MAX_LEN).min(d)
+            } else {
+                self.last.min(d)
+            };
+            let mut s = self.dp.wrapping_sub(r).cast_const();
+            if RELOC {
+                let x;
+                (s, x) = self.reloc(s);
+                if x < MAX_LEN - 1 {
+                    return store_delta_cross(self.dp, s, x, self.out, r, a, b);
+                }
+            }
+            if FLAT || r >= MAX_LEN {
+                v128_store(self.dp.cast(), i8x16_add(a, ld16(s)));
+                v128_store(self.dp.add(16).cast(), i8x16_add(b, ld16(s.add(16))));
+            } else {
+                store_delta_short(self.dp, r, a, b);
+            }
+        }
+    }
+
+    /// Moves past len literals of the operation at position d, whose first 32 are stored; from
+    /// 33 on the length is 33 plus an escape. Returns false, before it takes the escape, if the
+    /// literals and 64 bytes after them could reach end: the operation then runs in exec_ent.
+    #[inline(always)]
+    unsafe fn lit_len(&mut self, d: usize, mut len: usize) -> bool {
+        // SAFETY: the literals and their 32 bytes of slack are in lits and before end.
+        unsafe {
+            if len > MAX_LEN {
+                let e = usize::from(*self.esc);
+                if d + e + 1 > self.lim {
+                    return false;
+                }
+                self.esc = self.esc.add(1);
+                len = MAX_LEN + 1 + e;
+                copy_tail32(self.dp.add(32), self.litp.add(32), e + 1);
+            }
+            self.dp = self.dp.add(len);
+            self.litp = self.litp.add(len);
+        }
+        true
+    }
+
+    /// Copies an entry with code ml (Go `entry`): its number is 2^n-1 plus n raw bits, with
+    /// n = ml - 34, which it takes from w as [`EntLoop::op`] takes offset bits.
+    #[inline(always)]
+    unsafe fn entry(&mut self, ml: usize, w: &mut u64) {
+        // SAFETY: dir has mask + 1 entries, and the book PAD bytes at each offset in it; the
+        // operation's 64 bytes are before end.
+        unsafe {
+            let nb = ml - 34;
+            let m = (1u64 << nb) - 1;
+            let v = *w & m;
+            *w >>= nb;
+            self.pos += nb;
+            let e = *self.dir.add((v + m) as usize & self.mask) as usize;
+            let p = self.book.add(e & 0xffffff);
+            copy32(self.dp, p);
+            copy32(self.dp.add(32), p.add(32));
+            self.dp = self.dp.add(e >> 24);
+        }
+    }
+
+    /// Copies the match with length code ml as [`step_op`] does, with RELOC from the content
+    /// where it starts before the output, and byte by byte where it needs more of it than is
+    /// left. Escaped matches end exactly. Returns false for a match past end, which makes the
+    /// block corrupt.
+    #[inline(always)]
+    unsafe fn copy<const FLAT: bool, const RELOC: bool>(&mut self, mut ml: usize) -> bool {
+        // SAFETY: r <= d keeps the source at position 0 or later, in the content with its
+        // padding or in the output, and its 32 bytes end at most at dp + 32; a raised r is at
+        // most 32, and FLAT operations start at 32 or later. Escaped matches end at end at the
+        // latest, the others write 32 bytes of the operation's 96.
+        unsafe {
+            let d = self.d();
+            let r = if FLAT {
+                self.last.max(ml.min(MAX_LEN)).min(d)
+            } else {
+                self.last.min(d)
+            };
+            let (mut a, mut x) = (self.dp.wrapping_sub(r).cast_const(), usize::MAX);
+            if RELOC {
+                (a, x) = self.reloc(a);
+            }
+            if ml > MAX_LEN {
+                if !FLAT && r < MAX_LEN {
+                    self.st[3] = 1;
+                }
+                ml = MAX_LEN + 1 + usize::from(*self.esc);
+                self.esc = self.esc.add(1);
+                if d + ml > self.end {
+                    self.st[3] = 1;
+                    return false;
+                }
+            }
+            if x < ml {
+                copy_cross(self.dp, a, x, self.out, ml);
+            } else if ml <= MAX_LEN {
+                copy32(self.dp, a);
+                // In the content, x is below the offset, so only matches in the output overlap.
+                if !FLAT && r < ml {
+                    copy_overlap_fixup(self.dp, r);
+                }
+            } else {
+                copy_long(self.dp, a, ml);
+            }
+            self.dp = self.dp.add(ml);
+        }
+        true
+    }
+
+    /// Runs an operation with token t, literal length len (0 without literals) and offset
+    /// symbol sym (0 for a repeat or an entry), taking its raw bits from w, which it loads first
+    /// with load (Go `opEnt`). Returns false if it stopped before the operation, or for a match
+    /// past end.
+    #[inline(always)]
+    unsafe fn op<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
+        &mut self,
+        t: usize,
+        len: usize,
+        sym: usize,
+        load: bool,
+        w: &mut u64,
+    ) -> bool {
+        // SAFETY: as for the loops; rule 3 covers the raw word at pos.
+        unsafe {
+            let d = self.d();
+            if d > self.lim {
+                return false;
+            }
+            self.lits::<DELTA, FLAT, RELOC>(d);
+            if !self.lit_len(d, len) {
+                return false;
+            }
+            if load {
+                *w = self.raw.add(self.pos >> 3).cast::<u64>().read_unaligned() >> (self.pos & 7);
+            }
+            if t >= 136 {
+                self.entry(t >> 2, w);
+                return true;
+            }
+            let e = OFF_TAB_WASM[sym];
+            let nb = ((e >> 32) & 0xff) as usize;
+            let o = (e >> 40) as usize + (*w as u32 & e as u32) as usize;
+            *w >>= nb;
+            self.pos += nb;
+            if o != 0 {
+                self.last = o;
+            }
+            self.copy::<FLAT, RELOC>(t >> 2)
+        }
+    }
+}
+
+/// The entry loops (Go `functionEnt`): [`exec_loop`]'s batches with a stop before an operation
+/// that could write at end or later, a branch for entries, and with RELOC the content in place.
+/// Returns how many operations ran.
+///
+/// # Safety
+///
+/// As for [`EntFn`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn batch_ent<const DELTA: bool, const FLAT: bool, const RELOC: bool>(
+    out: *mut u8,
+    lits: *const u8,
+    mut tokp: *const u8,
+    mut llp: *const u8,
+    mut offp: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+    book: *const u8,
+    dir: *const u32,
+    mask: usize,
+    end: usize,
+    cont: *const u8,
+    cl: usize,
+) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    // SAFETY: rule 3: tok is readable 7 tokens past the last operation, so 8 bytes from any
+    // operation; ll and offc 8 bytes past the values the operations before a batch use.
+    unsafe {
+        let mut s = EntLoop::new(out, lits, raw, esc, pos, st, book, dir, mask, end, cont, cl);
+        let mut w = 0;
+        let ran = 'run: {
+            let mut k = 0;
+            while k < n {
+                let mut tw = tokp.cast::<u64>().read_unaligned();
+                tokp = tokp.add(8);
+                // Entries, tokens from 136 on, have bit 7 and one of bits 3-6, and no offset
+                // symbol: adding 0x78 to bits 3-6 carries into bit 7 of the byte only.
+                let ent = ((tw & 0x7878_7878_7878_7878) + 0x7878_7878_7878_7878)
+                    & tw
+                    & 0x8080_8080_8080_8080;
+                let mut lw = expand8((tw >> 1) & ONES, &mut llp);
+                let mut sw = expand8(!(tw | ent >> 7) & ONES, &mut offp);
+                let b = |w: u64| w as u8 as usize;
+                if n - k >= 8 {
+                    for i in 0..4 {
+                        if !s.op::<DELTA, FLAT, RELOC>(b(tw), b(lw), b(sw), true, &mut w) {
+                            break 'run k + 2 * i;
+                        }
+                        let (t1, l1, s1) = (b(tw >> 8), b(lw >> 8), b(sw >> 8));
+                        if !s.op::<DELTA, FLAT, RELOC>(t1, l1, s1, false, &mut w) {
+                            break 'run k + 2 * i + 1;
+                        }
+                        (tw, lw, sw) = (tw >> 16, lw >> 16, sw >> 16);
+                    }
+                } else {
+                    // The tail loads the raw bits of each operation.
+                    for i in 0..n - k {
+                        if !s.op::<DELTA, FLAT, RELOC>(b(tw), b(lw), b(sw), true, &mut w) {
+                            break 'run k + i;
+                        }
+                        (tw, lw, sw) = (tw >> 8, lw >> 8, sw >> 8);
+                    }
+                }
+                k += 8;
+            }
+            n
+        };
+        s.done();
+        ran
+    }
+}
+
+/// Writes the [`EntFn`] loops of the wasm tier.
+macro_rules! ent_fns {
+    ($($(#[$doc:meta])* $name:ident = <$delta:literal, $flat:literal, $reloc:literal>;)*) => {$(
+        $(#[$doc])*
+        ///
+        /// # Safety
+        ///
+        /// As for [`EntFn`].
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn $name(
+            dst: *mut u8,
+            lits: *const u8,
+            tok: *const u8,
+            ll: *const u8,
+            offc: *const u8,
+            raw: *const u8,
+            esc: *const u8,
+            n: usize,
+            pos: usize,
+            st: &mut [usize; 4],
+            book: *const u8,
+            dir: *const u32,
+            mask: usize,
+            end: usize,
+            cont: *const u8,
+            cl: usize,
+        ) -> usize {
+            // SAFETY: as the caller guarantees.
+            unsafe {
+                batch_ent::<$delta, $flat, $reloc>(
+                    dst, lits, tok, ll, offc, raw, esc, n, pos, st, book, dir, mask, end, cont, cl,
+                )
+            }
+        }
+    )*};
+}
+
+ent_fns! {
+    /// Runs up to n operations of a chunk with entries, from bit pos of raw, and returns how
+    /// many it ran (Go `simdExecEntNEON`).
+    exec_ent_wasm = <false, false, false>;
+    /// [`exec_ent_wasm`] for chunks with delta literals.
+    exec_ent_delta_wasm = <true, false, false>;
+    /// [`exec_ent_wasm`] for chunks with the no-overlap flag, whose operations must start at
+    /// position 32 or later.
+    exec_ent_flat_wasm = <false, true, false>;
+    /// [`exec_ent_flat_wasm`] for chunks with delta literals.
+    exec_ent_flat_delta_wasm = <true, true, false>;
+    /// [`exec_ent_wasm`] for any chunk of a block whose content stays in place, with PAD
+    /// readable bytes after it: dst is the output, which starts at position cl (Go
+    /// `simdExecRelocNEON`).
+    exec_reloc_wasm = <false, false, true>;
+    /// [`exec_reloc_wasm`] for chunks with delta literals.
+    exec_reloc_delta_wasm = <true, false, true>;
+    /// [`exec_reloc_wasm`] for chunks with the no-overlap flag.
+    exec_reloc_flat_wasm = <false, true, true>;
+    /// [`exec_reloc_flat_wasm`] for chunks with delta literals.
+    exec_reloc_flat_delta_wasm = <true, true, true>;
+}
+
+const _: EntStatsFn = ent_stats;
+const _: [EntFn; 8] = [
+    exec_ent_wasm,
+    exec_ent_delta_wasm,
+    exec_ent_flat_wasm,
+    exec_ent_flat_delta_wasm,
+    exec_reloc_wasm,
+    exec_reloc_delta_wasm,
+    exec_reloc_flat_wasm,
+    exec_reloc_flat_delta_wasm,
+];
+
 #[cfg(test)]
 mod tests {
-    use super::super::decode::{Chunk, ll_stats, off_stats, tok_stats};
+    use super::super::decode::{Chunk, ent_stats, ll_stats, off_stats, tok_stats};
     use super::super::decode_tests::Rng;
     use super::super::exec::{Tier, exec_flat_go, exec_go};
     use super::super::{MAX_LEN, SLACK};
@@ -563,6 +1080,7 @@ mod tests {
 
     /// The stats sums and validity flags are exact across the u16 flush intervals (128, 256 and
     /// 512 vectors: 2, 4 and 8 KiB) up to 1 MiB, including worst-case and boundary byte fills.
+    /// So are the entry stats, with entry tokens with and without bit 0 (198, 199).
     #[test]
     fn simd_stats_wasm_long() {
         let mut rng = Rng(10);
@@ -583,7 +1101,7 @@ mod tests {
             1 << 17,
             1 << 20,
         ] {
-            for fill in [0xff, 135, 136, 33, 34, 175, 176, 1, 0] {
+            for fill in [0xff, 135, 136, 33, 34, 175, 176, 198, 199, 1, 0] {
                 let mut b = vec![fill; n];
                 if fill == 0 {
                     rng.read(&mut b);
@@ -617,6 +1135,11 @@ mod tests {
                 }
                 if g.2.1 {
                     assert_eq!(w.2, g.2, "off_stats length {n} fill {fill}");
+                }
+                let (we, ge) = (ent_stats(Tier::Wasm, b), ent_stats(Tier::Go, b));
+                assert_eq!(we.6, ge.6, "ent_stats length {n} fill {fill}");
+                if ge.6 {
+                    assert_eq!(we, ge, "ent_stats length {n} fill {fill}");
                 }
             }
         }

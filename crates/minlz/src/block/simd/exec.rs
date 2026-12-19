@@ -328,8 +328,8 @@ pub(super) type ExecFlatRawFn = unsafe fn(
     st: &mut [usize; 4],
 );
 
-/// The signature of the AVX2 and NEON entry loops (Go `simdEntSig`): `exec_ent_avx2` and
-/// friends, `exec_reloc_avx2` and friends, and their NEON counterparts. They run up to n
+/// The signature of the AVX2, NEON and wasm entry loops (Go `simdEntSig`): `exec_ent_avx2` and
+/// friends, `exec_reloc_avx2` and friends, and their NEON and wasm counterparts. They run up to n
 /// operations of a chunk from the stream positions at tok, ll, offc and esc and from bit pos of
 /// raw, and return how many they ran: they stop before an operation that could write at
 /// position end or later. dst is the output, which starts at position cl: with the content in
@@ -827,6 +827,11 @@ impl Tier {
                 // SAFETY: the guard checked the CPU features.
                 Some((n, unsafe { super::exec_neon::ent_stats_neon(&_tok[..n]) }))
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm if self.usable() && _tok.len() >= 16 => {
+                let n = _tok.len() & !15;
+                Some((n, super::exec_wasm::ent_stats(&_tok[..n])))
+            }
             _ => None,
         };
         let Some((n, (codes, lit, rep, esc, ent, entc, ok))) = s else {
@@ -850,7 +855,7 @@ impl Tier {
 
     /// Runs operations k to n of c from stream positions cur with the entry loops of the tier,
     /// and returns where they stopped: before an operation that could write at position end or
-    /// later (Go `simdEntAsm`). They run none on the Go and wasm tiers. AVX-512 has entry loops
+    /// later (Go `simdEntAsm`). They run none on the Go tier. AVX-512 has entry loops
     /// for contiguous blocks only, and runs the AVX2 loops with the content in place, as Go does.
     /// See [`exec_ent`].
     ///
@@ -929,6 +934,22 @@ impl Tier {
                 // SAFETY: as above.
                 k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm => {
+                use super::exec_wasm::*;
+                let f: EntFn = match (cx.cont.is_some(), c.flat, c.delta) {
+                    (true, true, true) => exec_reloc_flat_delta_wasm,
+                    (true, true, false) => exec_reloc_flat_wasm,
+                    (true, false, true) => exec_reloc_delta_wasm,
+                    (true, false, false) => exec_reloc_wasm,
+                    (false, true, true) => exec_ent_flat_delta_wasm,
+                    (false, true, false) => exec_ent_flat_wasm,
+                    (false, false, true) => exec_ent_delta_wasm,
+                    (false, false, false) => exec_ent_wasm,
+                };
+                // SAFETY: as above.
+                k + unsafe { exec_ent_vec(f, dst, cx, lits, c, k, n, cur, end, st) }
+            }
             _ => k,
         }
     }
@@ -960,8 +981,8 @@ fn ent_check<'a>(
     b
 }
 
-/// Runs the AVX2 or NEON entry loop f on operations k to n of c, as [`Tier::exec_ent_asm`]
-/// does, and returns how many it ran.
+/// Runs the AVX2, NEON or wasm entry loop f on operations k to n of c, as
+/// [`Tier::exec_ent_asm`] does, and returns how many it ran.
 ///
 /// # Safety
 ///

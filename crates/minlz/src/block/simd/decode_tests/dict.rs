@@ -901,12 +901,11 @@ fn simd_exec_ent_random() {
     }
 }
 
-/// The usable tiers that have entry loops: [`Tier::exec_ent_asm`] runs none on the Go and wasm
-/// tiers.
+/// The usable tiers that have entry loops: [`Tier::exec_ent_asm`] runs none on the Go tier.
 fn ent_tiers() -> Vec<Tier> {
     Tier::tiers()
         .into_iter()
-        .filter(|t| !matches!(t, Tier::Go | Tier::Wasm))
+        .filter(|&t| t != Tier::Go)
         .collect()
 }
 
@@ -1057,6 +1056,7 @@ fn simd_exec_ent_any_bytes() {
 /// loops would raise this repeat's offset to 20 at position 5, and copy from before dst.
 #[test]
 #[cfg_attr(miri, ignore = "the vector loops don't run under Miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "requires panic = unwind")]
 fn simd_exec_ent_flat_head() {
     let (tok, z) = ([20 << 2 | 1, 0, 0, 0, 0, 0, 0, 0], [0u8; 8]);
     let c = Chunk {
