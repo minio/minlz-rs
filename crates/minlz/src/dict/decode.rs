@@ -129,8 +129,8 @@ thread_local! {
 /// The size, in sixteenths of the content size, from which a block of a dictionary whose content
 /// the scratch buffer doesn't hold loads it, or None if blocks always decode in place: for blocks
 /// of type 3; of type 5, which always decode in place; and of types 2 and 4 by
-/// [`in_place_class`](simd::in_place_class): with AVX-512, with AVX2 or NEON, with the Go loops
-/// or wasm.
+/// [`in_place_class`](simd::in_place_class): with AVX-512, with AVX2 or NEON, with the Go loops,
+/// with wasm.
 ///
 /// From timing (`examples/dict_decode.rs`, Zen 5; NEON not timed, taken to be as AVX2): with the
 /// content there, blocks of 1 KiB to 1 MiB of type 3 decode 0-15% faster after it, the copy of
@@ -138,10 +138,17 @@ thread_local! {
 /// the Go loops 15-60%. Blocks of type 4 with AVX2 and of type 5 gain nothing up to 32 KiB and
 /// lose up to 10% from 64 KiB on, as entries replace most copies from the content; with the Go
 /// loops type 4 gains up to 5%. Loading another content pays off from about these sizes, on one
-/// thread and on eight.
+/// thread and on eight. With wasm (wasmtime, one thread), blocks of type 2 gain 2-24% and of
+/// type 4 0-2%, but the content copies at native speed: loading another pays off for blocks of
+/// type 2 from a quarter of a content of 64 KiB, of 16 KiB sooner, and of type 4 only from
+/// 256 KiB, by 1-2%.
 const LOAD_T3: Option<usize> = Some(4);
-const LOAD_SIMD: [[Option<usize>; 2]; 3] =
-    [[Some(4), Some(8)], [Some(8), None], [Some(0), Some(16)]];
+const LOAD_SIMD: [[Option<usize>; 2]; 4] = [
+    [Some(4), Some(8)],
+    [Some(8), None],
+    [Some(0), Some(16)],
+    [Some(4), None],
+];
 
 /// The entry of [`LOAD_T3`] or [`LOAD_SIMD`] of blocks of type typ.
 fn load_from(typ: u8) -> Option<usize> {

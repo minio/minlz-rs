@@ -273,13 +273,15 @@ pub(crate) fn decode_dict_at(
 
 /// How the tier of this thread decodes blocks with a dictionary in place, which costs more than
 /// after the content: 0 with the AVX-512 tier, which runs the AVX2 loops in place; 1 with the
-/// AVX2 and NEON tiers, which have loops for it; 2 with the Go and wasm tiers, which run the
-/// slower loop of blocks with entries in place.
+/// AVX2 and NEON tiers, which have loops for it; 2 with the Go tier, which runs the slower loop
+/// of blocks with entries in place; 3 with the wasm tier, which has loops for it, but copies
+/// the content fast next to its decoding.
 pub(crate) fn in_place_class() -> usize {
     match Tier::current() {
         Tier::Avx512 | Tier::Avx512Esc => 0,
         Tier::Avx2 | Tier::Neon | Tier::NeonBatch => 1,
-        Tier::Go | Tier::Wasm => 2,
+        Tier::Go => 2,
+        Tier::Wasm => 3,
     }
 }
 
