@@ -18,6 +18,7 @@
 use core::cell::Cell;
 
 use super::exec::{Tier, exec_exact, load64};
+use super::table_cache::{CacheRef, Lookup, TableCache};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
@@ -33,6 +34,8 @@ use crate::xxh3::Hasher;
 pub(super) struct Tables {
     pv: pivco::Decoder,
     pub(super) tab: [pivco::Table; LITS + 1],
+    cache: TableCache,
+    cached: [Option<CacheRef>; LITS + 1],
     have: [bool; LITS + 1],
 }
 
@@ -60,9 +63,9 @@ struct LitRun {
     n: usize,
 }
 
-/// Decodes SIMD blocks (Go `simdDecoder`). It keeps its buffers between blocks: a thread
-/// decodes with a cached one, so decoding does not allocate after warmup.
-pub(super) struct Decoder {
+/// Decodes SIMD blocks (Go `simdDecoder`). It keeps its buffers between blocks so decoding
+/// does not allocate after warmup.
+pub(crate) struct Decoder {
     pub(super) tier: Tier,
     pub(super) t: Tables,
     pub(super) lits: Lits,
@@ -138,11 +141,18 @@ pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Resu
 }
 
 impl Decoder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Self::with_table_cache(0)
+    }
+
+    pub(crate) fn with_table_cache(max_bytes: usize) -> Self {
         let buf = |n| vec![0u8; n].into_boxed_slice();
         Decoder {
             tier: Tier::Go,
-            t: Tables::default(),
+            t: Tables {
+                cache: TableCache::new(max_bytes),
+                ..Tables::default()
+            },
             lits: Lits::default(),
             tok: buf(MAX_CHUNK + PAD),
             ll: buf(MAX_CHUNK + PAD),
@@ -150,6 +160,52 @@ impl Decoder {
             esc: buf(2 * MAX_CHUNK + PAD),
             h: Hasher::new(),
         }
+    }
+
+    pub(crate) fn clear_table_cache(&mut self) {
+        self.t.cache.clear();
+        self.t.cached = [None; LITS + 1];
+        self.t.have = [false; LITS + 1];
+    }
+
+    /// Decodes a SIMD block into `dst[start..start + size]`, truncating `dst` to `start` on error.
+    pub(crate) fn decode_at(
+        &mut self,
+        dst: &mut Vec<u8>,
+        start: usize,
+        size: usize,
+        block: &[u8],
+    ) -> Result<(), Error> {
+        let end = start + size;
+        if dst.len() < end {
+            dst.resize(end, 0);
+        } else {
+            dst.truncate(end);
+        }
+        self.tier = Tier::current();
+        if self.decode(&mut dst[start..end], block, false).is_none() {
+            dst.truncate(start);
+            return Err(Error::Corrupt("invalid SIMD block"));
+        }
+        Ok(())
+    }
+
+    /// Decodes a SIMD block into `dst` (which must have the decoded size) and returns its XXH3-64
+    /// hash when `hash` is true.
+    pub(crate) fn decode_hash(
+        &mut self,
+        dst: &mut [u8],
+        block: &[u8],
+        hash: bool,
+    ) -> Result<u64, Error> {
+        self.tier = Tier::current();
+        if hash {
+            self.h.reset();
+        }
+        if self.decode(dst, block, hash).is_none() {
+            return Err(Error::Corrupt("invalid SIMD block"));
+        }
+        Ok(if hash { self.h.sum64() } else { 0 })
     }
 
     /// Decodes block into dst, and adds dst to the hasher if hash.
@@ -193,6 +249,8 @@ impl Decoder {
     /// Starts the literal section sec of a block of size bytes, and returns the reader of its
     /// literal blocks.
     pub(super) fn literals<'a>(&mut self, sec: &'a [u8], size: usize) -> Option<Reader<'a>> {
+        self.t.cache.begin_block();
+        self.t.cached = [None; LITS + 1];
         self.t.have = Default::default();
         let (t, n) = rvarint(sec)?;
         if t > (sec.len() - n) as u64 {
@@ -441,24 +499,51 @@ impl Tables {
                 return None;
             }
         }
-        self.pv.decode(&mut buf[..n], data, &self.tab[k]).ok()?;
+        if let Some(idx) = self.cached[k] {
+            let (sched, r2s) = self.cache.get(idx);
+            self.pv.decode_raw(&mut buf[..n], data, sched, r2s).ok()?;
+        } else {
+            self.pv.decode(&mut buf[..n], data, &self.tab[k]).ok()?;
+        }
         Some((n, None))
     }
 
     /// Reads a new table for stream k from b and returns its size.
     pub(super) fn set_table(&mut self, k: usize, mode: usize, b: &[u8]) -> Option<usize> {
-        let mut lens = [0u8; 256];
         let n = if mode == CODE_LENS {
-            let n = CODE_BYTES[k];
-            unpack(&mut lens, b.get(..n)?);
+            CODE_BYTES[k]
+        } else if k == TOK {
+            11
+        } else {
+            LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }]
+                .n
+                .div_ceil(2)
+        };
+        let raw = b.get(..n)?;
+        let tag = ((k as u8) << 3) | (mode as u8);
+        let miss_key = if self.cache.enabled() {
+            match self.cache.lookup(tag, raw) {
+                Lookup::Hit(idx) => {
+                    self.cached[k] = Some(idx);
+                    self.have[k] = true;
+                    return Some(n);
+                }
+                Lookup::Miss(key) => Some(key),
+            }
+        } else {
+            None
+        };
+        self.cached[k] = None;
+
+        let mut lens = [0u8; 256];
+        if mode == CODE_LENS {
+            unpack(&mut lens, raw);
             if (k == LL || k == OFFC) && lens[0] != 0 {
                 return None;
             }
-            n
         } else if k == TOK {
             let mut g = [0u8; 22];
-            let n = g.len() / 2;
-            unpack(&mut g, b.get(..n)?);
+            unpack(&mut g, raw);
             if !complete(&g[..14]) || !complete(&g[14..18]) || !complete(&g[18..]) {
                 return None;
             }
@@ -470,23 +555,20 @@ impl Tables {
                     & ((gl + 15) >> 4).wrapping_neg()
                     & ((f + 15) >> 4).wrapping_neg();
             }
-            n
         } else {
             let lay = &LAYOUTS[if mode == DELTA_LENS { DELTA } else { k }];
             // Class 0xff, outside the stream's range, has length 0.
             let mut cl = [0u8; 256];
-            let n = lay.n.div_ceil(2);
-            if b.len() < n || lay.n & 1 != 0 && b[n - 1] >> 4 != 0 {
+            if lay.n & 1 != 0 && raw[n - 1] >> 4 != 0 {
                 return None;
             }
-            unpack(&mut cl, &b[..n]);
+            unpack(&mut cl, raw);
             // Branch-free: which classes have codes is data. x+15 has bit 4 set unless x is 0.
             for (v, &c) in lay.class[..2 * CODE_BYTES[k.min(LITS)]].iter().enumerate() {
                 let x = cl[c as usize];
                 lens[v] = (x + lay.inlen[v]) & ((x + 15) >> 4).wrapping_neg();
             }
-            n
-        };
+        }
         // Lengths are at most 22, a class length of 15 plus an in-class length of up to 7, so
         // adding 15 to a byte doesn't carry out of it, and the sum of 8 lengths fits a byte.
         // used misses lengths above 16, but set_lengths rejects any length above 11.
@@ -499,6 +581,9 @@ impl Tables {
         // pivco accepts any length for a lone value.
         if used == 1 && sum != 1 || self.tab[k].set_lengths(&lens).is_err() {
             return None;
+        }
+        if let Some(key) = miss_key {
+            self.cached[k] = self.cache.insert(key, tag, raw, &self.tab[k]);
         }
         self.have[k] = true;
         Some(n)

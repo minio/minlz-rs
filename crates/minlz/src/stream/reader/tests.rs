@@ -2410,3 +2410,65 @@ fn decode_concurrent_callback_panic_returns() {
         "decode_concurrent must unwind, not hang"
     );
 }
+
+#[test]
+fn reader_table_cache_roundtrip_reset_and_concurrent() {
+    let n = if cfg!(miri) { 16 << 10 } else { 256 << 10 };
+    let mut src = Vec::with_capacity(n);
+    for i in 0u32.. {
+        let line = format!("ts=2026-12-19 seq={i:06} ok=true payload=abcdefghij\n");
+        if src.len() + line.len() > n {
+            src.extend_from_slice(&line.as_bytes()[..n - src.len()]);
+            break;
+        }
+        src.extend_from_slice(line.as_bytes());
+    }
+    let mut w = crate::stream::WriterBuilder::new()
+        .level(crate::Level::FastestSimd)
+        .block_size(32 << 10)
+        .build(Vec::new())
+        .unwrap();
+    w.write_all(&src).unwrap();
+    let stream = w.finish().unwrap();
+
+    // Single-threaded reader with table_cache + reset + clear_table_cache.
+    let mut r = ReaderBuilder::new()
+        .table_cache(64 << 10)
+        .build(Cursor::new(&stream))
+        .unwrap();
+    let mut out = Vec::new();
+    r.read_to_end(&mut out).unwrap();
+    assert_eq!(out, src);
+
+    // Warm pass after reset.
+    r.reset(Cursor::new(&stream));
+    out.clear();
+    r.read_to_end(&mut out).unwrap();
+    assert_eq!(out, src);
+
+    // Clear cache and decode again.
+    r.clear_table_cache();
+    r.reset(Cursor::new(&stream));
+    out.clear();
+    r.read_to_end(&mut out).unwrap();
+    assert_eq!(out, src);
+
+    // Corrupt hash still rejected when using cached SIMD decoder.
+    let mut bad = stream.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0x80;
+    r.reset(Cursor::new(&bad));
+    out.clear();
+    assert!(r.read_to_end(&mut out).is_err());
+
+    // Concurrent decode with per-worker table cache budget.
+    if !cfg!(miri) {
+        let res = ReaderBuilder::new()
+            .table_cache(128 << 10)
+            .build(Cursor::new(&stream))
+            .unwrap()
+            .decode_concurrent(Vec::new(), 4)
+            .unwrap();
+        assert_eq!(res.writer, src);
+    }
+}

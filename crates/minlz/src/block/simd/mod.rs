@@ -29,10 +29,12 @@ mod exec_avx512;
 mod exec_neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
 mod exec_wasm;
+mod table_cache;
 
-pub(crate) use decode::{decode_simd, decode_simd_hash};
+pub(crate) use decode::{Decoder, decode_simd, decode_simd_hash};
 #[cfg(fuzzing)]
 pub(crate) use exec::fuzz_tiers;
+pub(crate) use table_cache::MIN_CACHE_BYTES;
 
 use super::format::get_uvarint;
 use crate::Error;

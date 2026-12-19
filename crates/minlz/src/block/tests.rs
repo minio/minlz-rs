@@ -2076,3 +2076,133 @@ fn ultra_offsets() {
         }
     }
 }
+
+#[test]
+fn decoder_api_send_debug_lazy_and_errors() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Decoder>();
+
+    let mut d = Decoder::with_table_cache(32 << 10);
+    assert!(format!("{d:?}").contains("table_cache_bytes"));
+    assert!(d.simd.is_none());
+
+    // Classic and literal blocks do not allocate the SIMD decoder.
+    let mut enc = Vec::new();
+    let src = b"classic block test data repeating repeating repeating repeating!";
+    encode(&mut enc, src, Level::Fastest).unwrap();
+    let mut dst = Vec::new();
+    d.decode(&mut dst, &enc).unwrap();
+    assert_eq!(dst, src);
+    assert!(d.simd.is_none());
+
+    // Literal block.
+    let mut lit = Vec::new();
+    encode(&mut lit, b"hi", Level::Fastest).unwrap();
+    d.append_decoded(&mut dst, &lit).unwrap();
+    assert_eq!(&dst[src.len()..], b"hi");
+    assert!(d.simd.is_none());
+
+    // clear_table_cache before SIMD allocation is a no-op.
+    d.clear_table_cache();
+    assert!(d.simd.is_none());
+
+    // SIMD block allocates lazily.
+    let mut simd_src = Vec::with_capacity(4096);
+    for i in 0..128u32 {
+        simd_src.extend_from_slice(&format!("row={i:04},val=abcdef,ok=1\n").into_bytes());
+    }
+    let mut simd_enc = Vec::new();
+    encode(&mut simd_enc, &simd_src, Level::FastestSimd).unwrap();
+    d.decode(&mut dst, &simd_enc).unwrap();
+    assert_eq!(dst, simd_src);
+    assert!(d.simd.is_some());
+
+    // Error behavior: decode empties dst; append_decoded preserves existing prefix.
+    let corrupt_hdr = [0u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    dst.clear();
+    dst.extend_from_slice(b"keep-me");
+    assert!(d.decode(&mut dst, &corrupt_hdr).is_err());
+    assert!(dst.is_empty());
+
+    dst.extend_from_slice(b"keep-me");
+    assert!(d.append_decoded(&mut dst, &corrupt_hdr).is_err());
+    assert_eq!(dst, b"keep-me");
+
+    // Corrupt SIMD body after valid header: append_decoded keeps prefix, decode empties dst.
+    let mut bad_simd = simd_enc[..simd_enc.len() - 1].to_vec();
+    for b in &mut bad_simd[4..] {
+        *b ^= 0xaa;
+    }
+    if decode(&mut Vec::new(), &bad_simd).is_err() {
+        dst.clear();
+        dst.extend_from_slice(b"prefix:");
+        assert!(d.append_decoded(&mut dst, &bad_simd).is_err());
+        assert_eq!(dst, b"prefix:");
+        assert!(d.decode(&mut dst, &bad_simd).is_err());
+        assert!(dst.is_empty());
+    }
+
+    // clear_table_cache drops cached entries cleanly and subsequent decodes still succeed.
+    d.clear_table_cache();
+    d.decode(&mut dst, &simd_enc).unwrap();
+    assert_eq!(dst, simd_src);
+}
+
+#[test]
+fn decoder_table_cache_matches_free_decode() {
+    let mut rng = Xor64::new(0x5050);
+    let n_blocks = if cfg!(miri) { 8 } else { 80 };
+    let mut valid_blocks = Vec::with_capacity(n_blocks);
+    let mut srcs = Vec::with_capacity(n_blocks);
+    for i in 0..n_blocks {
+        let len = 512 + (rng.next() as usize % 3072);
+        let mut s = Vec::with_capacity(len);
+        // Mix structured text, binary deltas, and repeated patterns across blocks so tables repeat.
+        let pat = match i % 4 {
+            0 => b"{\"id\":1234,\"status\":\"ok\",\"msg\":\"hello world\"}\n".as_slice(),
+            1 => b"2026-12-19 INFO worker=4 latency_us=142 bytes=4096\n".as_slice(),
+            2 => &[0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            _ => b"The quick brown fox jumps over the lazy dog. ".as_slice(),
+        };
+        while s.len() < len {
+            let take = (len - s.len()).min(pat.len());
+            s.extend_from_slice(&pat[..take]);
+            if (rng.next() & 7) == 0 && s.len() < len {
+                s.push((rng.next() & 0xff) as u8);
+            }
+        }
+        let level = match i % 3 {
+            0 => Level::FastestSimd,
+            1 => Level::BalancedSimd,
+            _ => Level::FastestSimdDelta,
+        };
+        let mut enc = Vec::new();
+        encode(&mut enc, &s, level).unwrap();
+        valid_blocks.push(enc);
+        srcs.push(s);
+    }
+
+    for cap in [0, 8 << 10, 32 << 10, 256 << 10] {
+        let mut dec = Decoder::with_table_cache(cap);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        // Two passes: cold insert/evict + warm hits/promotions.
+        for _pass in 0..2 {
+            for (i, blk) in valid_blocks.iter().enumerate() {
+                dec.decode(&mut got, blk).unwrap();
+                assert_eq!(got, srcs[i], "cap={cap} block={i}");
+                // Interleave a mutated corrupt block and confirm parity with free decode().
+                if i % 7 == 0 && blk.len() > 6 {
+                    let mut mut_blk = blk.clone();
+                    let pos = 2 + (rng.next() as usize % (mut_blk.len() - 2));
+                    mut_blk[pos] ^= 1 << (rng.next() & 7);
+                    let r_got = dec.decode(&mut got, &mut_blk);
+                    let r_want = decode(&mut want, &mut_blk);
+                    assert_eq!(r_got.is_ok(), r_want.is_ok(), "cap={cap} mutated block={i}");
+                    if r_got.is_ok() {
+                        assert_eq!(got, want, "cap={cap} mutated output mismatch block={i}");
+                    }
+                }
+            }
+        }
+    }
+}

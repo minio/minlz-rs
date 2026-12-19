@@ -53,6 +53,7 @@ const USER_CB_COUNT: usize = (MAX_USER_NON_SKIPPABLE_CHUNK - MIN_USER_SKIPPABLE_
 #[must_use]
 pub struct ReaderBuilder {
     max_block_size: usize,
+    table_cache_bytes: usize,
     ignore_stream_id: bool,
     ignore_crc: bool,
     callbacks: [Option<UserChunkCb>; USER_CB_COUNT],
@@ -64,6 +65,7 @@ impl Default for ReaderBuilder {
     fn default() -> Self {
         Self {
             max_block_size: MAX_BLOCK_SIZE,
+            table_cache_bytes: 0,
             ignore_stream_id: false,
             ignore_crc: false,
             callbacks: std::array::from_fn(|_| None),
@@ -106,6 +108,16 @@ impl ReaderBuilder {
     /// Faster, but invalid streams may decode to garbage.
     pub fn ignore_crc(mut self) -> Self {
         self.ignore_crc = true;
+        self
+    }
+
+    /// Bound the compiled SIMD-block Huffman table cache to roughly `max_bytes`.
+    ///
+    /// Defaults to `0` (disabled). Values below 8 KiB disable caching. Allocated lazily on the
+    /// first SIMD chunk and preserved across [`Reader::reset`]. In [`Reader::decode_concurrent`],
+    /// the budget is divided evenly across worker threads.
+    pub fn table_cache(mut self, max_bytes: usize) -> Self {
+        self.table_cache_bytes = max_bytes;
         self
     }
 
@@ -213,6 +225,9 @@ pub struct Reader<R> {
     pub(super) stream_start: RangeInclusive<u64>,
     pub(super) ignore_stream_id: bool,
     pub(super) ignore_crc: bool,
+    pub(super) table_cache_bytes: usize,
+    /// Caller-owned SIMD decoder, allocated lazily only when `table_cache_bytes > 0`.
+    pub(super) simd_dec: Option<Box<simd::Decoder>>,
     /// Sticky error.  Once set, every subsequent read returns it.
     pub(super) err: Option<io::Error>,
     pub(super) callbacks: [Option<UserChunkCb>; USER_CB_COUNT],
@@ -242,8 +257,17 @@ impl<R: Read> Reader<R> {
             stream_start: 0..=0,
             ignore_stream_id: b.ignore_stream_id,
             ignore_crc: b.ignore_crc,
+            table_cache_bytes: b.table_cache_bytes,
+            simd_dec: None,
             err: None,
             callbacks: b.callbacks,
+        }
+    }
+
+    /// Drops any cached SIMD-block Huffman tables and releases their backing allocations.
+    pub fn clear_table_cache(&mut self) {
+        if let Some(d) = self.simd_dec.as_deref_mut() {
+            d.clear_table_cache();
         }
     }
 
@@ -668,7 +692,18 @@ impl<R: Read> Reader<R> {
         self.decoded.resize(dlen, 0);
         self.decoded_pos = 0;
         let payload = &self.buf[..chunk_len];
-        decode_simd_chunk(
+        let dec = if self.table_cache_bytes >= simd::MIN_CACHE_BYTES {
+            let cap = self.table_cache_bytes;
+            Some(
+                self.simd_dec
+                    .get_or_insert_with(|| Box::new(simd::Decoder::with_table_cache(cap)))
+                    .as_mut(),
+            )
+        } else {
+            None
+        };
+        decode_simd_chunk_with(
+            dec,
             &mut self.decoded,
             payload,
             &payload[block..],
@@ -829,13 +864,18 @@ pub(crate) fn simd_chunk_header(payload: &[u8], max_block: usize) -> Result<(usi
 /// Decodes `block`, the SIMD block of `payload`, to `dst`, which must have the decoded size
 /// (Go `decodeSIMDChunk`). Unless `ignore_hash` is set, the decoded data must match the hash
 /// of `payload`.
-pub(super) fn decode_simd_chunk(
+pub(super) fn decode_simd_chunk_with(
+    dec: Option<&mut simd::Decoder>,
     dst: &mut [u8],
     payload: &[u8],
     block: &[u8],
     ignore_hash: bool,
 ) -> Result<()> {
-    let h = simd::decode_simd_hash(dst, block, !ignore_hash).map_err(Error::Block)?;
+    let h = match dec {
+        Some(d) => d.decode_hash(dst, block, !ignore_hash),
+        None => simd::decode_simd_hash(dst, block, !ignore_hash),
+    }
+    .map_err(Error::Block)?;
     if !ignore_hash && payload[..SIMD_HASH_SIZE] != h.to_le_bytes() {
         return Err(Error::Crc.into());
     }
