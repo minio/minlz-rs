@@ -187,6 +187,7 @@ fn with_and_without() {
 /// of each kind of a block, before a new table becomes the current one, at every SIMD level with
 /// the tables built for it, and some streams take dictionary tables.
 #[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn model() {
     use super::super::tests::records;
     let d = Dict::from_content(&records(1, 32 << 10), None).unwrap();

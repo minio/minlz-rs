@@ -494,6 +494,7 @@ fn build_stream() {
 /// the whole input to fewer bytes with the content it stores.
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn whole_input() {
     let content = 4 << 10;
     let (size, block, levels) = (512 << 10, 32 << 10, [Level::Fastest, Level::BalancedSimd]);
@@ -732,6 +733,7 @@ fn read_at() {
 
 /// `parallel` returns an error of its function, after which no more calls start.
 #[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn parallel_error() {
     let calls = std::sync::atomic::AtomicUsize::new(0);
     for workers in [1, 4] {

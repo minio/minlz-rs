@@ -489,6 +489,8 @@ mod tests {
         };
         let d = Dict::from_content(&content(8, cl), None).unwrap();
         let mut dec = d.decoder();
+        // Without threads (wasm32), tests run on one thread and leave its scratch buffer filled.
+        SCRATCH.take();
         for typ in [2, 3] {
             let mut b = vec![0];
             block::format::put_uvarint(&mut b, typ << 24 | size as u64);

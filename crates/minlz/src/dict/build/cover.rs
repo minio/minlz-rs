@@ -221,15 +221,7 @@ pub(super) fn optimize(
             done.push((i, scores));
         }
     };
-    let mut done: Vec<_> = thread::scope(|s| {
-        let workers: Vec<_> = (0..o.workers.clamp(1, cands.len()))
-            .map(|_| s.spawn(work))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap())
-            .collect()
-    });
+    let mut done = on_workers(o.workers.clamp(1, cands.len()), work);
     done.sort_unstable_by_key(|c| c.0);
     let mut best: Vec<Option<(i64, usize)>> = vec![None; levels];
     for (i, scores) in done {
@@ -291,15 +283,7 @@ pub(super) fn candidates(
                 done.push((i, t.build(size, c.k, &mut freqs, &mut seg)));
             }
         };
-        let mut done: Vec<_> = thread::scope(|s| {
-            let workers: Vec<_> = (0..o.workers.clamp(1, cands.len()))
-                .map(|_| s.spawn(work))
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().unwrap())
-                .collect()
-        });
+        let mut done = on_workers(o.workers.clamp(1, cands.len()), work);
         done.sort_unstable_by_key(|c| c.0);
         all.extend(done.into_iter().map(|(i, content)| (content, cands[i])));
     }
@@ -307,6 +291,21 @@ pub(super) fn candidates(
         return Err(Error::Params);
     }
     Ok(all)
+}
+
+/// Runs work on k threads and returns what they did. One runs on this thread, as targets without
+/// threads, such as wasm32, need.
+fn on_workers<T: Send>(k: usize, work: impl Fn() -> Vec<T> + Sync) -> Vec<T> {
+    if k == 1 {
+        return work();
+    }
+    thread::scope(|s| {
+        let workers: Vec<_> = (0..k).map(|_| s.spawn(&work)).collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    })
 }
 
 /// The training data and its d-mer counts for one d.

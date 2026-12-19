@@ -245,6 +245,7 @@ fn golden_fast_cover() {
 }
 
 #[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn golden_optimize() {
     for &(input, size, o, want) in OPTIMIZE {
         let (data, lens) = join(&samples(input));
@@ -334,6 +335,7 @@ fn uncovered(content: &[u8], test: &[&[u8]], level: usize) -> i64 {
 }
 
 #[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn optimize_candidates() {
     const SIZE: usize = 8 << 10;
     let s = records(800);

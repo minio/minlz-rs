@@ -672,10 +672,13 @@ fn check_stream(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
             .build(stream)
             .unwrap()
     };
-    let mut got = Vec::new();
-    r().decode_concurrent(&mut got, 4)
-        .unwrap_or_else(|e| panic!("{name}: decode_concurrent: {e}"));
-    assert!(got == want, "{name}: decode_concurrent");
+    // wasm32-wasip1 has no threads for decode_concurrent.
+    if !cfg!(target_arch = "wasm32") {
+        let mut got = Vec::new();
+        r().decode_concurrent(&mut got, 4)
+            .unwrap_or_else(|e| panic!("{name}: decode_concurrent: {e}"));
+        assert!(got == want, "{name}: decode_concurrent");
+    }
     let off = want.len() / 3;
     let mut rs = r();
     rs.skip(off as u64)
@@ -724,12 +727,14 @@ fn streams_decode() {
         if let Some(d) = ds.first() {
             let e = read_all(stream, &[]).unwrap_err();
             assert!(is_missing(&e, d.id()), "{file}: {e}");
-            let e = ReaderBuilder::new()
-                .build(stream)
-                .unwrap()
-                .decode_concurrent(std::io::sink(), 2)
-                .unwrap_err();
-            assert!(is_missing(&e, d.id()), "{file}: decode_concurrent: {e}");
+            if !cfg!(target_arch = "wasm32") {
+                let e = ReaderBuilder::new()
+                    .build(stream)
+                    .unwrap()
+                    .decode_concurrent(std::io::sink(), 2)
+                    .unwrap_err();
+                assert!(is_missing(&e, d.id()), "{file}: decode_concurrent: {e}");
+            }
             let e = ReaderBuilder::new()
                 .build(stream)
                 .unwrap()

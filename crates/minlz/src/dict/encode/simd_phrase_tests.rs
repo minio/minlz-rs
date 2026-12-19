@@ -370,6 +370,7 @@ fn simd_phrases_cases() {
 /// phrase book encode as one does, also while they build its indexes.
 #[test]
 #[cfg_attr(miri, ignore = "threads")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn simd_phrases_concurrent() {
     let content = records(1, 32 << 10);
     let recs = records(2, 64 << 10);

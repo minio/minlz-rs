@@ -389,6 +389,7 @@ fn held(d: &Dict) -> usize {
 /// TestDictEncodeConcurrent: threads that share a dictionary encode as one does.
 #[test]
 #[cfg_attr(miri, ignore = "threads")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn encode_concurrent() {
     let d = new_dict(&records(1, 32 << 10), Some(1000));
     let recs = records(2, 64 << 10);
@@ -430,6 +431,7 @@ fn encode_concurrent() {
 /// Threads encode as one does while another changes the limit of idle tables, which the pools
 /// keep to once it stays put.
 #[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn encode_while_limit_changes() {
     let (levels, miri) = (test_levels(), cfg!(miri));
     let (threads, rounds) = if miri { (2, 1) } else { (8, 10) };

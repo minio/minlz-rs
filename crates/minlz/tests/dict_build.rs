@@ -614,29 +614,31 @@ fn vectors() {
     // took about 4 GB in debug builds.
     const CASES: usize = 4;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let checked: usize = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..CASES)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut n = 0;
-                    while let Some(&(c, effort)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let builds = rust_builds(c, effort, cpus.div_ceil(CASES));
-                        let levels: Vec<Level> = builds.iter().map(|b| b.level).collect();
-                        assert_eq!(levels, c.levels, "{} {effort}", c.name);
-                        for b in &builds {
-                            let got = masked(&line(c.name, effort, b));
-                            let key = format!("{} {effort} {} ", c.name, b.level as i32);
-                            let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
-                            assert_eq!(Some(got), w, "{VECTORS}");
-                        }
-                        n += builds.len();
-                    }
-                    n
-                })
-            })
-            .collect();
-        workers.into_iter().map(|w| w.join().unwrap()).sum()
-    });
+    let work = || {
+        let mut n = 0;
+        while let Some(&(c, effort)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let builds = rust_builds(c, effort, cpus.div_ceil(CASES));
+            let levels: Vec<Level> = builds.iter().map(|b| b.level).collect();
+            assert_eq!(levels, c.levels, "{} {effort}", c.name);
+            for b in &builds {
+                let got = masked(&line(c.name, effort, b));
+                let key = format!("{} {effort} {} ", c.name, b.level as i32);
+                let w = want.lines().find(|l| l.starts_with(&key)).map(masked);
+                assert_eq!(Some(got), w, "{VECTORS}");
+            }
+            n += builds.len();
+        }
+        n
+    };
+    // wasm32-wasip1 has no threads.
+    let checked: usize = if cfg!(target_arch = "wasm32") {
+        work()
+    } else {
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..CASES).map(|_| s.spawn(work)).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        })
+    };
     assert!(checked > 0);
 }
 
