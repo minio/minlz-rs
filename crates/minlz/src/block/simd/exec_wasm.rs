@@ -1008,7 +1008,7 @@ macro_rules! ent_fns {
 
 ent_fns! {
     /// Runs up to n operations of a chunk with entries, from bit pos of raw, and returns how
-    /// many it ran (Go `simdExecEntNEON`).
+    /// many it ran, as `exec_ent_neon` does.
     exec_ent_wasm = <false, false, false>;
     /// [`exec_ent_wasm`] for chunks with delta literals.
     exec_ent_delta_wasm = <true, false, false>;
@@ -1018,8 +1018,7 @@ ent_fns! {
     /// [`exec_ent_flat_wasm`] for chunks with delta literals.
     exec_ent_flat_delta_wasm = <true, true, false>;
     /// [`exec_ent_wasm`] for any chunk of a block whose content stays in place, with PAD
-    /// readable bytes after it: dst is the output, which starts at position cl (Go
-    /// `simdExecRelocNEON`).
+    /// readable bytes after it: dst is the output, which starts at position cl.
     exec_reloc_wasm = <false, false, true>;
     /// [`exec_reloc_wasm`] for chunks with delta literals.
     exec_reloc_delta_wasm = <true, false, true>;
