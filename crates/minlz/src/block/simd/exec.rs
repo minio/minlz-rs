@@ -976,6 +976,9 @@ fn ent_check<'a>(
     // The AVX-512 loops raise the offsets of flat runs to 32 without clamping them.
     assert!(!c.flat || st[0] >= MAX_LEN);
     assert!(cx.cont.is_none_or(|b| o > 0 && b.len() >= o + PAD));
+    // Not checked: a repeat offset st[2] of at least 1. With 0, the loops would copy a match
+    // from its own position, which exec_ent flags as one at position 0 (r == 0). Blocks start
+    // with Dict::repeat, at least 1, and offsets decode to 1 or more, so it can't happen.
     let b = cx.book.unwrap_or(Book::EMPTY);
     debug_assert!(b.dir.len() == b.mask + 1 && b.buf.len() >= PAD);
     b

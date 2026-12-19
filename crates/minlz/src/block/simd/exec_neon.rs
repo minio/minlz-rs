@@ -584,6 +584,9 @@ impl<'a> EntLoop<'a> {
         cont: *const u8,
         cl: usize,
     ) -> Self {
+        // The address of position 0. clamp and reloc compare addresses with it and with out, so
+        // out must be at least cl, or it wraps and they go wrong. cl is at most 128 KiB, below
+        // any aarch64 heap; the wasm loops compare positions instead.
         let dst = out.wrapping_sub(cl);
         // Sources before the output are read in the content, at their address plus DELTA, as
         // in Go: from another allocation, so through exposed provenance.
