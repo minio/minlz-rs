@@ -1703,3 +1703,187 @@ fn ultra_fallback_gate() {
     );
     assert!(decode_block(&ultra) == Ok(hex), "roundtrip mismatch");
 }
+
+/// Checks that `limited_lens`'s closed forms (n <= 4) and unconstrained Huffman fast path
+/// produce bit-identical lengths to package-merge (`limited_lens_pm`), including on ties and
+/// tight per-symbol limits.
+#[test]
+fn limited_lens_matches_package_merge() {
+    fn reference_pm(w: &[u64], lim: &[u8]) -> Vec<u8> {
+        let mut l = vec![0u8; w.len()];
+        let mut sym = [0u8; 24];
+        let (mut n, mut max_lim) = (0usize, 0u8);
+        for (i, &x) in w.iter().enumerate() {
+            if x > 0 {
+                sym[n] = i as u8;
+                n += 1;
+                max_lim = max_lim.max(lim[i]);
+            }
+        }
+        if n < 2 {
+            for (li, &wi) in l.iter_mut().zip(w) {
+                if wi > 0 || n < 2 {
+                    if wi == 0 {
+                        n += 1;
+                    }
+                    *li = 1;
+                }
+            }
+            return l;
+        }
+        let s = &mut sym[..n];
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && w[s[j] as usize] < w[s[j - 1] as usize] {
+                s.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        limited_lens_pm(n, max_lim, s, w, lim, &mut l);
+        l
+    }
+
+    fn check(w: &[u64], lim: &[u8]) {
+        let mut got = vec![0u8; w.len()];
+        limited_lens(w, lim, &mut got);
+        let want = reference_pm(w, lim);
+        assert_eq!(got, want, "w={w:?} lim={lim:?}");
+    }
+
+    // Exhaustive small weight sets for n = 3 (including all ties and permutations) across limits.
+    for a in 1..=6u64 {
+        for b in 1..=6u64 {
+            for c in 1..=6u64 {
+                check(&[a, b, c], &[11, 11, 11]);
+                check(&[a, b, c], &[2, 2, 2]);
+                check(&[a, 0, b, 0, c], &[3, 11, 2, 11, 3]);
+            }
+        }
+    }
+
+    // Exhaustive weight sets for n = 4 (all 6^4 = 1,296 ordered tuples: ties, permutations, etc.).
+    for a in 1..=6u64 {
+        for b in 1..=6u64 {
+            for c in 1..=6u64 {
+                for d in 1..=6u64 {
+                    check(&[a, b, c, d], &[11, 11, 11, 11]);
+                    check(&[a, b, c, d], &[3, 3, 3, 3]);
+                    check(&[a, b, c, d], &[2, 2, 2, 2]);
+                    check(&[a, b, c, d], &[2, 3, 2, 3]);
+                }
+            }
+        }
+    }
+
+    // Exhaustive non-decreasing weight sets for n = 5 (every tie shape + tight limits).
+    for a in 1..=5u64 {
+        for b in a..=5u64 {
+            for c in b..=5u64 {
+                for d in c..=5u64 {
+                    for e in d..=5u64 {
+                        check(&[a, b, c, d, e], &[11; 5]);
+                        check(&[a, b, c, d, e], &[3, 3, 3, 4, 4]);
+                        check(&[e, d, c, b, a], &[11; 5]);
+                    }
+                }
+            }
+        }
+    }
+
+    // Randomized sweep over n = 1..=24 with heavy ties, skewed weights, >u32::MAX weights, and
+    // real LAYOUTS limits.
+    let mut rng = Rng(0x1234_5678);
+    let max_cases = if cfg!(miri) { 200 } else { 5_000 };
+    let (mut checked_multi, mut checked_large) = (0usize, 0usize);
+    for case in 0..max_cases {
+        let len = 1 + rng.intn(24);
+        let mut w = vec![0u64; len];
+        let mut lim = vec![0u8; len];
+        let mode = case % 5;
+        let tight_lims = case & 1 != 0;
+        for i in 0..len {
+            if rng.intn(4) == 0 {
+                w[i] = 0;
+            } else {
+                w[i] = match mode {
+                    0 => 1 + (rng.intn(5) as u64),             // heavy ties
+                    1 => 1u64 << rng.intn(12),                 // powers of 2
+                    2 => 1 + (rng.intn(1000) as u64),          // general
+                    3 => (1u64 << 31) + (rng.intn(10) as u64), // sum > u32::MAX
+                    _ => {
+                        // Fibonacci-like deep trees
+                        let k = rng.intn(16);
+                        [
+                            1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987,
+                        ][k]
+                    }
+                };
+            }
+            lim[i] = if tight_lims {
+                (3 + rng.intn(9)) as u8 // 3..=11 (mix of tight binding and infeasible)
+            } else {
+                (5 + rng.intn(7)) as u8 // 5..=11 (always Kraft-feasible for len <= 24)
+            };
+        }
+        // Feasible length limits l[i] <= lim[i] require Kraft sum sum(2^-lim[i]) <= 1, i.e.,
+        // sum(2^(11 - lim[i])) <= 2^11.
+        let active = w.iter().filter(|&&x| x > 0).count();
+        let cap: u64 = w
+            .iter()
+            .zip(&lim)
+            .filter(|&(&x, _)| x > 0)
+            .map(|(_, &li)| 1u64 << (11 - li))
+            .sum();
+        if active <= 1 || cap <= (1u64 << 11) {
+            check(&w, &lim);
+            if active >= 2 {
+                checked_multi += 1;
+                if mode == 3 {
+                    checked_large += 1;
+                }
+            }
+        }
+        // Also pin non-uniform limits tightly to the unconstrained depths (boundary of the
+        // two-queue fast path, with heavy ties).
+        if mode == 0 && active >= 3 {
+            let unconstrained = reference_pm(&w, &vec![11u8; len]);
+            let tight: Vec<u8> = unconstrained
+                .iter()
+                .map(|&d| {
+                    if d == 0 {
+                        11
+                    } else {
+                        (d + rng.intn(2) as u8).min(11)
+                    }
+                })
+                .collect();
+            check(&w, &tight);
+        }
+    }
+    assert!(
+        checked_multi > max_cases / 2 && checked_large > max_cases / 20,
+        "too few randomized cases ran: multi={checked_multi} large={checked_large}"
+    );
+    // Precomputed Layout::lim matches dynamic MAX_CODE_LEN - max(inlen), and limited_lens matches
+    // package-merge on all real SIMD stream layout limits.
+    for lay in &LAYOUTS {
+        let mut max_in = [0u8; 24];
+        for (v, &c) in lay.class.iter().enumerate() {
+            if c != 0xff {
+                max_in[c as usize] = max_in[c as usize].max(lay.inlen[v]);
+            }
+        }
+        for (&lim, &mi) in lay.lim[..lay.n].iter().zip(&max_in) {
+            assert_eq!(lim, pivco::MAX_CODE_LEN as u8 - mi);
+        }
+        for _ in 0..200 {
+            let mut w = vec![0u64; lay.n];
+            for wi in &mut w {
+                if rng.intn(3) != 0 {
+                    *wi = 1 + (rng.intn(20) as u64);
+                }
+            }
+            check(&w, &lay.lim[..lay.n]);
+        }
+    }
+}
