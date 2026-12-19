@@ -15,7 +15,7 @@
 use super::encode::SCRATCH_ALIGN;
 use super::kernel::{
     ARENA_SLACK, FLAG_DST, KIND_BOTH, KIND_FLAT, KIND_LEAF_LEFT, OP_CC, OP_COPY, OP_CV, OP_V512,
-    OP_VV, Op, Program, Rec, Tier, load16, load64, vert_split,
+    OP_VV, Op, Program, R2S_LEN, Rec, Tier, load16, load64, vert_split,
 };
 use super::{
     ERR_GEOMETRY, ERR_MERGE, ERR_PADDING, ERR_SINGLE, ERR_SPLIT, ERR_TRAILING, ERR_TRUNCATED,
@@ -80,16 +80,43 @@ impl Decoder {
     /// exactly a block of dst.len() symbols as [`Encoder::encode`](super::Encoder::encode)
     /// writes it. On error, `dst` holds unspecified bytes.
     pub fn decode(&mut self, dst: &mut [u8], src: &[u8], t: &Table) -> Result<(), Error> {
+        if !t.valid() {
+            return Err(Error::InvalidTable);
+        }
+        self.decode_parts(dst, src, t.recs(), t.r2s())
+    }
+
+    /// Decodes a block using pre-built `sched` and `r2s` slices from a validated [`Table`].
+    #[inline]
+    pub(crate) fn decode_raw(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        sched: &[Rec],
+        r2s: &[u8; R2S_LEN],
+    ) -> Result<(), Error> {
+        if sched.is_empty() {
+            return Err(Error::InvalidTable);
+        }
+        self.decode_parts(dst, src, sched, r2s)
+    }
+
+    #[inline(always)]
+    fn decode_parts(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        sched: &[Rec],
+        r2s: &[u8; R2S_LEN],
+    ) -> Result<(), Error> {
         let n = dst.len();
         if n == 0 || n > MAX_BLOCK_SIZE {
             return Err(Error::BlockSize);
         }
-        if !t.valid() {
-            return Err(Error::InvalidTable);
-        }
         self.setup();
         let mut pl = Planner {
-            t,
+            sched,
+            r2s,
             input: src,
             ops: &mut self.ops,
             nops: 0,
@@ -110,7 +137,7 @@ impl Decoder {
             input: src,
             arena: &mut self.arena[off..off + ARENA_SIZE],
             dst,
-            r2s: Some(&t.r2s),
+            r2s: Some(r2s),
         };
         #[cfg(any(test, fuzzing))]
         RAN.set(Some(self.tier));
@@ -122,7 +149,8 @@ impl Decoder {
 /// with its buffer placement (`pivco_decode` and `codec_decode_subtree` in
 /// `src/pivco_huffman_codec.c`). All ops run once the whole block is parsed.
 struct Planner<'a> {
-    t: &'a Table,
+    sched: &'a [Rec],
+    r2s: &'a [u8; R2S_LEN],
     /// The block.
     input: &'a [u8],
     ops: &'a mut [Op],
@@ -139,7 +167,7 @@ impl<'a> Planner<'a> {
         if k == 0 {
             return Ok(());
         }
-        let r = self.t.sched[rec];
+        let r = self.sched[rec];
         let root = depth == 0;
         let fl = if root { FLAG_DST } else { 0 };
         let kind = r.kind();
@@ -148,8 +176,8 @@ impl<'a> Planner<'a> {
             KIND_BOTH => {
                 let (b, bm) = self.bitmap(k)?;
                 let (p, q) = (
-                    self.t.r2s[usize::from(r.param)],
-                    self.t.r2s[usize::from(r.param) + 1],
+                    self.r2s[usize::from(r.param)],
+                    self.r2s[usize::from(r.param) + 1],
                 );
                 // Equal leaves mean a single-symbol table, whose bitmap upstream writes as zeros.
                 if p == q && ones(b) != 0 {
@@ -175,7 +203,7 @@ impl<'a> Planner<'a> {
             // The right child decodes in place into the tail of out.
             let (rr, tmp) = if root { (0, kr) } else { (out + kl, tmp) };
             self.node(rec + 1, kr, rr, tmp, depth + 1)?;
-            (OP_CV, self.t.r2s[usize::from(r.param)], 0, rr)
+            (OP_CV, self.r2s[usize::from(r.param)], 0, rr)
         } else {
             // The larger child (first on the wire, ties left) decodes in place at
             // out+ksmall, the smaller one into tmp with out as its partner.

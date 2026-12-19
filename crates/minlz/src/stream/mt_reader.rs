@@ -40,7 +40,7 @@ use super::format::{
 };
 use super::mt_pool::BufferPool;
 use super::reader::{
-    Reader, decode_simd_chunk, min_lz_chunk_len, read_eof_size, read_stream_identifier,
+    Reader, decode_simd_chunk_with, min_lz_chunk_len, read_eof_size, read_stream_identifier,
     read_uncompressed, simd_chunk_header,
 };
 
@@ -100,9 +100,10 @@ pub(super) fn decode_concurrent_into<R: Read, W: Write + Send>(
     let dispatch_res = std::thread::scope(|scope| {
         // Owned by the scope, so a panicking dispatch drops the senders and the workers exit.
         let mut submit_txs = submit_txs;
+        let per_worker_cache = reader.table_cache_bytes / threads;
         let mut workers = Vec::with_capacity(threads);
         for rx in submit_rxs {
-            workers.push(scope.spawn(move || worker_loop(rx)));
+            workers.push(scope.spawn(move || worker_loop(rx, per_worker_cache)));
         }
         let err_writer = err.clone();
         let decoded_pool_w = decoded_pool.clone();
@@ -387,7 +388,8 @@ fn max_buf_size(max_block: usize) -> usize {
 
 // -------------------- worker / writer threads --------------------
 
-fn worker_loop(submit_rx: Receiver<DecodeJob>) {
+fn worker_loop(submit_rx: Receiver<DecodeJob>, cache_bytes: usize) {
+    let mut simd_dec: Option<Box<block::simd::Decoder>> = None;
     while let Ok(job) = submit_rx.recv() {
         let DecodeJob {
             chunk_type,
@@ -405,7 +407,18 @@ fn worker_loop(submit_rx: Receiver<DecodeJob>) {
                 let (n, block) = simd_chunk_header(&body, max_block)?;
                 // The decoder writes every byte, so the bytes a reused buffer holds need no zeroing.
                 decoded.resize(n, 0);
-                decode_simd_chunk(&mut decoded, &body, block, ignore_crc)?;
+                let dec = if cache_bytes >= block::simd::MIN_CACHE_BYTES {
+                    Some(
+                        simd_dec
+                            .get_or_insert_with(|| {
+                                Box::new(block::simd::Decoder::with_table_cache(cache_bytes))
+                            })
+                            .as_mut(),
+                    )
+                } else {
+                    None
+                };
+                decode_simd_chunk_with(dec, &mut decoded, &body, block, ignore_crc)?;
                 return Ok(std::mem::take(&mut decoded));
             }
             let (dlen, _) = min_lz_chunk_len(&body)?;

@@ -319,6 +319,87 @@ pub fn try_encode(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<bool, E
     }
 }
 
+/// Reusable block decoder for classic and SIMD blocks.
+///
+/// Owns its SIMD scratch buffers and an optional compact cache of compiled SIMD-block Huffman
+/// tables without using thread-local storage. Dropping the decoder releases all memory
+/// immediately, and it is [`Send`] so it can move across tasks or worker pools.
+///
+/// Both scratch buffers and cache storage are allocated lazily on the first SIMD block decoded;
+/// classic-only callers allocate nothing.
+pub struct Decoder {
+    simd: Option<Box<simd::Decoder>>,
+    table_cache_bytes: usize,
+}
+
+impl core::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Decoder")
+            .field("table_cache_bytes", &self.table_cache_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decoder {
+    /// Creates a reusable block decoder with no compiled-table cache.
+    pub fn new() -> Self {
+        Self::with_table_cache(0)
+    }
+
+    /// Creates a reusable block decoder with a compact cache of compiled SIMD-block Huffman
+    /// tables bounded to roughly `max_bytes`.
+    ///
+    /// Values below 8 KiB (including `0`) disable caching. Typical cached tables take ~205 bytes,
+    /// so `256 * 1024` holds ~1,100 tables.
+    pub fn with_table_cache(max_bytes: usize) -> Self {
+        Decoder {
+            simd: None,
+            table_cache_bytes: max_bytes,
+        }
+    }
+
+    /// Drops cached tables and releases their backing allocations.
+    pub fn clear_table_cache(&mut self) {
+        if let Some(d) = self.simd.as_deref_mut() {
+            d.clear_table_cache();
+        }
+    }
+
+    /// Decodes a MinLZ block into `dst`. On error `dst` is empty.
+    pub fn decode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
+        self.decode_at(dst, 0, src)
+    }
+
+    /// Appends the decoded form of `src` to `dst`. On error `dst` is unchanged.
+    pub fn append_decoded(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
+        self.decode_at(dst, dst.len(), src)
+    }
+
+    fn decode_at(&mut self, dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
+        match parse_header(src).inspect_err(|_| dst.truncate(start))? {
+            Header::Simd { block, size } => {
+                let cap = self.table_cache_bytes;
+                let dec = self
+                    .simd
+                    .get_or_insert_with(|| Box::new(simd::Decoder::with_table_cache(cap)));
+                dec.decode_at(dst, start, size, block)
+            }
+            Header::Literal(lits) => {
+                dst.truncate(start);
+                dst.extend_from_slice(lits);
+                Ok(())
+            }
+            Header::Classic { body, dlen } => decode_classic_at(dst, start, dlen, body),
+        }
+    }
+}
+
 /// Decode a MinLZ block into `dst`.
 ///
 /// On success `dst` holds the decoded bytes; on error it is empty.
@@ -340,15 +421,23 @@ pub fn append_decoded(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
 
 /// Decodes `src` into `dst` from `start`, keeping `dst[..start]`, all `dst` keeps on error.
 fn decode_at(dst: &mut Vec<u8>, start: usize, src: &[u8]) -> Result<(), Error> {
-    let (body, dlen) = match parse_header(src).inspect_err(|_| dst.truncate(start))? {
-        Header::Simd { block, size } => return simd::decode_at(dst, start, size, block),
+    match parse_header(src).inspect_err(|_| dst.truncate(start))? {
+        Header::Simd { block, size } => simd::decode_at(dst, start, size, block),
         Header::Literal(lits) => {
             dst.truncate(start);
             dst.extend_from_slice(lits);
-            return Ok(());
+            Ok(())
         }
-        Header::Classic { body, dlen } => (body, dlen),
-    };
+        Header::Classic { body, dlen } => decode_classic_at(dst, start, dlen, body),
+    }
+}
+
+fn decode_classic_at(
+    dst: &mut Vec<u8>,
+    start: usize,
+    dlen: usize,
+    body: &[u8],
+) -> Result<(), Error> {
     dst.truncate(start);
     dst.reserve(dlen);
     // SAFETY: we just reserved enough room; `dst.as_mut_ptr().add(start)`
