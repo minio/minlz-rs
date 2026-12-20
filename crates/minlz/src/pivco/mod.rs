@@ -23,8 +23,8 @@
 //! PivCo-Huffman by Marcin Zukowski, github.com/MarcinZukowski/pivco-huffman at commit
 //! 07d9efc69eef1dfbb0c683d98259319c80135d79 (2026-09-17), which is licensed under the
 //! Apache License, Version 2.0, as is this module. Only what MinLZ uses is ported: plain
-//! Huffman lengths (upstream effort 0), the FlatVertical layout and raw bitmaps (no ANS),
-//! without the pivcohuf container. Go's `Shaper` (effort 2) is not ported.
+//! Huffman lengths (upstream effort 0) and their shaping of effort 2 ([`Shaper`]), the
+//! FlatVertical layout and raw bitmaps (no ANS), without the pivcohuf container.
 //!
 //! The block format is defined in `SPEC_PIVCO.md` in the upstream Go repository. It is the
 //! upstream PH block without its symbol count, its marker prefix and the marker byte before
@@ -35,6 +35,11 @@ pub mod kernel;
 mod decode;
 mod encode;
 mod huffman;
+#[cfg_attr(
+    not(any(test, feature = "unstable-internals")),
+    expect(dead_code, reason = "until the SIMD encoder shapes tables")
+)]
+mod joint;
 mod table;
 
 #[cfg(test)]
@@ -47,6 +52,11 @@ pub use decode::Decoder;
 pub(crate) use decode::RAN;
 pub use encode::Encoder;
 pub use huffman::build_lengths;
+#[cfg_attr(
+    not(any(test, feature = "unstable-internals")),
+    expect(unused_imports, reason = "until the SIMD encoder shapes tables")
+)]
+pub use joint::Shaper;
 pub use table::Table;
 
 use core::fmt;

@@ -19,7 +19,7 @@
 use crate::pivco::testutil::*;
 
 /// Applies 1..4 random edits: bit flips, a byte overwrite, a cut or a short append.
-fn mutate(x: &mut Xorshift64, b: &[u8], keep: usize) -> Vec<u8> {
+pub(super) fn mutate(x: &mut Xorshift64, b: &[u8], keep: usize) -> Vec<u8> {
     let mut d = b.to_vec();
     for _ in 0..1 + x.intn(4) {
         if d.len() <= keep {

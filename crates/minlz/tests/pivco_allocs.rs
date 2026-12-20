@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Ports of Go's pivco `TestAllocs` (`allocs_test.go`, `kernel/bench_test.go`): after
-//! warmup, coding and the kernels must not allocate. A counting global allocator needs its
+//! Ports of Go's pivco `TestAllocs` (`allocs_test.go`, `kernel/bench_test.go`) and
+//! `TestShapeAllocs` (`joint_test.go`): after warmup, coding, shaping and the kernels must not
+//! allocate. A counting global allocator needs its
 //! own test binary.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -23,7 +24,7 @@ use minlz::pivco::kernel::{
     ARENA_SLACK, FLAG_DST, HIST_SCRATCH, OP_NAT, OP_VV, Op, Program, R2S_LEN, RANK_SLACK, Tier,
 };
 use minlz::pivco::{
-    Decoder, Encoder, Error, MAX_BLOCK_SIZE, MAX_CODE_LEN, Table, build_lengths, kernel,
+    Decoder, Encoder, Error, MAX_BLOCK_SIZE, MAX_CODE_LEN, Shaper, Table, build_lengths, kernel,
 };
 
 #[path = "../src/pivco/testutil.rs"]
@@ -136,6 +137,19 @@ fn allocs() {
             assert!(t1.set_lengths(&[0; 256]).is_err());
         });
     }
+}
+
+#[test]
+fn shape_allocs() {
+    let mut s = Shaper::default();
+    let hs = ["english", "odd_sigma", "zipfian"].map(dist_of);
+    let ls = hs.map(|h| lens_of(&h));
+    check_allocs("shape", || {
+        for (h, &l) in hs.iter().zip(&ls) {
+            let mut l = l;
+            s.shape(h, &mut l, 0, 256);
+        }
+    });
 }
 
 /// Keeps Program and the outputs as locals inside the measured function: none of the

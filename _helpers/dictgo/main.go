@@ -3,7 +3,8 @@
 //
 //	dictgo new [-repeat N] CONTENT OUT                  minlz.NewDict (N < 0: no repeat position)
 //	dictgo info DICT                                    minlz.ParseDict: prints the ID and the info, or the error
-//	dictgo enc -dict DICT -level N IN OUT               Dict.Encode at Go's int level N
+//	dictgo enc -dict DICT -level N [-opts KEYS] IN OUT  Dict.Encode at Go's int level N, with the options KEYS of
+//	                                                    mz -enc.opts
 //	dictgo dec -dict DICT IN OUT                        Dict.Decode
 //	dictgo build -levels L,L [BUILD OPTIONS] OUTDIR SAMPLE...
 //	                                                    minlz.BuildDicts, one <OUTDIR>/L<level>.mzd per level
@@ -84,6 +85,7 @@ func main() {
 	anyLevel := fs.Bool("anylevel", false, "phrase books usable at every level")
 	whole := fs.Bool("whole", false, "fit the dictionaries to the whole input")
 	text := fs.String("text", "testdata/Mark.Twain-Tom.Sawyer.txt", "Tom Sawyer text, for fixtures")
+	encOpts := fs.String("opts", "", "encoder options, as mz -enc.opts takes them: split=1,near")
 	check(fs.Parse(os.Args[2:]))
 	var opts []minlz.DictBuildOption
 	if *size > 0 {
@@ -129,7 +131,7 @@ func main() {
 	case cmd == "enc" && n == 2:
 		in, err := os.ReadFile(fs.Arg(0))
 		check(err)
-		out, err := readDict(*dict).Encode(nil, in, *level)
+		out, err := readDict(*dict).Encode(nil, in, *level, encodeOpts(*encOpts)...)
 		check(err)
 		check(os.WriteFile(fs.Arg(1), out, 0o644))
 	case cmd == "dec" && n == 2:

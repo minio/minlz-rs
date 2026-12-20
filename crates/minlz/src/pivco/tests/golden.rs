@@ -12,19 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Port of Go's `golden_test.go` (without TestJointGolden: the Shaper is not ported).
+//! Port of Go's `golden_test.go`.
 //!
 //! The goldens in testdata were produced by the upstream C library at the commit in the
 //! module doc: `tables.txt.gz` holds its code lengths and schedules, `blocks.txt.gz` its PH
 //! blocks with the FlatVertical layout, converted to this module's form by removing the
 //! symbol count, the marker prefix byte and the marker byte of each flat region. Digests
-//! are FNV-1a 64.
+//! are FNV-1a 64. `joint.txt.gz` holds its effort 2 (`PIVCO_EFFORT_FASTER_DECOMPRESS`) code
+//! lengths, built with `PIVCO_JOINT_SCALAR`, `-ffp-contract=off`, `PIVCO_BLOCK_SIZE=65536`
+//! (one block per table) and FSE off; ranged cases ran on the alphabet rotated by lo, kept as
+//! baseline if a ghost fell outside [lo,hi).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
 use crate::pivco::testutil::*;
-use crate::pivco::{Table, build_lengths};
+use crate::pivco::{Shaper, Table, build_lengths};
 
 /// One manifest line: its kind (first token) and key=value fields.
 struct Record {
@@ -228,6 +231,48 @@ fn block_golden() {
             assert!(
                 c.dec.decode(&mut got, &out, &tb).is_ok() && got == input,
                 "{case}: decode"
+            );
+        }
+    }
+}
+
+/// Checks build_lengths and Shaper::shape against the C library's effort 2 lengths, over the
+/// byte alphabet and over the stream's symbol range.
+#[test]
+#[cfg_attr(miri, ignore)] // slow under Miri
+fn joint_golden() {
+    let mut s = Shaper::default();
+    let recs = read_manifest(include_bytes!("../testdata/joint.txt.gz"));
+    assert!(!recs.is_empty(), "no cases");
+    for r in &recs {
+        let name = r.get("name");
+        let num = |v: &str| -> usize {
+            v.parse()
+                .unwrap_or_else(|e| panic!("line {}: {v:?}: {e}", r.line))
+        };
+        let mut h = [0u64; 256];
+        for (i, v) in r.get("h").split(',').enumerate() {
+            if !v.is_empty() {
+                h[i] = num(v) as u64;
+            }
+        }
+        let mut lens = [0u8; 256];
+        build_lengths(&h, &mut lens);
+        let base = r.lens("base");
+        assert!(
+            lens == base,
+            "{name}: build_lengths\n got {lens:x?}\nwant {base:x?}"
+        );
+        let (mut lo, mut hi, mut out) = (0, 256, "out");
+        if let Some((a, b)) = r.f.get("r").and_then(|v| v.split_once(':')) {
+            (lo, hi, out) = (num(a), num(b), "rout");
+        }
+        for (key, lo, hi) in [("out", 0, 256), (out, lo, hi)] {
+            let want = if r.get(key) == "-" { lens } else { r.lens(key) };
+            let mut got = lens;
+            assert!(
+                s.shape(&h, &mut got, lo, hi) == (want != lens) && got == want,
+                "{name} {key}: shape\n got {got:x?}\nwant {want:x?}"
             );
         }
     }
