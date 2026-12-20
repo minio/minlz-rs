@@ -1069,6 +1069,7 @@ fn enc_opts_flag() {
         let out = Command::new(mz_bin())
             .args([&["c", "--bench", "1"], args].concat())
             .arg(&src)
+            .env("MZ_TEST_BENCH_UNIT_MS", "5")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1086,5 +1087,46 @@ fn enc_opts_flag() {
             got > plain,
             "--bench --cpu {cpu}: {got} bytes with ent=6, {plain} without"
         );
+    }
+}
+
+/// Each step of a bench round repeats until it has run for the bench unit, which the tests
+/// shorten, and at least once, and prints its runs and the time of each when more than one;
+/// `--bench n` is n rounds (Go #153).
+#[test]
+fn bench_steps_repeat() {
+    let dir = tmp_dir();
+    let src = dir.join("x");
+    fs::write(&src, sample_payload(37, 16 << 10)).unwrap();
+    run_ok(Command::new(mz_bin()).args(["c", "-q"]).arg(&src));
+    let mz_file = dir.join("x.mz");
+    for (unit, repeat) in [("0", false), ("100", true)] {
+        for (args, file) in [
+            (&["c", "--verify"][..], &src),
+            (&["d", "--cpu", "1"], &mz_file),
+            (&["bench"], &src),
+        ] {
+            let out = Command::new(mz_bin())
+                .args([args, &["--bench", "2"]].concat())
+                .arg(file)
+                .env("MZ_TEST_BENCH_UNIT_MS", unit)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {stderr}");
+            let rounds: Vec<_> = stderr.lines().filter(|l| l.starts_with("iter ")).collect();
+            assert_eq!(rounds.len(), 2, "{args:?}: {stderr}");
+            for r in rounds {
+                // Each step is "<name> [<runs> x ]<time>, <speed>MB/s".
+                let steps: Vec<_> = r.split_once("]; ").unwrap().1.split(", ").collect();
+                assert!(steps.len() >= 4 && steps.len() % 2 == 0, "{args:?}: {r}");
+                for s in steps.chunks(2) {
+                    assert!(
+                        s[1].ends_with("MB/s") && s[0].contains(" x ") == repeat,
+                        "{args:?}, unit {unit}: {r}"
+                    );
+                }
+            }
+        }
     }
 }

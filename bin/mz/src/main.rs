@@ -108,8 +108,10 @@ Common options:
   -q, --quiet         Don't print progress.
   --verify            Read + validate without producing output (decompress).
                       Or, for compress, re-decode in parallel and check.
-  --bench N           Repeat operation N times; print best/avg throughput.
-                      Not with dictionaries.
+  --bench N           Run N rounds, repeating each step for at least a
+                      second; print the runs, time per run and throughput of
+                      each step, then the best throughput.  Not with
+                      dictionaries.
   --threads N, --cpu N
                       Worker-thread count (default: available_parallelism()).
                       `1` forces the single-threaded path.

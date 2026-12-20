@@ -901,7 +901,7 @@ mz c -2 input.json                     # compress to input.json.mz
 mz c --classic -2 input.json           # classic blocks, for v1.0 decoders
 mz d input.json.mz                     # decompress back to input.json
 mz cat input.json.mz                   # decompress to stdout
-mz bench -3 input.json                 # encode + decode N=5 times, print MB/s
+mz bench -3 input.json                 # time encode + decode, print MB/s
 mz d --offset=1G+nl input.json.mz      # seek to 1 GiB, advance to newline
 mz verify input.json.mz                # validate without writing output
 ```
