@@ -121,30 +121,31 @@ unsafe fn pattern(r: usize, dst: *const u8, i: usize) -> __m256i {
 }
 
 /// Copies the bytes of an escaped length after the first 32, from s+32 to o+32, and returns
-/// the length: 33 plus the next escape byte (Go `simdEscapes`). Each step loads after the
-/// previous store, as overlapping matches with offsets of 32 to 63 need.
+/// the length: 33 plus the next escape byte (Go `simdEscapes` and `simdLongRest`). Lengths up
+/// to 96 take one 64-byte copy and no loop, as the number of passes of one is hard to predict;
+/// longer ones go on in steps of 64 bytes. That writes up to 63 bytes past the end. Each 32
+/// bytes load after the previous store, as overlapping matches with offsets of 32 to 63 need.
 ///
 /// The escape cursor lives in memory at escp, as in Go: only escapes touch it, and the loop
-/// needs the registers (LLVM otherwise spills a pointer of the loop to keep it).
-#[inline]
-#[target_feature(enable = "avx2,bmi2")]
+/// needs the registers (LLVM otherwise spills a pointer of the loop to keep it). Always
+/// inlined, which rules out the target features: LLVM calls the 64-byte copies otherwise.
+#[inline(always)]
 unsafe fn escape(s: *const u8, o: *mut u8, escp: *mut *const u8) -> usize {
     // SAFETY: the caller guarantees an escape byte at the cursor, and that s and o are
-    // readable and writable for the length rounded up to 32 bytes.
+    // readable and writable for the length and 63 bytes after it.
     unsafe {
         let esc = escp.read_volatile();
         escp.write_volatile(esc.add(1));
         let n = *esc as usize + MAX_LEN + 1;
-        // 32-byte steps after the first: (n-32+31)>>5 = (escape+32)>>5 of them, as Go's.
         // Pinned, or LLVM hoists dst+32 out of the loop into a register.
         let (s, o) = (pin_ptr(s), pin_ptr(o).cast_mut());
-        let mut i = 32;
-        loop {
+        store(o.add(32), load(s.add(32)));
+        store(o.add(64), load(s.add(64)));
+        let mut i = 96;
+        while i < n {
             store(o.add(i), load(s.add(i)));
-            i += 32;
-            if i >= n {
-                break;
-            }
+            store(o.add(i + 32), load(s.add(i + 32)));
+            i += 64;
         }
         n
     }
@@ -177,10 +178,11 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
     while tok < end {
         // SAFETY: the memory rules (see super::exec). tok is below its n values. Literals are
         // read 32 bytes at a time from the next literal, which is at most the end of the
-        // literals used (rule 2). Outputs are written 32 bytes at a time from positions up to
-        // the end of the operation, and escaped lengths up to 31 bytes past it (rule 1).
-        // Matches and delta references read from offsets clamped to the position, so from
-        // dst[0] on, and up to 32 bytes past the position (rules 1 and 4). ll, offc and raw
+        // literals used, and escaped lengths up to 63 bytes past their end (rule 2). Outputs
+        // are written 32 bytes at a time from positions up to the end of the operation, and
+        // escaped lengths up to 63 bytes past it (rule 1). Matches and delta references read
+        // from offsets clamped to the position, so from dst[0] on, and up to 32 bytes past the
+        // position, escaped matches no further than they write (rules 1 and 4). ll, offc and raw
         // are read 8 bytes at the next value or bit position, past which they stay readable
         // (rule 3), and esc once per escape. The pattern rows are below 64, as offsets in
         // pattern are below the match length code, at most 63, or 32 for delta references.

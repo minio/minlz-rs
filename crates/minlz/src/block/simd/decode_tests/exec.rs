@@ -17,7 +17,7 @@
 use super::*;
 use crate::block::simd::decode::{Chunk, ll_stats, off_stats, tok_stats};
 use crate::block::simd::exec::{Tier, exec_exact, exec_flat_go, exec_go};
-use crate::block::simd::{OFF_TAB, PAD, SLACK};
+use crate::block::simd::{MAX_LONG, OFF_TAB, PAD, SLACK};
 use crate::guard::Buffer;
 
 type ExecFn = fn(Tier, &mut [u8], &[u8], &Chunk, usize, &mut [usize; 4]);
@@ -99,6 +99,20 @@ fn simd_exec() {
                 cases.push((ops, lits, bad, bad_flat));
             }
         }
+    }
+    // Every escaped length, as the last operation, so a loop that copies too far reaches the
+    // guard page. The leading operations write output to copy from, without escapes; matches
+    // at offsets below 64 overlap what they copy.
+    let lead = op(MAX_LEN, 0, 1);
+    for n in (MAX_LEN + 1..=MAX_LONG).filter(|&n| pick(n, &[33, 96, 97, 288])) {
+        let mut lits = vec![0; 4 * MAX_LEN + n];
+        rng.read(&mut lits);
+        for off in [32, 33, 63, 64, 100] {
+            let ops = vec![lead, lead, lead, lead, op(0, n, off)];
+            cases.push((ops, lits[..4 * MAX_LEN].to_vec(), false, false));
+        }
+        let ops = vec![lead, lead, lead, lead, op(n, 0, 1)];
+        cases.push((ops, lits, false, false));
     }
     let (n_random, max_ops) = if cfg!(miri) { (6, 40) } else { (200, 300) };
     for _ in 0..n_random {
