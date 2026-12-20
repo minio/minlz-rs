@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/minio/minlz"
@@ -25,8 +26,11 @@ var optLevels = []int{4, 5, 6, 7, 9, 260, 261, 262}
 var optInputs = []string{"textlike-8192", "sawyer-2048"}
 
 // optExtra are inputs of the sets with a key whose effect the other inputs hardly show: matches beyond 64 KiB, which
-// backref=3 cuts; text whose tables shape at every level; and runs that Smallest and Ultra code with delta literals.
-var optExtra = map[string]string{"backref": "sawyer-73728", "shape": "sawyer-16384", "nodelta": "period2-65536"}
+// backref=3 cuts; text whose tables shape at every level; text and zeros on which the entropy limits of steps 3 and 6
+// differ, together at every level; runs whose long matches maxlen=1 cuts at every level; and runs that Smallest and
+// Ultra code with delta literals.
+var optExtra = map[string][]string{"backref": {"sawyer-73728"}, "shape": {"sawyer-16384"},
+	"ent": {"sawyer-16384", "zeros-65536"}, "maxlen": {"period33-4096"}, "nodelta": {"period2-65536"}}
 
 // optDictInput takes every set and level with each dictionary.
 const optDictInput = "textlike-2048"
@@ -35,7 +39,7 @@ const optDictInput = "textlike-2048"
 const optChunkInput = "sparse-786432"
 
 const optManifestHeader = `# SIMD blocks of the Go encoder with encoder options, written by _helpers/simdgo built with -tags noasm against a
-# clean git archive of the Go commit:
+# clean git archive of Go 511a7b2:
 #   simdgo-noasm optfixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/simd_opts.zip
 # Inputs are regenerated from their names, as those of simd.zip (crates/minlz/tests/simd_fixtures.rs).
 # opts are mz -enc.opts keys, comma separated (Go cmd/mz/tune.go encOptKeys, the Rust mz --enc.opts).
@@ -44,7 +48,8 @@ const optManifestHeader = `# SIMD blocks of the Go encoder with encoder options,
 #                                                         LevelBalancedSIMD with a phrase book for every level
 # block <input> <level> <opts> <dict> <encsize> <file>    EncodeOpt of the input at Go's int level with the options, or
 #                                                         with a dict (not -) its Encode; in <input>.L<level>.<opts>.mzb,
-#                                                         under <dict>/ with a dict. Stored blocks have a file too.
+#                                                         under <dict>/ with a dict. Lines of the same block bytes
+#                                                         name one file, that of the first.
 `
 
 // optFixtures writes a zip of the blocks of the option sets and the manifest to path, checking that each decodes.
@@ -60,6 +65,7 @@ func optFixtures(path string, text []byte) error {
 	}
 	m := []byte(optManifestHeader)
 	dicts := map[string]*minlz.Dict{}
+	fileOf := map[string]string{}
 	plain, err := minlz.NewDict(text[:8<<10], 1)
 	if err != nil {
 		return err
@@ -110,16 +116,26 @@ func optFixtures(path string, text []byte) error {
 		if err != nil || !bytes.Equal(dec, src) {
 			return fmt.Errorf("%s: does not decode: %v", file, err)
 		}
+		if f, ok := fileOf[string(enc)]; ok {
+			file = f
+		} else {
+			fileOf[string(enc)] = file
+			if err := add(file, enc); err != nil {
+				return err
+			}
+		}
 		m = fmt.Appendf(m, "block %s %d %s %s %d %s\n", name, level, opts, dict, len(enc), file)
-		return add(file, enc)
+		return nil
 	}
 	for _, opts := range optSets {
 		for _, level := range optLevels {
 			inputs := optInputs
 			for kv := range strings.SplitSeq(opts, ",") {
 				k, _, _ := strings.Cut(kv, "=")
-				if in, ok := optExtra[k]; ok {
-					inputs = append(inputs[:len(inputs):len(inputs)], in)
+				for _, in := range optExtra[k] {
+					if !slices.Contains(inputs, in) {
+						inputs = append(inputs[:len(inputs):len(inputs)], in)
+					}
 				}
 			}
 			for _, name := range inputs {

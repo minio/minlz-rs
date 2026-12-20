@@ -45,6 +45,8 @@ func fixtureNames() (names []string) {
 	return names
 }
 
+// simd.zip is written by this helper built against a clean git archive of Go 511a7b2 (older commits lack its encoder
+// options) with Go 1.26: Go 1.27 deflates the same files to other bytes.
 const manifestHeader = `# SIMD block fixtures of the Go encoder (github.com/minio/minlz), written by _helpers/simdgo:
 #   cd _helpers/simdgo && go run . fixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/simd.zip
 # Inputs are regenerated from their names, see crates/minlz/tests/simd_fixtures.rs.

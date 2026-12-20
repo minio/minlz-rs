@@ -242,7 +242,12 @@ fn block_golden() {
 #[cfg_attr(miri, ignore)] // slow under Miri
 fn joint_golden() {
     let mut s = Shaper::default();
-    let recs = read_manifest(include_bytes!("../testdata/joint.txt.gz"));
+    // Read when the tests run, as the package leaves it out.
+    let p = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/pivco/testdata/joint.txt.gz"
+    );
+    let recs = read_manifest(&std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}")));
     assert!(!recs.is_empty(), "no cases");
     for r in &recs {
         let name = r.get("name");

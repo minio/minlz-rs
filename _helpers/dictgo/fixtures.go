@@ -15,6 +15,8 @@ import (
 // fixtureLevels are Go's int levels: classic, SIMD, and SIMD with delta literals (LevelSIMDDelta = 256).
 var fixtureLevels = []int{-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262}
 
+// dict.zip is written by this helper built with -tags noasm against a clean git archive of Go 511a7b2 (older commits
+// lack its encoder and build options) with Go 1.27, whose deflate writes other bytes than Go 1.26's.
 const manifestHeader = `# Dictionary fixtures of the Go implementation (github.com/minio/minlz), written by _helpers/dictgo:
 #   cd _helpers/dictgo && go build -tags noasm -o dictgo-noasm.exe && ./dictgo-noasm.exe fixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/dict.zip
 # Blocks come from the noasm build, whose encoders the Rust port follows.
