@@ -77,7 +77,6 @@ pub(crate) const MIN_REP_LESS: usize = 2;
 /// matches that save the least go: a far offset costs more bits. Balanced already limits them by
 /// offset (better_max_off). Go's `simdTooShort`.
 #[inline(always)]
-#[expect(dead_code, reason = "the parsers take it from a later commit")]
 pub(crate) fn too_short(n: usize, off: usize) -> bool {
     n < 5 || n < 6 && off > NEAR_OFF
 }

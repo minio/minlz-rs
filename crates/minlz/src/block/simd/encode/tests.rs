@@ -21,7 +21,7 @@ use super::super::parse_better::better_max_off;
 use super::super::parse_ultra::{parse_simd, sample_short, try_fallback};
 use super::super::{STORED, rvarint, simd_header};
 use super::*;
-use crate::block::encode_ultra::{MAX_PRICE, Match, Opt, Parser, Stats, rep_after};
+use crate::block::encode_ultra::{MAX_PRICE, Match, Opt, Parser, Seq, Stats, rep_after};
 use crate::block::format::get_uvarint;
 use crate::block::{
     Level, append_encoded, decode, decoded_len, encode, max_encoded_len, try_encode,
@@ -1477,6 +1477,9 @@ fn simd_encode_literals_stored() {
     }
 }
 
+/// The options of the parses of the ultra tests.
+const NO_OPTS: EncodeOptions = EncodeOptions::new();
+
 /// TestUltraSIMDOps: LevelUltraSIMD fits an 8 MiB block of an operation every 3 bytes in the chunks
 /// of a block, without the fallback to LevelSmallestSIMD, and never parses a repeat of less than 4
 /// bytes without literals: a block has room for operations of 3 bytes on average. Debug builds
@@ -1505,7 +1508,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, 0, 1, (None, false), None, short);
+            parse_simd(&mut u, b, 0, 1, (None, false), None, short, &NO_OPTS);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1549,7 +1552,7 @@ fn ultra_simd_ops() {
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
     let mut u = Parser::new();
-    parse_simd(&mut u, src, 0, 1, (None, false), None, false);
+    parse_simd(&mut u, src, 0, 1, (None, false), None, false, &NO_OPTS);
     let mut first = Stats::new();
     first.init(src);
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
@@ -1585,6 +1588,28 @@ fn ultra_stream_counts() {
     );
 }
 
+/// TestUltraEmitMinMatch: emit_ultra leaves as literals a match shorter than min_match, which the
+/// parse takes whole at the end of its window and a near-align move can make of a later repeat,
+/// and a repeat without literals of under 4 bytes, which a move can make of a new offset.
+#[test]
+fn ultra_emit_min_match() {
+    let mut src = Rng(1).random(4096);
+    src.copy_within(50..58, 100);
+    src.copy_within(158..168, 208);
+    let seq = |ll, off, ml| Seq { ll, off, ml };
+    for (min_match, seqs) in [
+        (2, [seq(100, 50, 5), seq(103, 50, 10)]),
+        (0, [seq(100, 50, 5), seq(0, 50, 3)]),
+    ] {
+        let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+        let mut e = Encoder::new(&mut block[1..]);
+        e.opts = EncodeOptions::new().min_match(min_match);
+        e.reset(&src, 0, 0);
+        e.emit_ultra(&src, &seqs);
+        assert_eq!(e.n_tok, 1, "min_match {min_match}: operations");
+    }
+}
+
 /// TestUltraMatchToEnd parses blocks that end in a run which also occurs shortly before, so the
 /// 3-byte hash and the tree both find a match to the end of the block. Under Miri, it checks the
 /// unchecked loads of the 3-byte hash, which simd_encode_short doesn't reach.
@@ -1603,7 +1628,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, 0, 1, (None, false), None, short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), None, short, &NO_OPTS);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1620,7 +1645,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, 0, 1, (None, false), None, true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), None, true, &NO_OPTS);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,

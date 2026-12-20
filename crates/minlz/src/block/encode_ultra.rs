@@ -37,6 +37,7 @@ use super::format::{
     MAX_COPY3_OFFSET, MIN_COPY2_OFFSET, MIN_COPY3_OFFSET,
 };
 use super::load_store::{load32, load64};
+use super::simd::opts::NEAR_OFF;
 use super::simd::{ENT_CODE, ENT_TOKS, ESC, LL, MAX_LEN, MAX_LONG, OFFC, TOK};
 use crate::dict::PhraseChains;
 use crate::{Dict, Level};
@@ -132,6 +133,9 @@ pub(super) struct Stats {
     ll_b: i32,
     off_b: i32,
     esc_b: i32,
+    /// The Parser's max_op, so update counts the operations as the emitters write them with
+    /// max_length.
+    pub(super) max_op: usize,
 }
 
 /// Go's `ultraParser`.
@@ -143,6 +147,17 @@ pub(super) struct Parser {
     pub(super) op_cost: isize,
     /// The largest offset, which sizes the tree.
     pub(super) max_off: usize,
+    /// The largest offset get_all returns (limit_back_ref). The tree keeps max_off, which a
+    /// dictionary's snapshot sizes.
+    pub(super) limit: usize,
+    /// relax_simd prices no match below min_match, or min_rep_opt at the repeat offset, nor those
+    /// of too_short with min_near (min_match).
+    pub(super) min_match: usize,
+    pub(super) min_rep_opt: usize,
+    pub(super) min_near: bool,
+    /// The longest operation with max_length, or 0. Splits (split_long) are priced as escapes:
+    /// pricing their operations made blocks larger, but no faster.
+    pub(super) max_op: usize,
 
     // The tree: hash heads, and two children per position, as positions+1 so 0 is none.
     // Position p has the children bt[2*(p&bt_mask)] and bt[2*(p&bt_mask)+1], so max_off must not
@@ -213,6 +228,9 @@ fn classic<S: Sink>(dst: &mut [u8], src: &[u8], d: Option<&Dict>) -> (usize, boo
     (u.simd, u.min_rep) = (false, 3);
     u.max_off = src.len().saturating_sub(1).min(MAX_COPY3_OFFSET);
     (u.short, u.op_cost) = (false, 0);
+    // The options of a SIMD parse of the thread's parser don't apply.
+    (u.limit, u.min_match, u.min_rep_opt) = (usize::MAX, 0, 0);
+    (u.max_op, u.min_near) = (0, false);
     let (mut s0, mut r0, mut snap, mut ph) = (0, 1, (None, false), None);
     if let Some(d) = d {
         (s0, r0) = (d.content_size(), d.repeat());
@@ -344,6 +362,11 @@ impl Parser {
             short: false,
             op_cost: 0,
             max_off: 0,
+            limit: usize::MAX,
+            min_match: 0,
+            min_rep_opt: 0,
+            min_near: false,
+            max_op: 0,
             hash_bits: 0,
             hash: Vec::new(),
             bt: Vec::new(),
@@ -465,7 +488,7 @@ impl Parser {
         }
         self.next = cur;
         let mut best = 3;
-        if rep > 0 && rep <= cur {
+        if rep > 0 && rep <= cur.min(self.limit) {
             let l = count(src, cur, cur - rep, end);
             if l >= self.min_rep {
                 self.ms.push(Match { off: rep, len: l });
@@ -479,7 +502,7 @@ impl Parser {
             // The last 3 bytes like these, as zstd's hash3; the tree then only adds longer
             // matches.
             let m = self.find3(src, cur);
-            if m > 0 && cur - (m - 1) <= WIN3 {
+            if m > 0 && cur - (m - 1) <= WIN3.min(self.limit) {
                 let l = count(src, cur, m - 1, end);
                 if l >= 3 {
                     self.ms.push(Match {
@@ -495,7 +518,7 @@ impl Parser {
             }
         }
         let mask = self.bt_mask;
-        let low = cur.saturating_sub(self.max_off);
+        let low = cur.saturating_sub(self.max_off.min(self.limit));
         // SAFETY: cur + 4 <= src.len().
         let h = unsafe { self.h4(src, cur) };
         let mut m = self.hash[h] as usize;
@@ -548,6 +571,9 @@ impl Parser {
         if ll == 0 {
             return 0;
         }
+        if self.max_op != 0 && ll > MAX_LEN {
+            return self.ll_parts_price(ll);
+        }
         let st = &self.st;
         let mut p = 0;
         if ll > MAX_LONG {
@@ -564,6 +590,47 @@ impl Parser {
                     as isize;
         }
         p + (st.ll_b - st.ll_w[ll]) as isize
+    }
+
+    /// ll_price with max_length: as the emitters split literal runs, operations of max_op
+    /// literals while the rest doesn't fit one operation.
+    fn ll_parts_price(&self, mut ll: usize) -> isize {
+        let st = &self.st;
+        let max_op = st.max_op_or();
+        let ops = (ll - 1) / max_op;
+        let p = ops as isize
+            * (st.tok_b - st.tok_w[3] + st.ll_b - st.ll_w[MAX_LEN + 1] + st.esc_b
+                - st.esc_w[max_op - MAX_LEN - 1]) as isize;
+        ll -= ops * max_op;
+        if ll > MAX_LEN {
+            return p
+                + (st.ll_b - st.ll_w[MAX_LEN + 1] + st.esc_b - st.esc_w[ll - MAX_LEN - 1])
+                    as isize;
+        }
+        p + (st.ll_b - st.ll_w[ll]) as isize
+    }
+
+    /// Prices a match of ml bytes at an offset from 32, from p0 and the token bits t, as
+    /// emit_long takes it with max_length: in operations of up to max_op, those after the first
+    /// at the repeat offset.
+    fn parts_price(&self, p0: isize, mut t: usize, mut ml: usize) -> isize {
+        let st = &self.st;
+        let mut price = p0;
+        while ml > 0 {
+            let n = ml.min(st.max_op_or());
+            price += if n > MAX_LEN {
+                (st.tok_b - st.tok_w[(MAX_LEN + 1) << 2 | t] + st.esc_b - st.esc_w[n - MAX_LEN - 1])
+                    as isize
+            } else {
+                (st.tok_b - st.tok_w[n << 2 | t]) as isize
+            };
+            ml -= n;
+            if ml > 0 {
+                t = 1;
+                price += self.op_cost;
+            }
+        }
+        price
     }
 
     fn lit_price(&self, src: &[u8], pos: usize) -> isize {
@@ -673,6 +740,7 @@ impl Parser {
             }
             if off == rep {
                 t |= 1;
+                start = start.max(self.min_rep_opt);
                 if litlen == 0 {
                     // As rep_for: a match at the repeat offset without literals takes at least 4
                     // bytes.
@@ -680,6 +748,14 @@ impl Parser {
                 }
             } else {
                 p0 += self.off_price(off);
+                let mm = if !self.min_near {
+                    self.min_match
+                } else if off > NEAR_OFF {
+                    6
+                } else {
+                    5
+                };
+                start = start.max(mm);
             }
             start = start.max(prev + 1);
             prev = len;
@@ -696,10 +772,16 @@ impl Parser {
             for ml in (start..=len).rev() {
                 let (price, r) = if ml <= MAX_LEN {
                     (p0 - tok_w[ml << 2 | t] as isize, off)
+                } else if off >= MAX_LEN && self.max_op != 0 && ml > self.max_op {
+                    // parts_price adds the base of each token.
+                    (self.parts_price(p0 - tok_b, t, ml), off)
                 } else if off >= MAX_LEN {
                     (p_esc - esc_w[ml - MAX_LEN - 1] as isize, off)
                 } else if ml <= 2 * MAX_LEN {
                     (p32 - tok_w[(ml - MAX_LEN) << 2 | 1] as isize, off)
+                } else if self.max_op != 0 && ml - MAX_LEN > self.max_op {
+                    let p = p32 - tok_b + self.off_price(rep_long);
+                    (self.parts_price(p, 0, ml - MAX_LEN), rep_long)
                 } else {
                     (p64 - esc_w[ml - 2 * MAX_LEN - 1] as isize, rep_long)
                 };
@@ -1081,6 +1163,7 @@ impl Stats {
             ll_b: 0,
             off_b: 0,
             esc_b: 0,
+            max_op: 0,
         }
     }
 
@@ -1184,11 +1267,13 @@ impl Stats {
         let mut ll = q.ll as usize;
         if ll > 0 {
             t = 2;
-            while ll > MAX_LONG {
+            // As the emitters split literal runs.
+            let max_op = self.max_op_or();
+            while ll > max_op {
                 self.add_tok(3);
                 self.add_ll(MAX_LEN + 1);
-                self.add_esc(255);
-                ll -= MAX_LONG;
+                self.add_esc(max_op - MAX_LEN - 1);
+                ll -= max_op;
             }
             if ll > MAX_LEN {
                 self.add_ll(MAX_LEN + 1);
@@ -1219,7 +1304,8 @@ impl Stats {
             }
         }
         loop {
-            let n = ml.min(MAX_LONG);
+            // As emit_long.
+            let n = ml.min(self.max_op_or());
             if n > MAX_LEN {
                 self.add_tok((MAX_LEN + 1) << 2 | t);
                 self.add_esc(n - MAX_LEN - 1);
@@ -1231,6 +1317,16 @@ impl Stats {
                 return;
             }
             t = 1;
+        }
+    }
+
+    /// Returns the longest operation: max_op, or MAX_LONG without max_length (0, also in parsers
+    /// that tests set up without parse_simd).
+    fn max_op_or(&self) -> usize {
+        if self.max_op == 0 {
+            MAX_LONG
+        } else {
+            self.max_op
         }
     }
 
@@ -1462,6 +1558,32 @@ mod tests {
             encode_block(&mut dst, &src[..n]);
             assert_eq!(PARSERS.take().is_some(), keep, "{n} bytes");
         }
+    }
+
+    /// An UltraSimd parse with options leaves none of them in the thread's parser for a classic
+    /// one: the copy of 80000 random bytes is past the back-reference limit of 64 KiB.
+    #[test]
+    #[cfg_attr(miri, ignore = "MiB tables")]
+    fn classic_after_simd_options() {
+        let mut x = 1u64;
+        let r: Vec<u8> = (0..80_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let src = [&r[..], &r[..]].concat();
+        let opts = crate::EncodeOptions::new()
+            .limit_back_ref(3)
+            .min_match(5)
+            .max_length(3);
+        let (mut want, mut simd, mut got) = (Vec::new(), Vec::new(), Vec::new());
+        crate::encode(&mut want, &src, Level::Ultra).unwrap();
+        crate::encode_opt(&mut simd, &src, Level::UltraSimd, &opts).unwrap();
+        crate::encode(&mut got, &src, Level::Ultra).unwrap();
+        assert!(got == want, "{} bytes, {} before", got.len(), want.len());
     }
 
     /// TestUltraClassicSteps: the size of a classic match only changes after the lengths of
