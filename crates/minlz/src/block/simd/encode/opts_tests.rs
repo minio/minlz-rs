@@ -370,16 +370,54 @@ fn encode_opt_sets() {
     })
     .collect();
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| {
-                while let Some(&(o, n)) = sets.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    check_opts(o, n, &inputs, &dicts);
-                }
-            });
+    let run = || {
+        while let Some(&(o, n)) = sets.get(next.fetch_add(1, Ordering::Relaxed)) {
+            check_opts(o, n, &inputs, &dicts);
         }
-    });
+    };
+    // wasm32-wasip1 has no threads, nor their parallelism.
+    match std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) {
+        1 => run(),
+        threads => std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(run);
+            }
+        }),
+    }
+}
+
+/// Options that reach the parsers' and emitters' exits, at every SIMD level, also with a phrase
+/// book, on a few KiB, which Miri runs: the parsers' loads are unchecked.
+#[test]
+fn encode_opt_small() {
+    let o = EncodeOptions::new();
+    let sets = [
+        o.min_match(3).limit_back_ref(3),
+        o.min_match(1).near_align(true).split_long(2),
+        o.no_overlap(3).max_length(3).small_chunks(true),
+        o.big_chunks(true).entropy_limit(2).shape_tables(true),
+        o.literals_only(true),
+    ];
+    let mut rng = Rng(7);
+    let mut src = rng.text(if cfg!(miri) { 2500 } else { 20000 });
+    let runs: Vec<u8> = (0..src.len()).map(|i| (i / 7 % 5) as u8).collect();
+    src.extend(runs);
+    let entries: Vec<Vec<u8>> = (0..16).map(|j| src[100 * j..][..12].to_vec()).collect();
+    let d = test_simd_dict(&src[..1000], None, None, Some(&entries)).0;
+    let (mut enc, mut out) = (Vec::new(), Vec::new());
+    for o in sets {
+        for &l in &LEVELS {
+            if l == LEVEL_ULTRA && cfg!(miri) {
+                continue;
+            }
+            encode_opt(&mut enc, &src, level(l), &o).unwrap();
+            decode(&mut out, &enc).unwrap();
+            assert!(out == src, "{o:?} level {l}");
+            d.encode(&mut enc, &src, level(l), Some(&o)).unwrap();
+            d.decode(&mut out, &enc).unwrap();
+            assert!(out == src, "{o:?} level {l} with a dictionary");
+        }
+    }
 }
 
 /// limit_back_ref allows a match at the limit, and none one byte past it. SuperFast and Fastest
