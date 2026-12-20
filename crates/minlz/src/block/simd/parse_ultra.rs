@@ -21,6 +21,7 @@ use std::cell::Cell;
 use super::encode::{
     BLOCK_BITS, Coder, Encoder, LEVEL_SMALLEST, LEVEL_ULTRA, Scratch, Table, log2,
 };
+use super::opts::{BACK_REFS, MAX_OPS, MIN_MATCH, MIN_REP_LESS, OP_COSTS, too_short};
 use super::{MAX_LEN, TOK};
 use crate::block::UltraSnap;
 use crate::block::encode_ultra::{
@@ -195,43 +196,65 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             _ => (None, false),
         };
         let ph = self.chains;
-        parse_simd(&mut u, src, self.pos, self.rep, snap, ph, !self.ultra_long);
+        let short = !self.ultra_long;
+        parse_simd(&mut u, src, self.pos, self.rep, snap, ph, short, &self.opts);
         self.emit_ultra(src, &u.seqs);
         encode_ultra::put(u, src.len());
     }
 
     /// Adds seqs, which start at self.pos, and the literals after them. Go's `ultraEmitSIMD`.
     pub(super) fn emit_ultra(&mut self, src: &'a [u8], seqs: &[Seq]) {
-        let mut anchor = self.pos;
+        // The literals of an operation start at lit, which a match left as literals doesn't move.
+        let (mut lit, mut anchor) = (self.pos, self.pos);
         for q in seqs {
-            let (ml, off) = (q.ml as usize, q.off as usize);
-            let lits = &src[anchor..anchor + q.ll as usize];
+            let (ml, mut off) = (q.ml as usize, q.off as usize);
+            let base = anchor + q.ll as usize;
+            let lits = &src[lit..base];
+            anchor = base + ml;
             if q.off & ENTRY != 0 {
                 self.emit_entry_lits(lits, (q.off & !ENTRY) as usize, ml);
-                anchor += lits.len() + ml;
+                lit = anchor;
                 continue;
             }
             let mut n = ml;
             if off < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
-            debug_assert!(
-                off != self.rep || q.ll > 0 || ml >= 4,
-                "ultra: repeat of {ml} bytes without literals"
-            );
-            if off == self.rep {
+            let mut rep = off == self.rep;
+            if self.opts.near_align {
+                // A moved match takes a new offset, so a later repeat of the parse codes its
+                // offset.
+                (off, rep) = self.align.choose(src, lit, base, off, n, rep);
+            }
+            if ml < self.min_match && (!rep || ml < self.min_rep)
+                || self.min_near && !rep && too_short(ml, off)
+                || rep && lits.is_empty() && ml < 4
+            {
+                // A repeat of the parse that is no longer one, or a match the parse took whole at
+                // the end of its window, is shorter than min_match allows, so it stays literals.
+                // So does a repeat without literals of under 4 bytes, which the parse doesn't
+                // take, but a move can make: the offset it moved to repeats.
+                continue;
+            }
+            if rep {
                 self.emit_repeat_lits(lits, n);
             } else {
                 self.emit_copy_lits(lits, off, n);
             }
+            if self.opts.near_align {
+                self.align.add(base, n, off);
+            }
             if n < ml {
                 self.emit_copy(rep_after(off, ml), ml - n);
+                if self.opts.near_align {
+                    self.align.add(base + n, ml - n, rep_after(off, ml));
+                }
             }
             debug_assert_eq!(self.rep, rep_after(off, ml), "ultra: repeat offset");
-            anchor += lits.len() + ml;
+            lit = anchor;
         }
-        if anchor < src.len() {
-            self.emit_literals(&src[anchor..]);
+        if lit < src.len() {
+            self.emit_literals(&src[lit..]);
         }
     }
 }
@@ -241,7 +264,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 /// the phrase book of ph, if set (see `Parser::parse`). With short, the parse also takes repeats
 /// of 1 byte and new offsets of 3, which pay on binary data: a byte at the repeat offset or 3
 /// nearby bytes cost less than their literals. Each operation then costs OP_COST more, so only
-/// those that save more than that are taken. Go's `parseSIMD`.
+/// those that save more than that are taken. The options o set the cost of an operation, the
+/// largest offset and the shortest match. Go's `parseSIMD`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn parse_simd(
     u: &mut Parser,
     src: &[u8],
@@ -250,11 +275,23 @@ pub(super) fn parse_simd(
     snap: (Option<&UltraSnap>, bool),
     ph: Option<PhraseChains<'_>>,
     short: bool,
+    o: &EncodeOptions,
 ) {
     (u.simd, u.min_rep, u.max_off) = (true, 2, src.len() - 1);
-    (u.short, u.op_cost) = (short, 0);
+    (u.limit, u.min_match) = (
+        BACK_REFS[o.back_ref as usize],
+        MIN_MATCH[o.min_match as usize],
+    );
+    (u.min_rep_opt, u.min_near) = (u.min_match.saturating_sub(MIN_REP_LESS), o.min_match == 1);
+    u.max_op = if o.max_len != 0 {
+        MAX_OPS[o.max_len as usize]
+    } else {
+        0
+    };
+    u.st.max_op = u.max_op;
+    (u.short, u.op_cost) = (short, (OP_COSTS[o.op_cost as usize] << 8) as isize);
     if short {
-        (u.min_rep, u.op_cost) = (1, OP_COST);
+        (u.min_rep, u.op_cost) = (1, OP_COST + u.op_cost);
     }
     u.st.init(&src[s0..]);
     let n = src.len() - s0;

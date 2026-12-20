@@ -650,17 +650,6 @@ fn enc_opts(opts: &str) -> minlz::EncodeOptions {
     o
 }
 
-/// Reports whether the parse of LevelUltraSIMD (level 9) takes an option of opts, which comes
-/// with its own branch: until it merges, its blocks with them are not compared. ULTRA PENDING:
-/// remove then.
-fn ultra_pending(level: &str, opts: &str) -> bool {
-    level == "9"
-        && opts.split(',').any(|kv| {
-            let k = kv.split('=').next().unwrap();
-            ["maxlen", "opcost", "near", "backref", "minmatch"].contains(&k)
-        })
-}
-
 /// The Rust encoder writes the blocks of `simd_opts.zip`, Go's blocks with the option sets of
 /// its `TestEncodeOpt` at the SIMD levels, also with dictionaries, byte for byte.
 #[test]
@@ -681,7 +670,6 @@ fn rust_encodes_opt_fixtures() {
             ["dict", name, file] => {
                 dicts.insert(name, minlz::Dict::parse(&files[file]).unwrap());
             }
-            ["block", _, level, opts, ..] if ultra_pending(level, opts) => {}
             ["block", name, level, opts, dict, size, file] => {
                 let src = inputs.entry(name).or_insert_with(|| input(name, &text));
                 let l = minlz::Level::try_from(level.parse::<i32>().unwrap()).unwrap();
@@ -833,9 +821,6 @@ fn rust_encodes_opts_as_go() {
     for (name, src) in inputs {
         for opts in &sets {
             for level in [4, 5, 6, 7, ULTRA, 260, 261, 262] {
-                if ultra_pending(&level.to_string(), opts) {
-                    continue;
-                }
                 let l = minlz::Level::try_from(level).unwrap();
                 minlz::encode_opt(&mut got, src, l, &enc_opts(opts)).unwrap();
                 let want = enc.encode_opts(src, level, opts);
