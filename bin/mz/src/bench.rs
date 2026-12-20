@@ -62,7 +62,9 @@ fn run_inner(opts: &Options, input: Option<&std::path::Path>, mode: BenchMode) -
         .block_size
         .unwrap_or(crate::compress::CLI_DEFAULT_BLOCK_SIZE);
     let st_builder = || {
-        let b = WriterBuilder::new().block_size(block_size);
+        let b = WriterBuilder::new()
+            .block_size(block_size)
+            .encode_options(opts.enc_opts);
         match opts.level {
             Some(level) => b.level(level),
             None => b.uncompressed(),
@@ -71,7 +73,8 @@ fn run_inner(opts: &Options, input: Option<&std::path::Path>, mode: BenchMode) -
     let mt_builder = || {
         let b = MtWriterBuilder::new()
             .block_size(block_size)
-            .concurrency(threads);
+            .concurrency(threads)
+            .encode_options(opts.enc_opts);
         match opts.level {
             Some(level) => b.level(level),
             None => b.uncompressed(),

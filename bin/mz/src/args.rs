@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use minlz::{Level, cpu};
+use minlz::{EncodeOptions, Level, cpu};
 
 #[derive(Debug)]
 pub struct Cli {
@@ -46,6 +46,8 @@ pub struct Options {
     classic: bool,
     /// `--simd.delta`: SIMD delta literals (Go `-simd.delta`).
     simd_delta: bool,
+    /// `--enc.opts`: options of SIMD blocks (Go `-enc.opts`).
+    pub enc_opts: EncodeOptions,
     /// `minlz::cpu` features turned off by the hidden `--avx2/--avx512/--neon=false`.
     pub cpu_off: u32,
     pub block_size: Option<usize>,
@@ -96,6 +98,7 @@ impl Default for Options {
             uncompressed: false,
             classic: false,
             simd_delta: false,
+            enc_opts: EncodeOptions::new(),
             cpu_off: 0,
             block_size: None,
             padding: None,
@@ -420,7 +423,7 @@ fn apply_long_flag<I: Iterator<Item = OsString>>(
         "avx512" => set_cpu(opts, cpu::AVX512, on()?),
         "neon" => set_cpu(opts, cpu::NEON, on()?),
         "level" | "block-size" | "pad" | "o" | "output" | "bench" | "threads" | "cpu"
-        | "offset" | "tail" | "dict" | "dict.dir" => {
+        | "offset" | "tail" | "dict" | "dict.dir" | "enc.opts" => {
             let val = match val {
                 Some(v) => v.to_owned(),
                 None => it
@@ -463,6 +466,10 @@ fn set_long_value(name: &str, val: &str, opts: &mut Options) -> Result<(), Parse
         "o" | "output" => opts.output = Some(PathBuf::from(val)),
         "dict" => opts.dict.push(val.to_owned()),
         "dict.dir" => opts.dict_dir = Some(PathBuf::from(val)),
+        "enc.opts" => {
+            opts.enc_opts = crate::enc_opts::parse(val)
+                .map_err(|e| ParseError::InvalidValue("--enc.opts".into(), e))?
+        }
         "bench" => {
             opts.bench_n = Some(
                 val.parse()
@@ -917,6 +924,24 @@ mod tests {
             parse_argv(&["c", "x", "--dict"]),
             Err(ParseError::MissingValue(_))
         ));
+    }
+
+    #[test]
+    fn enc_opts_flag() {
+        for argv in [
+            &["c", "--enc.opts", "ent=6, split", "x"][..],
+            &["c", "-enc.opts=ent=6,split", "x"],
+        ] {
+            let cli = parse_argv(argv).unwrap();
+            let want = EncodeOptions::new().entropy_limit(6).split_long(1);
+            assert_eq!(cli.options.enc_opts, want, "{argv:?}");
+        }
+        let err = parse_argv(&["c", "--classic", "--enc.opts=split=9", "x"]).unwrap_err();
+        assert!(
+            matches!(err, ParseError::InvalidValue(ref s, ref v)
+                if s == "--enc.opts" && v == "split=9: must be 0 to 2"),
+            "{err:?}"
+        );
     }
 
     #[test]

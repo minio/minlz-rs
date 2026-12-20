@@ -913,8 +913,11 @@ As in Go's `cmd/mz`, compression writes SIMD blocks by default:
 blocks, which every MinLZ decoder can read: `Level::SuperFast` at
 `-xfast`, `Fastest` to `Smallest` at `-1` to `-3`, and `Ultra` at
 `--ultra`.
-`--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.  The
-default block size is 8 MiB, as in Go.  `mz --help` lists every flag.
+`--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.
+`--enc.opts` takes Go's options of SIMD blocks that trade size for
+decode speed, as comma-separated keys, such as
+`--enc.opts=split=1,shape`.  The default block size is 8 MiB, as in Go.
+`mz --help` lists every flag.
 
 Dictionaries work as in Go's mz, which also builds them (`mz dict build`;
 see [DICTIONARIES.md](https://github.com/minio/minlz/blob/main/DICTIONARIES.md)):
@@ -944,6 +947,7 @@ not:
   legacy magic.
 - Block search tables (`SPEC.md` §4.13), and with them `mz search`.
 - The `mz stats` and `mz d -block-debug` diagnostics.
+- `mz tune`, which times sets of `--enc.opts` on an input.
 - The `mz dict` commands, which build, inspect and convert
   dictionaries; `DictBuilder` builds them.
 

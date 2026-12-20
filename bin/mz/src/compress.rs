@@ -108,7 +108,9 @@ fn compress_stream_st(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::
         Some(lvl) => builder.level(lvl),
         None => builder.uncompressed(),
     };
-    builder = builder.block_size(opts.block_size.unwrap_or(CLI_DEFAULT_BLOCK_SIZE));
+    builder = builder
+        .block_size(opts.block_size.unwrap_or(CLI_DEFAULT_BLOCK_SIZE))
+        .encode_options(opts.enc_opts);
     if let Some(pad) = opts.padding {
         builder = builder.padding(pad);
     }
@@ -165,7 +167,8 @@ fn compress_stream_mt(
     };
     builder = builder
         .block_size(opts.block_size.unwrap_or(CLI_DEFAULT_BLOCK_SIZE))
-        .concurrency(threads);
+        .concurrency(threads)
+        .encode_options(opts.enc_opts);
     if let Some(pad) = opts.padding {
         builder = builder.padding(pad);
     }
@@ -239,9 +242,11 @@ fn compress_block(input: &Path, opts: &Options, dict: Option<&Dict>) -> io::Resu
     let mut enc = Vec::new();
     match (opts.level, dict) {
         (Some(level), Some(d)) => d
-            .encode(&mut enc, &buf, level, None)
+            .encode(&mut enc, &buf, level, Some(&opts.enc_opts))
             .map_err(io::Error::other)?,
-        (Some(level), None) => minlz::encode(&mut enc, &buf, level).map_err(io::Error::other)?,
+        (Some(level), None) => {
+            minlz::encode_opt(&mut enc, &buf, level, &opts.enc_opts).map_err(io::Error::other)?
+        }
         // Go's encodeUncompressed; `Level` has no uncompressed variant.
         (None, _) if buf.is_empty() => enc.push(0),
         (None, _) => {
