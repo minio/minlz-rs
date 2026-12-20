@@ -41,8 +41,8 @@ for random access).  The format is specified in the Go repository's
   multi-block framing with CRC32C integrity per block, or XXH3-64 per
   SIMD block.
 - **Multi-threaded streaming** — `stream::MtWriter<W>` parallelises
-  encoding across worker threads; `Reader::decode_concurrent` parallelises
-  decoding.
+  encoding across worker threads; `Reader::decode_concurrent` and
+  `Reader::append_to` parallelise decoding.
 - **Random access** — `index::Index` plus `stream::ReadSeeker` give you
   uncompressed-offset seeks against any `Read + Seek` source.  The index
   can be appended to the stream, stored as a sidecar, or recovered
@@ -148,6 +148,15 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 ```
+
+To decompress into memory, `Reader::append_to(&mut dst, max, threads)` decodes
+the rest of a stream and appends it to `dst`, decoding blocks concurrently
+straight into it. It can't continue from a block that `read` has returned only
+part of, so use it on a new or `reset` reader. When the compressed stream is in
+memory, `stream::append_decompressed(&mut dst, src, max, threads, builder)` does
+the same without a reader, and grows `dst` once. Both fail with
+`Error::TooLarge` if the output would be larger than `max` bytes (`None` for no
+limit); on an error, `dst` holds every block before the one that failed.
 
 ### Random access by uncompressed offset
 

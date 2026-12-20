@@ -460,13 +460,12 @@ fn non_skippable_user_chunk() {
     w.add_user_chunk(non_skippable, b"chunk").unwrap();
     let in_stream = w.finish().unwrap();
     let chunk = |id: u8| [id, 1, 0, 0, 0];
-    let reader = |s: &[u8]| {
+    let builder = || {
         ReaderBuilder::new()
             .user_chunk_callback(skippable, |_, _| Ok(()))
             .user_chunk_callback(non_skippable, |_, _| Ok(()))
-            .build(Cursor::new(s.to_vec()))
-            .unwrap()
     };
+    let reader = |s: &[u8]| builder().build(Cursor::new(s.to_vec())).unwrap();
     let want = data.repeat(2);
     // Whether readers with callbacks read the stream, and the error of index_stream.
     for (name, s, read, index) in [
@@ -514,6 +513,11 @@ fn non_skippable_user_chunk() {
         let conc = reader(&s[..])
             .decode_concurrent(Vec::new(), 2)
             .map(|c| c.writer);
+        let mut app = Vec::new();
+        let app = reader(&s[..]).append_to(&mut app, None, 2).map(|()| app);
+        let mut dec = Vec::new();
+        let dec =
+            crate::stream::append_decompressed(&mut dec, &s, None, 2, builder()).map(|()| dec);
         // A skip of all the output leaves nothing to read.
         let mut r = reader(&s[..]);
         let skip = r.skip(want.len() as u64).and_then(|()| {
@@ -523,6 +527,8 @@ fn non_skippable_user_chunk() {
         for (api, res) in [
             ("Read", read_all),
             ("decode_concurrent", conc),
+            ("append_to", app),
+            ("append_decompressed", dec),
             ("skip", skip),
         ] {
             match res {

@@ -307,6 +307,9 @@ pub struct Reader<R> {
     pub(super) jumped: bool,
     /// The index of a reader that starts at its entries, and the streams it lists.
     pub(super) seeking: Option<Box<Seeking>>,
+    /// Input and output buffers of decode_concurrent and append_to, kept for the next call.
+    pub(super) dc_in: Vec<Vec<u8>>,
+    pub(super) dc_out: Vec<DecBuf>,
 }
 
 impl<R: Read> Reader<R> {
@@ -345,6 +348,8 @@ impl<R: Read> Reader<R> {
             max_dict_size: b.max_dict_size,
             jumped: false,
             seeking: None,
+            dc_in: Vec::new(),
+            dc_out: Vec::new(),
         }
     }
 
@@ -619,6 +624,45 @@ impl<R: Read> Reader<R> {
 }
 
 impl<R: Read> Reader<R> {
+    /// Decodes the rest of the stream and appends it to `dst`, on up to `threads` threads, `0`
+    /// for the host's available parallelism. Equivalent to Go's `AppendTo`.
+    ///
+    /// The blocks decode concurrently straight into `dst`, and the data of uncompressed chunks is
+    /// read into it. `dst` grows as needed; when it has room for the whole output, no output is
+    /// copied. [`append_decompressed`](super::append_decompressed) decodes a stream in memory.
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] while the reader holds decoded bytes that
+    /// [`Read::read`] hasn't returned. Like [`decode_concurrent`](Self::decode_concurrent), it
+    /// keeps up to 64 MiB of buffers for the next call.
+    ///
+    /// # Errors
+    /// The errors of reading the stream, and [`Error::TooLarge`] if the output would be larger
+    /// than `max` bytes. On an error, `dst` holds every block before the one that failed. Errors
+    /// are sticky: later reads return them too.
+    pub fn append_to(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max: Option<usize>,
+        threads: usize,
+    ) -> io::Result<()> {
+        let threads = super::worker_count(threads);
+        if self.decoded_pos < self.decoded.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "append_to called after Read",
+            ));
+        }
+        if let Some(err) = &self.err {
+            return Err(clone_io_err(err));
+        }
+        self.block_start += self.decoded.len() as u64;
+        self.decoded.clear();
+        self.decoded_pos = 0;
+        super::append::append_to(self, dst, max, threads).or_else(|e| self.set_io_err(e))
+    }
+}
+
+impl<R: Read> Reader<R> {
     /// Reads chunks until `self.decoded` has unread bytes, a block went straight into `p`, which
     /// holds all of it, or the stream has ended gracefully. Returns the bytes in `p`.
     fn fill_decoded(&mut self, p: &mut [u8]) -> io::Result<usize> {
@@ -875,7 +919,7 @@ impl<R: Read> Reader<R> {
         Ok(self.block_done(n, direct))
     }
 
-    fn handle_eof_chunk(&mut self, chunk_len: usize) -> Result<()> {
+    pub(super) fn handle_eof_chunk(&mut self, chunk_len: usize) -> Result<()> {
         let want = read_eof_size(&mut self.r, chunk_len, self.ignore_stream_id)?;
         if want.is_some_and(|w| !self.stream_size().contains(&w)) {
             return Err(Error::Corrupt.into());
@@ -896,7 +940,7 @@ impl<R: Read> Reader<R> {
         end - self.stream_start.end()..=end - self.stream_start.start()
     }
 
-    fn handle_stream_identifier(&mut self, chunk_len: usize) -> Result<()> {
+    pub(super) fn handle_stream_identifier(&mut self, chunk_len: usize) -> Result<()> {
         let since_jump = self.block_start + self.decoded.len() as u64 > *self.stream_start.end();
         self.begin_stream(chunk_len, since_jump)?;
         self.block_start += self.decoded.len() as u64;
@@ -925,7 +969,7 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    fn handle_skippable(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
+    pub(super) fn handle_skippable(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
         if chunk_type == CHUNK_TYPE_REMOTE_BLOCK_REF && self.want_dict {
             return self.dict_ref(chunk_len);
         }
@@ -973,7 +1017,7 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    fn max_buf_size(&self) -> usize {
+    pub(super) fn max_buf_size(&self) -> usize {
         // MaxEncodedLen(maxBlock) + checksum.  block::max_encoded_len returns
         // None only when n > MAX_BLOCK_SIZE; capped above.
         crate::block::max_encoded_len(self.max_block).unwrap_or(MAX_BLOCK_SIZE) + CHECKSUM_SIZE
@@ -1268,7 +1312,7 @@ pub(super) fn decode_simd_chunk(
     Ok(())
 }
 
-enum ReadOutcome {
+pub(super) enum ReadOutcome {
     Ok,
     Eof,
 }
@@ -1280,7 +1324,7 @@ enum ReadOutcome {
 /// `readFull`: short reads and `UnexpectedEof` errors become
 /// [`Error::Corrupt`].  A seek clears a sticky `UnexpectedEof` without
 /// realigning to a chunk header.
-fn read_full_or_eof<R: Read>(
+pub(super) fn read_full_or_eof<R: Read>(
     r: &mut R,
     buf: &mut [u8],
     allow_eof: bool,
@@ -1414,7 +1458,7 @@ pub(super) fn read_eof_size<R: Read>(
 
 /// `Read::read_exact` mapped to stream errors: `UnexpectedEof` becomes
 /// [`Error::Corrupt`], matching Go's `Reader.readFull`.
-fn read_exact_or_corrupt<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
+pub(super) fn read_exact_or_corrupt<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<()> {
     match r.read_exact(buf) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error::Corrupt.into()),
@@ -1511,6 +1555,10 @@ impl Pooled for DecBuf {
             buf: Vec::with_capacity(n),
             ..DecBuf::default()
         }
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
     }
 }
 

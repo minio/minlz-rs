@@ -14,9 +14,12 @@
 
 //! Decoder robustness fuzzer.  Feeds arbitrary bytes to both the
 //! single-threaded `Reader::read_to_end` and the multi-threaded
-//! `Reader::decode_concurrent`.  Either must return `Ok` or `Err` —
-//! never panic / OOB-read / deadlock — and, as Go's `FuzzStreamDecode`,
-//! they agree on success and output.  On streams that decode, `skip` to
+//! `Reader::decode_concurrent`, `Reader::append_to` and
+//! `append_decompressed`.  Either must return `Ok` or `Err` — never
+//! panic / OOB-read / deadlock — and, as Go's `FuzzStreamDecode`, they
+//! agree on success and output.  The append decoders return the blocks
+//! before an error, as `read` does, and with a limit one byte below the
+//! output, every block but the last.  On streams that decode, `skip` to
 //! the middle continues as the full decode does.
 //!
 //! The first byte picks the worker count for the MT path (bits 0-1),
@@ -35,7 +38,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use minlz::stream::ReaderBuilder;
+use minlz::stream::{ReaderBuilder, append_decompressed};
 
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 9 * 1024 * 1024 {
@@ -45,12 +48,12 @@ fuzz_target!(|data: &[u8]| {
     let ignore_crc = data[0] & 0x4 != 0;
     let small = data[0] & 0x8 != 0;
     let payload = &data[1..];
-    let reader = || {
+    let builder = || {
         let b = ReaderBuilder::new();
         let b = if ignore_crc { b.ignore_crc() } else { b };
-        let b = if small { b.max_block_size(1 << 20) } else { b };
-        b.build(payload).unwrap()
+        if small { b.max_block_size(1 << 20) } else { b }
     };
+    let reader = || builder().build(payload).unwrap();
 
     // 1) Single-threaded decoder. Stream output is unbounded (an 18-byte chunk can decode to
     //    8 MiB), so skip inputs that decode to more than MAX_OUT: they only cost memory and time,
@@ -71,11 +74,47 @@ fuzz_target!(|data: &[u8]| {
         payload.len()
     );
     assert_eq!(read.is_ok(), conc.is_ok(), "{read:?} vs {conc:?}");
-    let Ok(conc) = conc else { return };
-    assert!(
-        conc.writer == out,
-        "Read and decode_concurrent output differ"
-    );
+    if let Ok(conc) = conc {
+        assert!(
+            conc.writer == out,
+            "Read and decode_concurrent output differ"
+        );
+    }
+
+    // append_decompressed and append_to return the blocks before an error, as Read does. The
+    // limit keeps the walk of append_decompressed, which decodes no block, from growing its
+    // output for blocks after one that Read failed to decode; Read returned less than it.
+    let max = Some(MAX_OUT as usize);
+    let mut app = Vec::new();
+    let res = append_decompressed(&mut app, payload, max, threads, builder());
+    let mut app_to = Vec::new();
+    let res_to = reader().append_to(&mut app_to, max, threads);
+    for (name, b, res) in [
+        ("append_decompressed", &app, res),
+        ("append_to", &app_to, res_to),
+    ] {
+        assert_eq!(read.is_ok(), res.is_ok(), "{name}: {read:?} vs {res:?}");
+        assert!(*b == out, "{name}: {} bytes, Read {}", b.len(), out.len());
+    }
+    if read.is_err() {
+        return;
+    }
+    // A limit one byte below the output keeps every block but the last.
+    if !out.is_empty() {
+        // Read returns one whole block per call into a buffer that holds any block.
+        let (mut r, mut p, mut last) = (reader(), vec![0; 4 << 20], 0);
+        while let Ok(n @ 1..) = r.read(&mut p) {
+            last = n;
+        }
+        let mut got = Vec::new();
+        let res = append_decompressed(&mut got, payload, Some(out.len() - 1), threads, builder());
+        assert!(
+            res.is_err() && got == out[..out.len() - last],
+            "append_decompressed max {}: {} bytes, {res:?}",
+            out.len() - 1,
+            got.len()
+        );
+    }
 
     // 3) Skip doesn't decode skipped blocks, so it only must match Read on valid streams.
     let skip = payload.len() / 2;

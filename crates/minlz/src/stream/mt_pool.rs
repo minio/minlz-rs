@@ -30,15 +30,46 @@
 
 use std::sync::Mutex;
 
+/// The most buffer memory a reader keeps from decode_concurrent and append_to for its next call
+/// (Go `keepBufMax`).
+pub(super) const KEEP_BUF_MAX: usize = 64 << 20;
+
 /// A buffer a [`BufferPool`] holds.
 pub(super) trait Pooled {
     /// A new buffer of at least `n` bytes capacity.
     fn with_capacity(n: usize) -> Self;
+
+    /// The memory the buffer holds.
+    fn capacity(&self) -> usize;
 }
 
 impl Pooled for Vec<u8> {
     fn with_capacity(n: usize) -> Self {
         Vec::with_capacity(n)
+    }
+
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+}
+
+/// Keeps the buffers of `a` and `b` that hold memory, alternately, up to [`KEEP_BUF_MAX`] bytes
+/// (Go `keepBufs`).
+pub(super) fn keep_bufs<A: Pooled, B: Pooled>(a: Vec<A>, b: Vec<B>) -> (Vec<A>, Vec<B>) {
+    let (mut ka, mut kb, mut total) = (Vec::new(), Vec::new(), 0);
+    let mut keep = |n: usize| {
+        let ok = n > 0 && total + n <= KEEP_BUF_MAX;
+        total += if ok { n } else { 0 };
+        ok
+    };
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            return (ka, kb);
+        }
+        ka.extend(x.filter(|x| keep(x.capacity())));
+        kb.extend(y.filter(|y| keep(y.capacity())));
     }
 }
 
@@ -77,6 +108,11 @@ impl<T: Pooled> BufferPool<T> {
             return buf;
         }
         T::with_capacity(self.cap_hint)
+    }
+
+    /// Takes the buffers the pool holds.
+    pub(super) fn take(&self) -> Vec<T> {
+        std::mem::take(&mut *self.inner.lock().unwrap())
     }
 
     /// Return a buffer to the pool.  If the pool is full, the buffer is

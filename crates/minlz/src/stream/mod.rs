@@ -19,6 +19,8 @@
 //!   [`Read`](std::io::Read) / [`Write`](std::io::Write).
 //! * [`MtWriter`] / [`Reader::decode_concurrent`] — worker-pool variants
 //!   that compress / decompress blocks in parallel.
+//! * [`Reader::append_to`] / [`append_decompressed`] — decompress blocks in
+//!   parallel straight into a `Vec`.
 //! * [`ReadSeeker`] — wraps `Reader<R: Read + Seek>` with random access
 //!   driven by the stream index (see [`crate::index`]).
 //!
@@ -46,6 +48,7 @@
 //! chunk with [`Error::DictMissing`]. Such streams need a decoder for MinLZ format specification
 //! v1.2 or later, and their indexes list them (chunk 0x41).
 
+mod append;
 mod crc;
 #[cfg(test)]
 mod dict_tests;
@@ -70,6 +73,7 @@ pub(crate) fn worker_count(n: usize) -> usize {
     std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
+pub use append::append_decompressed;
 pub use error::Error;
 pub use format::{
     CHUNK_TYPE_PADDING, CHUNK_TYPE_STREAM_IDENTIFIER, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE,

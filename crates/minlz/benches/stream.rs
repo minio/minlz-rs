@@ -35,7 +35,9 @@ use std::io::Cursor;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use minlz::Level;
-use minlz::stream::{MtWriterBuilder, ReadSeeker, Reader, WriterBuilder};
+use minlz::stream::{
+    MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, WriterBuilder, append_decompressed,
+};
 
 fn load_twain() -> Vec<u8> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -237,6 +239,42 @@ fn bench_decode_mt(c: &mut Criterion) {
     g.finish();
 }
 
+/// `stream_append_mt` — `append_decompressed` and `append_to` on every core, the inputs of
+/// `stream_decode_mt`, into a `Vec` with room for the output.
+fn bench_append_mt(c: &mut Criterion) {
+    let twain = load_twain();
+    let sizes: &[(usize, &str)] = &[(5_000_000, "5e6"), (50_000_000, "5e7")];
+    let levels = [Level::SuperFast, Level::Fastest, Level::Balanced];
+    let mut g = c.benchmark_group("stream_append_mt");
+    g.measurement_time(Duration::from_secs(8));
+    g.warm_up_time(Duration::from_secs(2));
+    for (n, label) in sizes {
+        let src = expand(&twain, *n);
+        g.throughput(Throughput::Bytes(*n as u64));
+        for &level in &levels {
+            let stream = encode_stream(&src, level);
+            let mut out = Vec::with_capacity(src.len());
+            let id = BenchmarkId::new(format!("{label}/append_decompressed"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    append_decompressed(&mut out, &stream, None, 0, ReaderBuilder::new()).unwrap();
+                });
+            });
+            let id = BenchmarkId::new(format!("{label}/append_to"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    Reader::new(&stream[..])
+                        .append_to(&mut out, None, 0)
+                        .unwrap();
+                });
+            });
+        }
+    }
+    g.finish();
+}
+
 /// `index_seek_random` — 1000 random read_at probes against a 256 MiB
 /// stream, matching the F-stage plan's analytical-query target.  4 KiB
 /// reads at random uncompressed offsets; throughput is reported in
@@ -305,6 +343,7 @@ criterion_group!(
     bench_decode_into,
     bench_encode_mt,
     bench_decode_mt,
+    bench_append_mt,
     bench_index_seek_random,
 );
 criterion_main!(benches);

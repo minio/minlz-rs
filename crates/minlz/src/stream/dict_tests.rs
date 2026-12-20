@@ -30,6 +30,7 @@ use super::format::{
 };
 use super::{
     Error, MIN_USER_NON_SKIPPABLE_CHUNK, MtWriterBuilder, Reader, ReaderBuilder, WriterBuilder,
+    append_decompressed,
 };
 use crate::Error as BlockError;
 use crate::block::{self, Level};
@@ -293,8 +294,9 @@ pub(super) fn is_missing(e: &io::Error, id: u64) -> bool {
         && matches!(stream_err(e), Some(&Error::DictMissing(m)) if m == id)
 }
 
-/// Checks that Read, decode_concurrent and Skip of `stream` fail as `want` says, with readers of
-/// `builder` (Go `testDictErr`). Skips don't decode the blocks they skip, but check the chunks.
+/// Checks that Read, decode_concurrent, append_to, append_decompressed and Skip of `stream` fail
+/// as `want` says, with readers of `builder` (Go `testDictErr`). Skips don't decode the blocks
+/// they skip, but check the chunks.
 pub(super) fn check_err(
     name: &str,
     stream: &[u8],
@@ -307,6 +309,11 @@ pub(super) fn check_err(
         (
             "decode_concurrent",
             r().decode_concurrent(io::sink(), 2).map(drop),
+        ),
+        ("append_to", r().append_to(&mut Vec::new(), None, 2)),
+        (
+            "append_decompressed",
+            append_decompressed(&mut Vec::new(), stream, None, 2, builder()),
         ),
         ("skip", r().skip(1 << 40)),
     ] {

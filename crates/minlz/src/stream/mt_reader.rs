@@ -40,7 +40,7 @@ use super::format::{
     MAX_USER_NON_SKIPPABLE_CHUNK, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK,
     non_skippable, read_chunk_len, read_u32_le,
 };
-use super::mt_pool::BufferPool;
+use super::mt_pool::{BufferPool, keep_bufs};
 use super::reader::{
     DecBuf, Reader, app_err, block_dict, decode_minlz_block, decode_simd_chunk, minlz_chunk_header,
     read_eof_size, read_uncompressed, simd_chunk_block,
@@ -100,6 +100,14 @@ pub(super) fn decode_concurrent_into<R: Read, W: Write + Send>(
     let pool_slots = threads + 1;
     let compressed_pool = Arc::new(BufferPool::new(pool_slots, reader.max_block / 8));
     let decoded_pool = Arc::new(BufferPool::<DecBuf>::new(pool_slots, reader.max_block));
+    reader
+        .dc_in
+        .drain(..)
+        .for_each(|b| compressed_pool.release(b));
+    reader
+        .dc_out
+        .drain(..)
+        .for_each(|b| decoded_pool.release(b));
 
     // Scoped, so the sink may borrow from the caller; every thread is joined before returning.
     let dispatch_res = std::thread::scope(|scope| {
@@ -136,6 +144,7 @@ pub(super) fn decode_concurrent_into<R: Read, W: Write + Send>(
     let pipeline_res = finish_rx
         .recv()
         .unwrap_or_else(|_| Err(io::Error::other("MinLZ writer thread exited unexpectedly")));
+    (reader.dc_in, reader.dc_out) = keep_bufs(compressed_pool.take(), decoded_pool.take());
 
     // A pipeline error is from an earlier chunk than any dispatch error, and a
     // failed pipeline makes the dispatcher fail with "writer thread closed".
