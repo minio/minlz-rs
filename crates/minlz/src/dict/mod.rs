@@ -356,11 +356,12 @@ impl Dict {
     }
 
     /// Encodes `src` as a block that may use the dictionary (`SPEC_DICT.md` 2), *replacing* the
-    /// contents of `dst`. `opts` are [`EncodeOptions`], of which none exist yet: pass `None`.
+    /// contents of `dst`. `opts` are the [`EncodeOptions`] of the SIMD levels, `None` for none.
     ///
     /// # Errors
     /// [`Error::TooLarge`] if the content and `src` don't fit in a block together:
-    /// `content_size() + src.len()` exceeds [`MAX_BLOCK_SIZE`].
+    /// `content_size() + src.len()` exceeds [`MAX_BLOCK_SIZE`]. [`Error::InvalidInput`] if a step
+    /// of `opts` is out of range, also at the levels the options don't apply to.
     pub fn encode(
         &self,
         dst: &mut Vec<u8>,
@@ -383,10 +384,10 @@ impl Dict {
         level: Level,
         opts: Option<&EncodeOptions>,
     ) -> Result<(), Error> {
-        // Taken now, as Go's Dict.Encode takes them, so options need no new functions.
-        let _ = opts;
+        let opts = opts.copied().unwrap_or_default();
+        opts.check().map_err(Error::InvalidInput)?;
         if level.is_simd() {
-            encode::encode_simd(self, dst, src, level)
+            encode::encode_simd(self, dst, src, level, &opts)
         } else {
             encode::encode_minlz(self, dst, src, level)
         }

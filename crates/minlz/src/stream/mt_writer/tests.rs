@@ -687,6 +687,7 @@ fn inject(w: &mut MtWriter<Vec<u8>>, uncompressed: Vec<u8>, obuf_pool: Arc<Buffe
         uncompressed,
         dict: None,
         level: crate::block::Level::Balanced,
+        opts: crate::EncodeOptions::new(),
         uncompressed_mode: false,
         result_tx,
         obuf_pool,

@@ -1737,9 +1737,9 @@ fn encode_chunk_body_reuses_dirty_buffer() {
         let mut dirty = vec![0xa5; 7];
         for (i, src) in inputs.iter().enumerate() {
             let mut fresh = Vec::new();
-            let n = encode_chunk_body(&mut fresh, 7, src, level).unwrap();
+            let n = encode_chunk_body(&mut fresh, 7, src, level, &EncodeOptions::new()).unwrap();
             dirty.iter_mut().for_each(|b| *b = !*b);
-            let m = encode_chunk_body(&mut dirty, 7, src, level).unwrap();
+            let m = encode_chunk_body(&mut dirty, 7, src, level, &EncodeOptions::new()).unwrap();
             assert_eq!(fresh[7..7 + n], dirty[7..7 + m], "{level:?} input {i}");
             if n == 0 {
                 continue;
@@ -1839,7 +1839,8 @@ fn l3_last_emission_stays_in_bounds() {
             }
             let mut body = vec![0xaa; max + 64];
             body.truncate(max);
-            let n = encode_chunk_body(&mut body, 0, &src, Level::Smallest).unwrap();
+            let n = encode_chunk_body(&mut body, 0, &src, Level::Smallest, &EncodeOptions::new())
+                .unwrap();
             assert!(n < src.len(), "k={k} t={t}");
             // SAFETY: `body` holds `max + 64` initialized bytes, and `encode_chunk_body`
             // only grows its length to `max + ENCODE_SLACK`, within that capacity.

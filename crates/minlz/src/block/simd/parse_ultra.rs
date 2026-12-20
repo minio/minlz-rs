@@ -27,7 +27,7 @@ use crate::block::encode_ultra::{
     self, ENTRY, KEEP_MAX, OP_COST, Parser, STORED_MAX, Seq, Stats, rep_after,
 };
 use crate::dict::PhraseChains;
-use crate::{Dict, Level};
+use crate::{Dict, EncodeOptions, Level};
 
 /// The largest SIMD block that is parsed twice, to find the streams that are stored.
 const TWO_PASS_MAX: usize = 16 << 10;
@@ -45,7 +45,7 @@ thread_local! {
     static BUFS: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Encodes src to dst at LevelUltraSIMD with the state s, the part of Go's
+/// Encodes src to dst at LevelUltraSIMD with the state s and the options opts, the part of Go's
 /// `encodeBlockSIMDDict` for it, and returns s and the size of the block, or 0. With d, src is the
 /// content of d followed by the block. Sk gets what the parse that the block takes does; the
 /// samples give it nothing.
@@ -54,19 +54,20 @@ pub(super) fn encode<Sk: Sink>(
     src: &[u8],
     d: Option<&Dict>,
     s: Box<Scratch>,
+    opts: &EncodeOptions,
 ) -> (Box<Scratch>, usize) {
     let block = &src[d.map_or(0, Dict::content_size)..];
     // Smaller blocks gain less from short matches than their operations cost to decode. The
     // samples are parsed without the content.
     let (s, long) = if block.len() > SAMPLED {
-        let (s, short) = sample_short(s, block);
+        let (s, short) = sample_short(s, block, opts);
         (s, !short)
     } else {
         (s, true)
     };
-    let (mut s, mut n) = run::<Sk>(dst, src, d, LEVEL_ULTRA, long, s);
+    let (mut s, mut n) = run::<Sk>(dst, src, d, LEVEL_ULTRA, long, s, opts);
     if try_fallback(&mut s.c, block, n) {
-        (s, n) = fallback::<Sk>(dst, src, d, n, s);
+        (s, n) = fallback::<Sk>(dst, src, d, n, s, opts);
     }
     if block.len() > KEEP_MAX {
         drop(BUFS.take());
@@ -74,9 +75,9 @@ pub(super) fn encode<Sk: Sink>(
     (s, n)
 }
 
-/// Encodes src, after the content of d if set, to out at level with the state s and
-/// LevelUltraSIMD's free tables, without short matches if long, and returns s and the size of
-/// the block.
+/// Encodes src, after the content of d if set, to out at level with the state s, the options
+/// opts and LevelUltraSIMD's free tables, without short matches if long, and returns s and the
+/// size of the block.
 fn run<Sk: Sink>(
     out: &mut [u8],
     src: &[u8],
@@ -84,9 +85,10 @@ fn run<Sk: Sink>(
     level: i32,
     long: bool,
     s: Box<Scratch>,
+    opts: &EncodeOptions,
 ) -> (Box<Scratch>, usize) {
     let mut e = Encoder::<Sk>::with_scratch(out, s);
-    (e.free_tables, e.ultra_long, e.dict) = (true, long, d);
+    (e.free_tables, e.ultra_long, e.dict, e.opts) = (true, long, d, *opts);
     e.parse(src, level);
     let n = e.finish();
     (e.s, n)
@@ -95,8 +97,13 @@ fn run<Sk: Sink>(
 /// Reports whether samples spread over src encode no larger with short matches than without.
 /// Short matches help on binary data and can cost a little on text; deciding by samples gets
 /// about what encoding the whole block both ways gets, for an eighth of the extra time. Smaller
-/// samples decide worse: 16KB made some text 0.3% larger. Go's `ultraSampleShort`.
-pub(super) fn sample_short(mut s: Box<Scratch>, src: &[u8]) -> (Box<Scratch>, bool) {
+/// samples decide worse: 16KB made some text 0.3% larger. The samples take the options opts. Go's
+/// `ultraSampleShort`.
+pub(super) fn sample_short(
+    mut s: Box<Scratch>,
+    src: &[u8],
+    opts: &EncodeOptions,
+) -> (Box<Scratch>, bool) {
     let mut b = BUFS.take();
     let k = (src.len() / (SAMPLE_DIV * SAMPLE_SIZE)).max(1);
     // As encode gives encode_block_simd.
@@ -111,7 +118,7 @@ pub(super) fn sample_short(mut s: Box<Scratch>, src: &[u8]) -> (Box<Scratch>, bo
         let smp = &src[at..at + SAMPLE_SIZE];
         for (size, long) in sizes.iter_mut().zip([false, true]) {
             let m;
-            (s, m) = run::<()>(&mut b[..n], smp, None, LEVEL_ULTRA, long, s);
+            (s, m) = run::<()>(&mut b[..n], smp, None, LEVEL_ULTRA, long, s, opts);
             *size += if m == 0 { smp.len() } else { m };
         }
     }
@@ -145,14 +152,15 @@ pub(super) fn try_fallback(c: &mut Coder, src: &[u8], n: usize) -> bool {
 /// tables of LevelUltraSIMD, and moves it to dst when it is smaller than the n bytes there. On
 /// data of few symbols without long matches, such as hex or DNA, the adaptive prices can settle
 /// on many short matches: at the prices they make, each is cheaper than its literals, but fewer
-/// matches would cost less in total. Sk gets what the parse does if the block takes it. Go's
-/// `ultraFallback`.
+/// matches would cost less in total. Sk gets what the parse does if the block takes it. The parse
+/// takes the options opts. Go's `ultraFallback`.
 fn fallback<Sk: Sink>(
     dst: &mut [u8],
     src: &[u8],
     d: Option<&Dict>,
     n: usize,
     s: Box<Scratch>,
+    opts: &EncodeOptions,
 ) -> (Box<Scratch>, usize) {
     let mut b = BUFS.take();
     if b.len() < dst.len() {
@@ -162,7 +170,7 @@ fn fallback<Sk: Sink>(
     if Sk::ON {
         Sk::fork();
     }
-    let (s, m) = run::<Sk>(&mut b[..dst.len()], src, d, LEVEL_SMALLEST, false, s);
+    let (s, m) = run::<Sk>(&mut b[..dst.len()], src, d, LEVEL_SMALLEST, false, s, opts);
     let won = m > 0 && (n == 0 || m < n);
     if Sk::ON {
         Sk::join(won);

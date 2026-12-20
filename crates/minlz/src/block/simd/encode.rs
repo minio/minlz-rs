@@ -21,6 +21,9 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+use super::opts::{
+    BACK_REFS, ENTROPY_LIMIT, EntLimit, MAX_OPS, MIN_MATCH, MIN_REP_LESS, SPLIT, SPLIT_BELOW,
+};
 use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ENT_CODE, ENT_TOKS,
@@ -35,7 +38,7 @@ use crate::dict::encode::{
     SIMD_BETTER_64K, SIMD_BLOCK_64K, SIMD_FAST_64K, Setup, b_class_of, b_run, setup_for,
 };
 use crate::dict::{DictTables, PhraseChains, SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
-use crate::{Dict, Level, pivco};
+use crate::{Dict, EncodeOptions, Level, pivco};
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
 pub(crate) const LEVEL_SUPER_FAST: i32 = 4;
@@ -332,6 +335,31 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     /// The entries of the block, which make it of type 4.
     ents: usize,
     sink: PhantomData<Sk>,
+    /// The options of the block. reset sets what they ask for below, so encoders that tests set
+    /// up parse without them.
+    pub(super) opts: EncodeOptions,
+    /// Literal runs and matches of 33 to 32+split_len bytes take operations of 32 bytes
+    /// (split_long).
+    split_len: usize,
+    /// The limits of coded streams (entropy_limit).
+    ent: EntLimit,
+    /// The longest literal run or match of an operation (max_length), MAX_LONG without it.
+    max_op: usize,
+    /// Set without delta literals and splits: fast and put_entry_lits take operations then.
+    fast_ok: bool,
+    /// The largest offset of a match (limit_back_ref).
+    pub(super) back_ref: usize,
+    /// The shortest match the parsers take (min_match), and min_rep the shortest at the repeat
+    /// offset.
+    pub(super) min_match: usize,
+    pub(super) min_rep: usize,
+    /// Set with min_match(1): see too_short.
+    pub(super) min_near: bool,
+    /// Set if back_ref, min_match or near_align apply: Balanced checks them behind it.
+    parse_opts: bool,
+    /// The offset below which matches that overlap their output are split (no_overlap).
+    /// no_overlap is set when it is at least 32.
+    split_below: usize,
 }
 
 /// The parsers of the levels below Smallest, which take the tables of a dictionary's setup.
@@ -347,32 +375,39 @@ thread_local! {
     static ENCODERS: Cell<Option<Box<Scratch>>> = const { Cell::new(None) };
 }
 
-/// Encodes src to dst as a SIMD block without its indicator byte, and returns its size. It returns
-/// 0 if the block would not save the level's minimum, and at least [`MIN_SAVING`] bytes. Port of
-/// Go's `encodeBlockSIMD`.
-pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize {
+/// Encodes src to dst as a SIMD block without its indicator byte, with the options opts, and
+/// returns its size. It returns 0 if the block would not save the level's minimum, and at least
+/// [`MIN_SAVING`] bytes. Port of Go's `encodeBlockSIMD`.
+pub(crate) fn encode_block_simd(
+    dst: &mut [u8],
+    src: &[u8],
+    level: i32,
+    opts: &EncodeOptions,
+) -> usize {
     // No block this small saves MIN_SAVING bytes, and the parsers load 8 bytes at 1.
     if src.len() <= MIN_SAVING {
         return 0;
     }
-    encode_block_simd_dict::<()>(dst, src, level, None)
+    encode_block_simd_dict::<()>(dst, src, level, None, opts)
 }
 
 /// Encodes buf as [`encode_block_simd`] does src, as a block of type 2 that uses d, or of type 1
 /// without d. With d, buf is the content of d followed by the block, which must have more than
-/// [`MIN_SAVING`] bytes. Sk gets what the encoder does (see [`Sink`]). Go's `encodeBlockSIMDDict`.
+/// [`MIN_SAVING`] bytes. Sk gets what the encoder does (see [`Sink`]). opts are the options of the
+/// block, which must be in range. Go's `encodeBlockSIMDDict`.
 pub(crate) fn encode_block_simd_dict<Sk: Sink>(
     dst: &mut [u8],
     buf: &[u8],
     level: i32,
     d: Option<&Dict>,
+    opts: &EncodeOptions,
 ) -> usize {
     let s = ENCODERS.take().unwrap_or_else(Scratch::new);
     let (s, n) = if level == LEVEL_ULTRA {
-        parse_ultra::encode::<Sk>(dst, buf, d, s)
+        parse_ultra::encode::<Sk>(dst, buf, d, s, opts)
     } else {
         let mut e = Encoder::<Sk>::with_scratch(dst, s);
-        e.dict = d;
+        (e.dict, e.opts) = (d, *opts);
         e.parse(buf, level);
         let n = e.finish();
         (e.s, n)
@@ -478,6 +513,17 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             keys: false,
             ents: 0,
             sink: PhantomData,
+            opts: EncodeOptions::new(),
+            split_len: SPLIT[0],
+            ent: ENTROPY_LIMIT[0],
+            max_op: MAX_OPS[0],
+            fast_ok: true,
+            back_ref: BACK_REFS[0],
+            min_match: MIN_MATCH[0],
+            min_rep: 0,
+            min_near: false,
+            parse_opts: false,
+            split_below: SPLIT_BELOW[0],
         }
     }
 
@@ -489,6 +535,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         let n = src.len() - self.dict.map_or(0, Dict::content_size);
         assert!(n > MIN_SAVING);
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
+        // Smallest and Ultra try delta literals per chunk, unless the options say no.
+        let auto_delta = if self.opts.no_delta { 0 } else { 256 };
         self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
         (self.chains, self.keys) = (None, false);
         if let Some(p) = self.dict.and_then(Dict::phrases) {
@@ -539,11 +587,11 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 }
             }
             LEVEL_ULTRA => {
-                self.reset(src, 256, 0);
+                self.reset(src, auto_delta, 0);
                 self.encode_block_ultra(src);
             }
             _ => {
-                self.reset(src, 256, 0);
+                self.reset(src, auto_delta, 0);
                 match dict {
                     Some(d) => {
                         let setup = setup_for(level_of(level), n);
@@ -675,6 +723,22 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         (self.src, self.tail, self.pos, self.rep) = (src, &[], s0, rep);
         self.delta_div = delta_div;
         s.c.have = [false; LITS + 1];
+        let o = &self.opts;
+        (self.split_len, self.ent) = (
+            SPLIT[o.split_long as usize],
+            ENTROPY_LIMIT[o.entropy as usize],
+        );
+        self.back_ref = BACK_REFS[o.back_ref as usize];
+        self.min_match = MIN_MATCH[o.min_match as usize];
+        self.min_rep = self.min_match.saturating_sub(MIN_REP_LESS);
+        self.min_near = o.min_match == 1;
+        self.parse_opts = o.back_ref != 0 || self.min_match != 0 || o.near_align;
+        self.max_op = MAX_OPS[o.max_len as usize];
+        self.fast_ok = delta_div == 0 && self.split_len == 0 && self.max_op == MAX_LONG;
+        self.split_below = SPLIT_BELOW[o.no_overlap as usize];
+        if self.no_overlap {
+            self.split_below = self.split_below.max(MAX_LEN);
+        }
     }
 
     /// Adds the literals after the last operation.
@@ -1084,6 +1148,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 fast_code: self.fast_code,
                 lit_save: 0,
                 table_bits: tb,
+                ent: self.ent,
                 tabs: self.dict.and_then(Dict::tables),
                 tok4: self.ents > 0,
             };
@@ -1159,6 +1224,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             fast_code: self.fast_code,
             lit_save: self.lit_save,
             table_bits: tb,
+            ent: self.ent,
             tabs: self.dict.and_then(Dict::tables),
             tok4: false,
         };
@@ -1193,9 +1259,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.s.c.lit_bits(lits)
     }
 
-    /// Returns what a new table costs on top of its size.
+    /// Returns what a new table costs on top of its size. LevelUltraSIMD costs it nothing, unless
+    /// entropy_limit asks to trade size for decode time.
     pub(super) fn table_bits(&self) -> usize {
-        if self.free_tables { 0 } else { TABLE_BITS }
+        if self.free_tables && self.opts.entropy == 0 {
+            0
+        } else {
+            8 * self.ent.tab
+        }
     }
 
     /// Reports whether the literals, with the tail, can fit in room bytes.
@@ -1414,6 +1485,7 @@ impl Coder {
             fast_code,
             lit_save,
             table_bits,
+            ent,
             tabs,
             tok4,
         } = pc;
@@ -1427,12 +1499,15 @@ impl Coder {
             (syms, code_bytes) = (ENT_TOKS, ENT_TOKS / 2);
             (class_bytes, max_entropy) = (ENT_CLASS_BYTES, ENT_MAX_ENTROPY);
         }
-        // Coding v must take fewer bytes than limit.
-        let mut limit = v.len();
+        // Coding v must take fewer bytes than limit, which the entropy limit can make negative.
+        let mut limit = v.len() as isize;
         if k == LITS && lit_save > 0 {
-            limit -= v.len() >> lit_save;
+            limit -= (v.len() >> lit_save) as isize;
         }
-        let (mut best, mut best_bits) = (None, 8 * limit);
+        let ent_limit =
+            (v.len() as isize - ent.save as isize).min(((v.len() * ent.bits) >> 6) as isize);
+        limit = limit.min(ent_limit);
+        let (mut best, mut best_bits) = (None, 8 * limit.max(0) as usize);
         let block_bits = if fast_code != 0 {
             FAST_BLOCK_BITS
         } else {
@@ -1441,7 +1516,7 @@ impl Coder {
         // The tables of the dictionary for v: delta literals take those of the literals.
         let dict_tabs = tabs.map_or(&[][..], |t| t.stream(k));
         // As MIN_CODED, for block_bits. The escapes of a chunk can be more than a pivco block holds.
-        let coded = v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE;
+        let coded = limit > 0 && v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE;
         if coded {
             self.histogram(v, syms);
             if self.have[k]
@@ -1508,7 +1583,7 @@ impl Coder {
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
             if let Some(size) = t.block_size(&self.hist[..syms]).map(|b| hdr + b)
                 && size <= room
-                && size + n < limit
+                && ((size + n) as isize) < limit
             {
                 let o = &mut out.b[out.n..out.n + size];
                 if hdr > 0 {
@@ -1547,13 +1622,14 @@ impl Coder {
 }
 
 /// What put codes a stream with, besides the values: Encoder's fast_code, lit_save, what a new
-/// table costs on top of its size, the dictionary tables, if any, and whether tokens have the
-/// range of a block with entries.
+/// table costs on top of its size, the limits of entropy_limit, the dictionary tables, if any,
+/// and whether tokens have the range of a block with entries.
 #[derive(Clone, Copy)]
 struct PutCfg<'a> {
     fast_code: usize,
     lit_save: u32,
     table_bits: usize,
+    ent: EntLimit,
     tabs: Option<&'a DictTables>,
     tok4: bool,
 }
