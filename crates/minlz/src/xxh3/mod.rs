@@ -18,7 +18,8 @@
 //! (<https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md>), bit-exact with
 //! `github.com/zeebo/xxh3`, which MinLZ Go uses. The stripe loop of inputs over 240 bytes runs on
 //! the best vector unit of the CPU, picked once: AVX-512, AVX2 or SSE2 on x86-64, NEON on aarch64,
-//! portable code elsewhere. As in zeebo/xxh3, AVX-512 only takes inputs of at least 1 KiB.
+//! SIMD128 on wasm32, portable code elsewhere. As in zeebo/xxh3, AVX-512 only takes inputs of at
+//! least 1 KiB.
 
 use std::sync::OnceLock;
 
@@ -26,6 +27,8 @@ use std::sync::OnceLock;
 mod neon;
 #[cfg(test)]
 mod tests;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+mod wasm;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod x86;
 
@@ -239,6 +242,8 @@ enum Tier {
     Avx512,
     #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     Neon,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    Wasm,
 }
 
 /// Returns the tiers this CPU runs, slowest first.
@@ -257,6 +262,8 @@ fn tiers() -> Vec<Tier> {
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     t.push(Tier::Neon);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    t.push(Tier::Wasm);
     t
 }
 
@@ -289,6 +296,8 @@ impl Tier {
                 Tier::Avx512 => x86::accum_avx512(a, p),
                 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
                 Tier::Neon => neon::accum_neon(a, p),
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                Tier::Wasm => accum::<wasm::Wasm>(a, p),
             }
         }
     }
@@ -307,6 +316,8 @@ impl Tier {
                 Tier::Avx512 => x86::blocks_avx512(a, p, n),
                 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
                 Tier::Neon => neon::blocks_neon(a, p, n),
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                Tier::Wasm => blocks::<wasm::Wasm>(a, p, n),
             }
         }
     }

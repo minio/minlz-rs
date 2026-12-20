@@ -228,3 +228,10 @@ fn hasher_reuse() {
     assert_eq!(h.sum64(), first);
     assert_eq!(Hasher::default().sum64(), hash(&[]));
 }
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[test]
+fn wasm_simd_tier_enabled() {
+    assert!(tiers().contains(&Tier::Wasm));
+    assert_eq!(Tier::best(), Tier::Wasm);
+}
