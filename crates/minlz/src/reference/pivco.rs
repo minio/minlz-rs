@@ -38,6 +38,8 @@ pub(super) struct PivcoTable {
     ranks: Vec<u8>,
     /// The table codes one value (2.5).
     single: bool,
+    /// The code lengths the table was built from.
+    lens: [u8; 256],
 }
 
 const ERR_TREE: &str = "table paths do not form a tree";
@@ -69,6 +71,7 @@ pub(super) fn new_pivco_table(lens: &[u8; 256]) -> Result<PivcoTable, String> {
                 root,
                 ranks: vec![v, v],
                 single: true,
+                lens: *lens,
             });
         }
         _ if kraft != 1 << MAX_CODE_LEN => return Err("table is not a complete code".into()),
@@ -163,10 +166,16 @@ pub(super) fn new_pivco_table(lens: &[u8; 256]) -> Result<PivcoTable, String> {
         root,
         ranks,
         single: false,
+        lens: *lens,
     })
 }
 
 impl PivcoTable {
+    /// Returns the code length of each value, 0 for values without a code.
+    pub(super) fn lens(&self) -> &[u8; 256] {
+        &self.lens
+    }
+
     /// Decodes the pivco block `src` of `n` values (SPEC_PIVCO.md 5, 6).
     pub(super) fn decode(&self, src: &[u8], n: usize) -> Result<Vec<u8>, String> {
         if !(1..=65535).contains(&n) {

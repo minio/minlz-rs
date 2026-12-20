@@ -22,9 +22,13 @@ use crate::stream::format::{
     CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
     CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_PADDING,
     CHUNK_TYPE_UNCOMPRESSED_DATA, DEFAULT_BLOCK_SIZE, MAGIC_BODY, MAGIC_BODY_LEN, MAX_BLOCK_SIZE,
-    STREAM_FLAG_SIMD, get_uvarint, make_stream_header, put_uvarint, read_chunk_len,
+    MAX_STREAM_ID_LEN, STREAM_FLAG_SIMD, get_uvarint, make_stream_header, put_uvarint,
+    read_chunk_len,
 };
-use crate::stream::{Error, MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, WriterBuilder};
+use crate::stream::{
+    Error, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, MtWriterBuilder, ReadSeeker,
+    Reader, ReaderBuilder, WriterBuilder,
+};
 
 // -------------------- builders --------------------
 
@@ -437,6 +441,83 @@ fn user_chunk_callback_error_aborts_decode() {
     let mut buf = Vec::new();
     let err = { reader }.read_to_end(&mut buf).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
+/// Readers stop at a non-skippable user chunk outside a stream, also with a callback, while they
+/// read a skippable chunk there, and a non-skippable user chunk with a callback in a stream.
+/// `index_stream` has no callbacks, so it stops at a non-skippable user chunk anywhere (Go
+/// `TestNonSkippableUserChunk`).
+#[test]
+#[cfg_attr(miri, ignore = "16 MiB index_stream buffers are slow under miri")]
+fn non_skippable_user_chunk() {
+    use io::ErrorKind::{InvalidData, Unsupported};
+    let (skippable, non_skippable) = (MIN_USER_SKIPPABLE_CHUNK, MIN_USER_NON_SKIPPABLE_CHUNK);
+    let data = seek_test_data(64 << 10, 1);
+    let a = write_stream(&data, WriterBuilder::new());
+    let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+    w.write_all(&data).unwrap();
+    w.add_user_chunk(non_skippable, b"chunk").unwrap();
+    let in_stream = w.finish().unwrap();
+    let chunk = |id: u8| [id, 1, 0, 0, 0];
+    let reader = |s: &[u8]| {
+        ReaderBuilder::new()
+            .user_chunk_callback(skippable, |_, _| Ok(()))
+            .user_chunk_callback(non_skippable, |_, _| Ok(()))
+            .build(Cursor::new(s.to_vec()))
+            .unwrap()
+    };
+    let want = data.repeat(2);
+    // Whether readers with callbacks read the stream, and the error of index_stream.
+    for (name, s, read, index) in [
+        (
+            "non-skippable in a stream",
+            [&in_stream[..], &a].concat(),
+            true,
+            Some(Unsupported),
+        ),
+        (
+            "skippable after EOF",
+            [&a[..], &chunk(skippable), &a].concat(),
+            true,
+            None,
+        ),
+        (
+            "non-skippable after EOF",
+            [&a[..], &chunk(non_skippable), &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+        (
+            "non-skippable first",
+            [&chunk(non_skippable)[..], &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+    ] {
+        let e = crate::index::index_stream(&s[..]).err();
+        assert_eq!(e.map(|e| e.kind()), index, "{name}: index_stream");
+        let mut got = Vec::new();
+        let read_all = reader(&s[..]).read_to_end(&mut got).map(|_| got);
+        let conc = reader(&s[..])
+            .decode_concurrent(Vec::new(), 2)
+            .map(|c| c.writer);
+        // A skip of all the output leaves nothing to read.
+        let mut r = reader(&s[..]);
+        let skip = r.skip(want.len() as u64).and_then(|()| {
+            let mut rest = want.clone();
+            r.read_to_end(&mut rest).map(|_| rest)
+        });
+        for (api, res) in [
+            ("Read", read_all),
+            ("decode_concurrent", conc),
+            ("skip", skip),
+        ] {
+            match res {
+                Ok(got) => assert!(read && got == want, "{name}, {api}: {} bytes", got.len()),
+                Err(e) => assert!(!read && is_corrupt(&e), "{name}, {api}: {e}"),
+            }
+        }
+    }
 }
 
 // -------------------- options --------------------
@@ -888,7 +969,7 @@ fn find_chunk(b: &[u8], nth: usize, pick: impl Fn(u8) -> bool) -> usize {
 /// Ports `TestReaderEmptyStream` (`minlz_test.go`): an EOF chunk directly
 /// after an EOF chunk is an empty stream, so if it has a size, the size must
 /// be 0 (SPEC.md 4.6), also after a `ReadSeeker` jump. The writer writes only
-/// an EOF chunk (and the index) for empty input.
+/// an EOF chunk for empty input, without an index, as Go (`TestIndexEmptyStream`).
 #[test]
 #[cfg_attr(miri, ignore = "200 KB streams too slow for miri")]
 fn reader_empty_stream() {
@@ -898,10 +979,7 @@ fn reader_empty_stream() {
         WriterBuilder::new().block_size(64 << 10).append_index(),
     );
     let empty = write_stream(b"", WriterBuilder::new().append_index());
-    assert!(
-        empty.starts_with(&[CHUNK_TYPE_EOF, 1, 0, 0, 0]),
-        "empty: {empty:x?}"
-    );
+    assert_eq!(empty, [CHUNK_TYPE_EOF, 1, 0, 0, 0], "empty");
     let mt = MtWriterBuilder::new()
         .concurrency(2)
         .append_index()
@@ -910,9 +988,28 @@ fn reader_empty_stream() {
         .finish()
         .unwrap();
     assert!(mt == empty, "MtWriter: {mt:x?}");
-    let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&empty))).unwrap();
-    assert_eq!(rs.seek(SeekFrom::End(0)).unwrap(), 0, "ReadSeeker: Seek");
-    assert_eq!(rs.read_at(&mut [0; 8], 0).unwrap(), 0, "ReadSeeker: ReadAt");
+    // Encoders always emit the EOF chunk (SPEC.md 4.6), also with nothing written or flushed.
+    for flush in [false, true] {
+        let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+        let mut m = MtWriterBuilder::new()
+            .concurrency(2)
+            .build(Vec::new())
+            .unwrap();
+        if flush {
+            w.flush().unwrap();
+            m.flush().unwrap();
+        }
+        assert_eq!(w.finish().unwrap(), empty, "Writer, flush {flush}");
+        assert_eq!(m.finish().unwrap(), empty, "MtWriter, flush {flush}");
+    }
+    let (_, idx) = WriterBuilder::new()
+        .padding(64)
+        .build(Vec::new())
+        .unwrap()
+        .close_index()
+        .unwrap();
+    assert!(idx.is_empty(), "close_index of an empty stream: {idx:x?}");
+    assert!(ReadSeeker::new(Reader::new(Cursor::new(&empty))).is_err());
     let cases = [
         ("a+empty", [&a[..], &empty].concat(), Some(data.clone())),
         ("empty+a", [&empty[..], &a].concat(), Some(data.clone())),
@@ -944,10 +1041,15 @@ fn reader_empty_stream() {
             .map(|c| c.writer);
         // Skipping past the end reads every EOF chunk.
         let skip = Reader::new(Cursor::new(&stream)).skip(u64::MAX);
-        // index_stream doesn't check EOF sizes. The seek jumps into the first
-        // stream, past its identifier.
-        let idx = crate::index::index_stream(Cursor::new(&stream))
-            .unwrap_or_else(|e| panic!("{name}/IndexStream: {e}"));
+        // index_stream checks EOF sizes too, so for a corrupt stream the seek takes the index of
+        // `a`. It jumps into the first stream, past its identifier.
+        let idx = match (crate::index::index_stream(Cursor::new(&stream)), &want) {
+            (Ok(idx), Some(_)) => idx,
+            (Err(e), None) if e.kind() == io::ErrorKind::InvalidData => {
+                crate::index::index_stream(Cursor::new(&a)).unwrap()
+            }
+            (res, _) => panic!("{name}/IndexStream: {:?}", res.map(drop)),
+        };
         let off = want.as_ref().map_or(data.len(), Vec::len) / 2;
         let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&stream)), &idx).unwrap();
         rs.seek(SeekFrom::Start(off as u64)).unwrap();
@@ -1389,12 +1491,12 @@ fn reader_simd_chunks() {
         *id.last_mut().unwrap() |= 1 << 7;
         id
     };
-    // long_id is id with bit 7 set and one more byte.
-    let long_id = |id: &[u8]| {
+    // long_id is id with the bytes ext after its stream info byte.
+    let long_id = |id: &[u8], ext: &[u8]| {
         [
-            &b"\xff\x07\x00\x00"[..],
-            MAGIC_BODY,
-            &[id[id.len() - 1] | 1 << 7, 1],
+            &[0xff, (MAGIC_BODY_LEN + ext.len()) as u8, 0, 0][..],
+            &id[4..],
+            ext,
         ]
         .concat()
     };
@@ -1494,31 +1596,83 @@ fn reader_simd_chunks() {
             false,
             Some(Error::Corrupt),
         ),
-        // Bit 7 and longer identifiers are reserved for a later version, so they are
-        // unsupported, not corrupt.
+        // Flags of extension bytes that this version doesn't know are unsupported, not corrupt
+        // (SPEC.md 4.1.2).
+        (
+            "unknown-flag",
+            cat(&[&long_id(&bit7(&no_flag), &[2]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "unknown-flag-simd",
+            cat(&[&long_id(&bit7(&hdr), &[1 << 6]), &simd_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "unknown-flag-concatenated",
+            cat(&[
+                &hdr,
+                &simd_chunk,
+                &eof,
+                &long_id(&bit7(&no_flag), &[2]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "second-extension",
+            cat(&[&long_id(&bit7(&no_flag), &[1 << 7, 1]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        (
+            "too-long-identifier",
+            cat(&[
+                &long_id(&no_flag, &[0; MAX_STREAM_ID_LEN - MAGIC_BODY_LEN + 1]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Unsupported),
+        ),
+        // Extension bytes must match bit 7 and the length, and the last one must set a flag.
         (
             "bit-7",
             cat(&[&bit7(&no_flag), &min_lz_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "bit-7-simd",
             cat(&[&bit7(&hdr), &simd_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
+        ),
+        (
+            "extension-missing",
+            cat(&[
+                &long_id(&bit7(&no_flag), &[1 << 7 | 1]),
+                &min_lz_chunk,
+                &eof,
+            ]),
+            false,
+            Some(Error::Corrupt),
+        ),
+        (
+            "extension-without-flag",
+            cat(&[&long_id(&bit7(&no_flag), &[0]), &min_lz_chunk, &eof]),
+            false,
+            Some(Error::Corrupt),
         ),
         (
             "long-identifier",
-            cat(&[&long_id(&no_flag), &min_lz_chunk, &eof]),
+            cat(&[&long_id(&no_flag, &[0]), &min_lz_chunk, &eof]),
             false,
-            Some(Error::Unsupported),
-        ),
-        (
-            "long-identifier-simd",
-            cat(&[&long_id(&hdr), &simd_chunk, &eof]),
-            false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "long-identifier-concatenated",
@@ -1526,12 +1680,12 @@ fn reader_simd_chunks() {
                 &hdr,
                 &simd_chunk,
                 &eof,
-                &long_id(&no_flag),
-                &min_lz_chunk,
+                &long_id(&bit7(&hdr), &[1, 0]),
+                &simd_chunk,
                 &eof,
             ]),
             false,
-            Some(Error::Unsupported),
+            Some(Error::Corrupt),
         ),
         (
             "short-identifier",
@@ -1578,12 +1732,9 @@ fn reader_simd_chunks() {
     ];
     for (name, stream, ok, want) in &tests {
         for (r, hash, read) in readers {
-            // index_stream doesn't check the identifier's block size or reserved bit, and
-            // returns index errors.
+            // index_stream returns index errors.
             let index = r == "IndexStream";
-            if *name == "bad-hash" && !hash
-                || index && (*name == "too-large" || name.starts_with("bit-7"))
-            {
+            if *name == "bad-hash" && !hash {
                 continue;
             }
             let res = read(stream, &data);
@@ -1598,10 +1749,13 @@ fn reader_simd_chunks() {
             }
         }
     }
-    // index_stream reports a longer identifier as unsupported and a shorter one as invalid, as
-    // Go's ErrUnsupported and ErrCorrupt.
+    // index_stream reports identifiers of a later version as unsupported and broken ones as
+    // invalid, as Go's ErrUnsupported and ErrCorrupt.
     for (name, kind) in [
-        ("long-identifier", io::ErrorKind::Unsupported),
+        ("unknown-flag", io::ErrorKind::Unsupported),
+        ("too-long-identifier", io::ErrorKind::Unsupported),
+        ("bit-7", io::ErrorKind::InvalidData),
+        ("long-identifier", io::ErrorKind::InvalidData),
         ("short-identifier", io::ErrorKind::InvalidData),
     ] {
         let stream = &tests.iter().find(|t| t.0 == name).unwrap().1;
@@ -2053,7 +2207,11 @@ fn read_seeker_jump_ends_at_next_identifier() {
     // The second stream's EOF size includes the first stream, which after a jump into the first
     // only the second identifier rules out.
     let bad = [&stream[..ea], &stream[ea_end..eb], &eof_chunk(want.len())].concat();
-    let idx = crate::index::index_stream(&bad[..]).unwrap();
+    // index_stream rejects a stream without its EOF chunk, so the jump uses the index of the
+    // first stream, which ends there.
+    let e = crate::index::index_stream(&bad[..]).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "IndexStream: {e}");
+    let idx = crate::index::index_stream(&bad[..ea]).unwrap();
     let e = decode_to_end(Reader::new(&bad[..])).unwrap_err();
     assert!(is_corrupt(&e), "Reader: {e}");
     let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&bad)), &idx).unwrap();
@@ -2408,5 +2566,37 @@ fn decode_concurrent_callback_panic_returns() {
         panicked,
         Ok(true),
         "decode_concurrent must unwind, not hang"
+    );
+}
+
+/// The decode buffer zero-fills only where it grows: an output overwrites the bytes of earlier
+/// ones, also after a smaller classic block, a dropped output, a reset, and with a content.
+#[test]
+fn dec_buf_overwrites() {
+    use super::{DecBuf, decode_minlz_block};
+    let src = b"bytes of an earlier block, which a later one overwrites; ".repeat(20);
+    let half = &src[..src.len() / 2];
+    let mut body = Vec::new();
+    let n = block::encode_chunk_body(&mut body, 0, half, block::Level::Balanced).unwrap();
+    let check = |b: &mut DecBuf, what: &str| {
+        b.room(src.len(), None, 1 << 20);
+        assert!(b.out_mut(src.len()) == src, "{what}: zero-filled");
+    };
+    let mut b = DecBuf::default();
+    b.room(src.len(), None, 1 << 20);
+    b.out_mut(src.len()).copy_from_slice(&src);
+    b.room(half.len(), None, 1 << 20);
+    decode_minlz_block(&mut b, &body[..n], half.len(), 0, 0, None).unwrap();
+    assert!(*b == *half);
+    check(&mut b, "classic");
+    b.clear();
+    check(&mut b, "clear");
+    b.reset();
+    check(&mut b, "reset");
+    let d = crate::Dict::from_content(&src[..100], None).unwrap();
+    b.room(src.len() - 100, Some(&d), 1 << 20);
+    assert!(
+        b.with_content_mut(src.len() - 100) == src,
+        "content: zero-filled"
     );
 }

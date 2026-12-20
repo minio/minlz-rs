@@ -17,13 +17,15 @@
 //! Port of `encode_l3.go:encodeBlockBest`.  Multi-candidate search with
 //! encoded-size scoring.  Two hash tables (20-bit long, 18-bit short),
 //! each slot storing two candidates (current + previous) packed into a
-//! `u64`.  Dictionary support is intentionally omitted per the project
-//! rules — there is no `dict` parameter and no dictionary lookup paths.
+//! `u64`. Blocks after the content of a dictionary start with tables that hold it, and with a
+//! phrase book are of type 5: they also take its entries at s, s+1 and s+2.
 
+use super::Sink;
 use super::emit::{
     emit_copy, emit_copy_lits2, emit_copy_lits3, emit_copy_size, emit_literal, emit_literal_size_n,
     emit_repeat, emit_repeat_size, encode_copy2,
 };
+use super::encode_phrase::{emit_entry, emit_repeat_t5, entry_cost};
 use super::format::{
     COPY2_LIT_MAX_LEN, MAX_COPY1_OFFSET, MAX_COPY2_LITS, MAX_COPY2_OFFSET, MAX_COPY3_LITS,
     MAX_COPY3_OFFSET, MIN_NON_LITERAL_BLOCK_SIZE,
@@ -31,6 +33,9 @@ use super::format::{
 use super::hash::{hash4, hash8};
 use super::load_store::{load32, load64};
 use super::table_pool::{self, U64_18, U64_20};
+use crate::dict::PhraseChains;
+use crate::dict::encode::{BEST, Setup, Work, setup_for};
+use crate::{Dict, Level};
 
 const INPUT_MARGIN_L3: usize = 8 + 2;
 const L_TABLE_BITS: u32 = 20;
@@ -39,7 +44,7 @@ const S_TABLE_BITS: u32 = 18;
 const S_TABLE_SIZE: usize = 1 << S_TABLE_BITS;
 const MAX_SKIP: usize = 64;
 /// The largest block whose table slots put_tables clears one by one, Go's `bestRehashMax`.
-pub(super) const REHASH_MAX: usize = 512 << 10;
+pub(crate) const REHASH_MAX: usize = 512 << 10;
 
 /// Returns clean hash tables for the Smallest encoders, Go's `getBestTables`.
 pub(super) fn get_tables() -> (Box<[u64; L_TABLE_SIZE]>, Box<[u64; S_TABLE_SIZE]>) {
@@ -97,6 +102,8 @@ struct Match {
     score: i64,
     rep: bool,
     nextrep: bool,
+    /// The number + 1 of an entry of the phrase book, which is the match, or 0.
+    ent: u32,
 }
 
 /// Entry point.
@@ -106,24 +113,85 @@ pub(super) fn encode_block(dst: &mut [u8], src: &[u8]) -> usize {
     }
     // The SIMD Smallest parser shares the tables (Go's encBestLPool and encBestSPool).
     let (mut l_table, mut s_table) = get_tables();
-    let n = inner(dst, src, &mut l_table, &mut s_table);
+    let (n, _) = inner::<false, ()>(dst, src, &mut l_table, &mut s_table, 0, 1, None);
     put_tables(l_table, s_table, src);
     n
 }
 
-fn inner(
+/// Encodes the block after the content in buf, as a block of type 5 if d has a phrase book, and
+/// reports whether it has entries, which S gets with the copies. Go's `(d *Dict)
+/// encodeBlockBest` and `bestRun`.
+pub(super) fn encode_dict<S: Sink>(dst: &mut [u8], buf: &[u8], d: &Dict) -> (usize, bool) {
+    let (s0, r0) = (d.content_size(), d.repeat());
+    if buf.len() - s0 < MIN_NON_LITERAL_BLOCK_SIZE {
+        return (0, false);
+    }
+    let ph = d.phrases().map(|p| p.chains());
+    let setup = setup_for(Level::Smallest, buf.len() - s0);
+    let mut ents = false;
+    let n = best_run(d, setup, buf, |l, s| {
+        let r = match ph {
+            Some(_) => inner::<true, S>(dst, buf, l, s, s0, r0, ph),
+            None => inner::<false, S>(dst, buf, l, s, s0, r0, None),
+        };
+        ents = r.1;
+        r.0
+    });
+    (n, ents)
+}
+
+/// Calls enc with tables of the Smallest encoders that hold the content of d before its block in
+/// buf, as setup says, and returns its result. Go's `bestRun`.
+pub(crate) fn best_run(
+    d: &Dict,
+    setup: Setup,
+    buf: &[u8],
+    enc: impl FnOnce(&mut [u64; L_TABLE_SIZE], &mut [u64; S_TABLE_SIZE]) -> usize,
+) -> usize {
+    let s0 = d.content_size();
+    if setup == Setup::F {
+        return d.dict_run(BEST, setup, buf, s0, |w| {
+            let (l, s) = w.u64x2();
+            enc(l, s)
+        });
+    }
+    // The clean tables of the level hold 10 MiB, which put_tables cleans after the block, content
+    // included.
+    let (l, s) = get_tables();
+    let mut w = Work::of_u64(l, s);
+    d.dict_prepare(BEST, setup, &mut w, true, buf, s0);
+    let (l, s) = w.u64x2();
+    let n = enc(l, s);
+    let (l, s) = w.into_u64();
+    put_tables(l, s, buf);
+    n
+}
+
+/// Encodes `src[s0..]` after the content of a dictionary, `src[..s0]`, starting with repeat offset
+/// r0. The tables hold positions of the content, or are clean for s0 = 0. With T5 and the index ph
+/// of a phrase book, it encodes a block of type 5, and reports whether it has entries. S gets the
+/// entries and the copies.
+// Not inlined into the callers that own pooled tables or a dictionary's, whose drops the panic
+// paths need (see encode_l2). T5 keeps the encoder without entries as it was.
+#[inline(never)]
+fn inner<const T5: bool, S: Sink>(
     dst: &mut [u8],
     src: &[u8],
     l_table: &mut [u64; L_TABLE_SIZE],
     s_table: &mut [u64; S_TABLE_SIZE],
-) -> usize {
+    s0: usize,
+    r0: usize,
+    ph: Option<PhraseChains<'_>>,
+) -> (usize, bool) {
+    let ph = if T5 { ph } else { None };
+    let mut ents = false;
     let s_limit = src.len() - INPUT_MARGIN_L3;
-    let dst_limit = src.len() - 5;
+    let dst_limit = src.len() - s0 - 5;
 
-    let mut next_emit: usize = 0;
-    let mut s: usize = 1;
-    let mut repeat: usize = 1;
-    // SAFETY: src.len() ≥ MIN_NON_LITERAL_BLOCK_SIZE = 16.
+    let mut next_emit: usize = s0;
+    let mut s: usize = s0.max(1);
+    let mut repeat: usize = r0;
+    // SAFETY: the block after s0 has at least MIN_NON_LITERAL_BLOCK_SIZE = 16 bytes.
     let mut cv = unsafe { load64(src, s) };
     let mut d: usize = 0;
 
@@ -202,7 +270,7 @@ fn inner(
             if repeat > 0 && s >= repeat {
                 best = best_of(
                     best,
-                    match_at_repeat(src, s - repeat, s, cv as u32, &best, next_emit, s_limit),
+                    match_at_repeat(src, s - repeat, s, cv as u32, &best, next_emit, s_limit, T5),
                 );
                 if s + 1 >= repeat && s < s_limit {
                     best = best_of(
@@ -215,12 +283,24 @@ fn inner(
                             &best,
                             next_emit,
                             s_limit,
+                            T5,
                         ),
                     );
                 }
             }
+            if let Some(ph) = ph {
+                if s == 1 && s0 == 0 {
+                    // Copies start at 1, but an entry can start a block without content.
+                    ent_at(src, ph, 0, next_emit, &mut best);
+                }
+                ent_at(src, ph, s, next_emit, &mut best);
+            }
 
             if best.length > 0 {
+                if let Some(ph) = ph {
+                    ent_at(src, ph, s + 1, next_emit, &mut best);
+                    ent_at(src, ph, s + 2, next_emit, &mut best);
+                }
                 // Look at s+1, s+2 candidates.
                 let s_fwd1 = s + 1;
                 if s_fwd1 + 8 <= src.len() {
@@ -296,6 +376,7 @@ fn inner(
                                     &best,
                                     next_emit,
                                     s_limit,
+                                    T5,
                                 ),
                             );
                         }
@@ -452,9 +533,10 @@ fn inner(
 
         let start_idx = s + 1;
         s = best.s;
+        let ent = if T5 { best.ent as usize } else { 0 };
 
         if d + (s - next_emit) > dst_limit {
-            return 0;
+            return (0, false);
         }
         let base = s;
         let offset = s - best.offset;
@@ -462,6 +544,7 @@ fn inner(
 
         // Bail if match doesn't justify its encoding cost.
         if !best.rep
+            && ent == 0
             && best.length <= 4
             && (offset > 65535
                 || (offset > MAX_COPY1_OFFSET
@@ -479,13 +562,24 @@ fn inner(
 
         // A length one past an encoding border costs a byte, so those matches
         // are shortened by one and the last byte is searched again.
-        if best.rep {
+        if ent > 0 {
+            d += emit_entry(&mut dst[d..], &src[next_emit..base], ent - 1);
+            ents = true;
+            if S::ON {
+                S::entry(ent - 1);
+            }
+        } else if best.rep {
             d += emit_literal(&mut dst[d..], &src[next_emit..base]);
-            if best.length == 30 {
+            // One past the repeats of 1 byte costs a byte more: 30 bytes, or 26 in type 5.
+            if best.length == if T5 { 26 } else { 30 } {
                 best.length -= 1;
                 s_after -= 1;
             }
-            d += emit_repeat(&mut dst[d..], best.length);
+            d += if T5 {
+                emit_repeat_t5(&mut dst[d..], best.length)
+            } else {
+                emit_repeat(&mut dst[d..], best.length)
+            };
         } else {
             let lits = &src[next_emit..base];
             if !lits.is_empty() {
@@ -553,7 +647,13 @@ fn inner(
                 d += emit_copy(&mut dst[d..], offset, best.length);
             }
         }
-        repeat = offset;
+        // Entries don't change the repeat offset.
+        if ent == 0 {
+            if S::ON {
+                S::copy(base - s0, s_after - base, offset, best.rep);
+            }
+            repeat = offset;
+        }
 
         s = s_after;
         next_emit = s;
@@ -561,7 +661,7 @@ fn inner(
             break 'outer;
         }
         if d > dst_limit {
-            return 0;
+            return (0, false);
         }
 
         // Fill tables for the bytes consumed by the match.
@@ -583,21 +683,57 @@ fn inner(
     if next_emit < src.len() {
         let lit_len = src.len() - next_emit;
         if d + lit_len + emit_literal_size_n(lit_len) > dst_limit {
-            return 0;
+            return (0, false);
         }
         d += emit_literal(&mut dst[d..], &src[next_emit..]);
     }
-    d
+    (d, ents)
 }
 
+/// Makes the entry of the phrase book at p the best match, if it scores better: the longest one of
+/// the lowest number in its chain, or a shorter one that costs less. An entry starts at p and
+/// doesn't extend back. Go's `entAt`.
 #[inline]
-fn score(m: &Match, next_emit: usize) -> i64 {
+fn ent_at(src: &[u8], ph: PhraseChains<'_>, p: usize, next_emit: usize, best: &mut Match) {
+    // SAFETY: p ≤ s + 2 < s_limit + 2, so p + 8 ≤ src.len().
+    let cv = unsafe { load64(src, p) };
+    let ll = p - next_emit;
+    let least = (p + entry_cost(ll, 0)) as i64;
+    for e in ph.chain(cv) {
+        let (idx, n) = (e.idx as usize, e.n as i64);
+        // The chain goes on with entries of n bytes or fewer.
+        if best.length != 0 && n - least <= best.score {
+            return;
+        }
+        if !ph.is_at(e, src, p, cv) {
+            continue;
+        }
+        let score = n - p as i64 - entry_cost(ll, idx) as i64;
+        if score > -(p as i64) && (best.length == 0 || score > best.score) {
+            *best = Match {
+                offset: p,
+                s: p,
+                length: n as usize,
+                score,
+                rep: false,
+                nextrep: false,
+                ent: idx as u32 + 1,
+            };
+        }
+    }
+}
+
+/// Scores m, a repeat in a block of type 5 if t5, which has no repeats of 26-29 bytes: they take
+/// two.
+#[inline]
+fn score(m: &Match, next_emit: usize, t5: bool) -> i64 {
     let ll = (m.s - next_emit) as i64;
     let mut score =
         (m.length as i64) - (emit_literal_size_n(m.s - next_emit) as i64) - (m.s as i64);
     let offset = (m.s as i64) - (m.offset as i64);
     if m.rep {
-        return score - (emit_repeat_size(m.length) as i64);
+        let split = t5 && m.length.wrapping_sub(26) < 4;
+        return score - (emit_repeat_size(m.length) as i64) - i64::from(split);
     }
     if ll > 0 && offset > 1024 {
         // Fused-copy bonus: 1-4 lits free for Copy2, 0-3 free for Copy3.
@@ -683,7 +819,7 @@ fn match_at(
     }
     m.length -= offset;
 
-    m.score = score(&m, next_emit);
+    m.score = score(&m, next_emit, false);
     if m.score <= -(m.s as i64) {
         m.length = 0;
     }
@@ -699,6 +835,7 @@ fn match_at(
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn match_at_repeat(
     src: &[u8],
@@ -708,6 +845,7 @@ fn match_at_repeat(
     best: &Match,
     next_emit: usize,
     s_limit: usize,
+    t5: bool,
 ) -> Match {
     if best.rep || s <= offset || offset + 4 > src.len() {
         return Match {
@@ -768,7 +906,7 @@ fn match_at_repeat(
             m.nextrep = unsafe { load32(src, a) == load32(src, b) };
         }
     }
-    m.score = score(&m, next_emit);
+    m.score = score(&m, next_emit, t5);
     m
 }
 
@@ -814,6 +952,7 @@ mod tests {
             &Match::default(),
             0,
             src.len() - INPUT_MARGIN_L3,
+            false,
         );
         assert_eq!(m.length, 0);
     }

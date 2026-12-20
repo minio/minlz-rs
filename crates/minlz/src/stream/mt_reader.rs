@@ -28,20 +28,22 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use crate::block;
+use crate::dict::Dict;
 
 use super::crc::masked_crc32c;
 use super::error::Error;
 use super::format::{
-    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_MINLZ_COMPRESSED_DATA,
-    CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC, CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_STREAM_IDENTIFIER,
+    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_EOF,
+    CHUNK_TYPE_MINLZ_COMPRESSED_DATA, CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC,
+    CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_REMOTE_BLOCK_REF, CHUNK_TYPE_STREAM_IDENTIFIER,
     CHUNK_TYPE_UNCOMPRESSED_DATA, MAX_BLOCK_SIZE, MAX_NON_SKIPPABLE_CHUNK,
     MAX_USER_NON_SKIPPABLE_CHUNK, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK,
-    get_uvarint, read_chunk_len, read_u32_le,
+    non_skippable, read_chunk_len, read_u32_le,
 };
 use super::mt_pool::BufferPool;
 use super::reader::{
-    Reader, decode_simd_chunk, min_lz_chunk_len, read_eof_size, read_stream_identifier,
-    read_uncompressed, simd_chunk_header,
+    DecBuf, Reader, app_err, block_dict, decode_minlz_block, decode_simd_chunk, minlz_chunk_header,
+    read_eof_size, read_uncompressed, simd_chunk_block,
 };
 
 /// Worker job: decode one compressed chunk body, or the payload of a SIMD chunk.
@@ -51,17 +53,20 @@ struct DecodeJob {
     checksum: u32,
     ignore_crc: bool,
     max_block: usize,
+    /// The dictionary of the block's stream, whose content the decode buffer keeps in front of
+    /// the block, and which blocks of types 2-5 use.
+    dict: Option<Dict>,
     result_tx: SyncSender<DecodeOutput>,
     /// Pool to return the (input) compressed buffer to after decode.
     compressed_pool: Arc<BufferPool>,
     /// Pool to acquire the decoded output buffer from.
-    decoded_pool: Arc<BufferPool>,
+    decoded_pool: Arc<BufferPool<DecBuf>>,
 }
 
-/// Worker output sent to the writer thread: (decoded body, ok flag).
-/// The writer thread releases `body` back to its pool after writing.
+/// Worker output sent to the writer thread: the decoded block, or the error.
+/// The writer thread releases the buffer back to its pool after writing.
 struct DecodeOutput {
-    result: io::Result<Vec<u8>>,
+    result: io::Result<DecBuf>,
 }
 
 /// Result of [`super::Reader::decode_concurrent`]: the recovered sink plus the
@@ -94,7 +99,7 @@ pub(super) fn decode_concurrent_into<R: Read, W: Write + Send>(
     let err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let pool_slots = threads + 1;
     let compressed_pool = Arc::new(BufferPool::new(pool_slots, reader.max_block / 8));
-    let decoded_pool = Arc::new(BufferPool::new(pool_slots, reader.max_block));
+    let decoded_pool = Arc::new(BufferPool::<DecBuf>::new(pool_slots, reader.max_block));
 
     // Scoped, so the sink may borrow from the caller; every thread is joined before returning.
     let dispatch_res = std::thread::scope(|scope| {
@@ -147,11 +152,13 @@ fn dispatch_loop<R: Read>(
     order_tx: &SyncSender<Receiver<DecodeOutput>>,
     err: &Arc<Mutex<Option<io::Error>>>,
     compressed_pool: &Arc<BufferPool>,
-    decoded_pool: &Arc<BufferPool>,
+    decoded_pool: &Arc<BufferPool<DecBuf>>,
 ) -> io::Result<()> {
-    // Go's streamSize: blocks a skip passed over count toward the EOF size.  Only an index jump
-    // makes it a range, and a ReadSeeker never decodes concurrently.
+    // Go's streamSize: blocks a skip passed over count toward the EOF size.  After a start at an
+    // index entry that skipped the identifier, the stream started up to `slack` bytes before
+    // that, until the next identifier or EOF chunk.
     let mut uncomp_emitted = *reader.stream_size().start();
+    let mut slack = reader.stream_start.end() - reader.stream_start.start();
     let mut next_worker: usize = 0;
     loop {
         // Lock poison only panics if a worker thread already panicked while
@@ -171,10 +178,11 @@ fn dispatch_loop<R: Read>(
         if !reader.header_read {
             if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                 reader.header_read = true;
-            } else if chunk_type <= MAX_NON_SKIPPABLE_CHUNK && chunk_type != CHUNK_TYPE_EOF {
+            } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
                 return Err(io::Error::from(Error::Corrupt));
             }
         }
+        reader.dict_chunk(chunk_type)?;
 
         match chunk_type {
             CHUNK_TYPE_MINLZ_COMPRESSED_DATA
@@ -202,8 +210,16 @@ fn dispatch_loop<R: Read>(
                 buf.copy_within(CHECKSUM_SIZE.., 0);
                 buf.truncate(chunk_len - CHECKSUM_SIZE);
                 let body = buf;
-                let (dlen, _) = min_lz_chunk_len(&body)?;
+                let (dlen, hdr, typ) = minlz_chunk_header(&body)?;
+                if dlen > reader.max_block {
+                    return Err(io::Error::from(Error::TooLarge));
+                }
+                block_dict(reader.dict.as_ref(), typ, dlen, reader.max_block)?;
+                if dlen == 0 || dlen < body.len() - hdr {
+                    return Err(io::Error::from(Error::Corrupt));
+                }
                 uncomp_emitted += dlen as u64;
+                reader.block_start += dlen as u64;
                 submit_compressed(
                     submit_txs,
                     &mut next_worker,
@@ -211,8 +227,7 @@ fn dispatch_loop<R: Read>(
                     chunk_type,
                     body,
                     checksum,
-                    reader.ignore_crc,
-                    reader.max_block,
+                    reader,
                     compressed_pool,
                     decoded_pool,
                 )?;
@@ -224,8 +239,10 @@ fn dispatch_loop<R: Read>(
                 let mut buf = compressed_pool.acquire();
                 buf.resize(chunk_len, 0);
                 read_exact_or_corrupt(&mut reader.r, &mut buf)?;
-                let (dlen, _) = simd_chunk_header(&buf, reader.max_block)?;
+                let (dlen, typ, _) = simd_chunk_block(&buf, reader.max_block)?;
+                block_dict(reader.dict.as_ref(), typ, dlen, reader.max_block)?;
                 uncomp_emitted += dlen as u64;
+                reader.block_start += dlen as u64;
                 // The worker reads the hash from the payload.
                 submit_compressed(
                     submit_txs,
@@ -234,8 +251,7 @@ fn dispatch_loop<R: Read>(
                     chunk_type,
                     buf,
                     0,
-                    reader.ignore_crc,
-                    reader.max_block,
+                    reader,
                     compressed_pool,
                     decoded_pool,
                 )?;
@@ -252,9 +268,11 @@ fn dispatch_loop<R: Read>(
                 read_exact_or_corrupt(&mut reader.r, &mut cbuf)?;
                 let checksum = read_u32_le(&cbuf);
                 let mut body = decoded_pool.reuse();
-                body.resize(n, 0);
-                read_uncompressed(&mut reader.r, &mut body, checksum, reader.ignore_crc)?;
+                body.room(n, reader.dict.as_ref(), reader.max_block);
+                let dst = body.out_mut(n);
+                read_uncompressed(&mut reader.r, dst, checksum, reader.ignore_crc)?;
                 uncomp_emitted += n as u64;
+                reader.block_start += n as u64;
                 let (tx, rx) = mpsc::sync_channel::<DecodeOutput>(1);
                 if order_tx.send(rx).is_err() {
                     decoded_pool.release(body);
@@ -270,20 +288,20 @@ fn dispatch_loop<R: Read>(
                     0
                 };
                 let want = read_eof_size(&mut reader.r, chunk_len, reader.ignore_stream_id)?;
-                if want.is_some_and(|w| w != size) {
+                if want.is_some_and(|w| !(size..=size + slack).contains(&w)) {
                     return Err(io::Error::from(Error::Corrupt));
                 }
                 reader.expect_eof = false;
                 reader.header_read = false;
+                reader.jumped = false;
+                (uncomp_emitted, slack) = (0, 0);
             }
             CHUNK_TYPE_STREAM_IDENTIFIER => {
-                let (simd, max_block) =
-                    read_stream_identifier(&mut reader.r, chunk_len, reader.max_block_user)?;
-                reader.simd = simd;
-                reader.max_block = max_block;
-                uncomp_emitted = 0;
-                reader.expect_eof = true;
+                // After a jump, uncomp_emitted counts the output since it.
+                reader.begin_stream(chunk_len, uncomp_emitted > 0)?;
+                (uncomp_emitted, slack) = (0, 0);
             }
+            CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => reader.read_dict(chunk_type, chunk_len)?,
             t if t <= MAX_NON_SKIPPABLE_CHUNK => {
                 return Err(io::Error::from(Error::Unsupported));
             }
@@ -295,17 +313,16 @@ fn dispatch_loop<R: Read>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn submit_compressed(
+fn submit_compressed<R>(
     submit_txs: &mut [SyncSender<DecodeJob>],
     next_worker: &mut usize,
     order_tx: &SyncSender<Receiver<DecodeOutput>>,
     chunk_type: u8,
     body: Vec<u8>,
     checksum: u32,
-    ignore_crc: bool,
-    max_block: usize,
+    reader: &Reader<R>,
     compressed_pool: &Arc<BufferPool>,
-    decoded_pool: &Arc<BufferPool>,
+    decoded_pool: &Arc<BufferPool<DecBuf>>,
 ) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<DecodeOutput>(1);
     if order_tx.send(rx).is_err() {
@@ -316,8 +333,9 @@ fn submit_compressed(
         chunk_type,
         body,
         checksum,
-        ignore_crc,
-        max_block,
+        ignore_crc: reader.ignore_crc,
+        max_block: reader.max_block,
+        dict: reader.dict.clone(),
         result_tx: tx,
         compressed_pool: compressed_pool.clone(),
         decoded_pool: decoded_pool.clone(),
@@ -352,6 +370,9 @@ fn handle_skippable_dispatch<R: Read>(
     chunk_type: u8,
     chunk_len: usize,
 ) -> io::Result<()> {
+    if chunk_type == CHUNK_TYPE_REMOTE_BLOCK_REF && reader.want_dict {
+        return reader.dict_ref(chunk_len);
+    }
     let id = chunk_type;
     if (MIN_USER_SKIPPABLE_CHUNK..=MAX_USER_NON_SKIPPABLE_CHUNK).contains(&id) {
         let cb_idx = (id - MIN_USER_SKIPPABLE_CHUNK) as usize;
@@ -359,7 +380,7 @@ fn handle_skippable_dispatch<R: Read>(
         if let Some(ref mut cb) = maybe_cb {
             let mut buf = vec![0u8; chunk_len];
             let read_res = read_exact_or_corrupt(&mut reader.r, &mut buf);
-            let invoke_res = read_res.and_then(|()| cb(id, &buf));
+            let invoke_res = read_res.and_then(|()| cb(id, &buf).map_err(app_err));
             reader.callbacks[cb_idx] = maybe_cb;
             invoke_res?;
             return Ok(());
@@ -395,29 +416,32 @@ fn worker_loop(submit_rx: Receiver<DecodeJob>) {
             checksum,
             ignore_crc,
             max_block,
+            dict,
             result_tx,
             compressed_pool,
             decoded_pool,
         } = job;
         let mut decoded = decoded_pool.reuse();
-        let res: io::Result<Vec<u8>> = (|| {
+        let res: io::Result<()> = (|| {
+            let sd = dict.as_ref();
             if chunk_type == CHUNK_TYPE_MINLZ_SIMD {
-                let (n, block) = simd_chunk_header(&body, max_block)?;
+                let (n, typ, block) = simd_chunk_block(&body, max_block)?;
+                let d = block_dict(sd, typ, n, max_block)?;
+                decoded.room(n, sd, max_block);
                 // The decoder writes every byte, so the bytes a reused buffer holds need no zeroing.
-                decoded.resize(n, 0);
-                decode_simd_chunk(&mut decoded, &body, block, ignore_crc)?;
-                return Ok(std::mem::take(&mut decoded));
+                let dst = match d {
+                    Some(_) => decoded.with_content_mut(n),
+                    None => decoded.out_mut(n),
+                };
+                return decode_simd_chunk(dst, &body, block, d, typ, ignore_crc);
             }
-            let (dlen, _) = min_lz_chunk_len(&body)?;
-            if dlen > max_block {
-                return Err(Error::TooLarge.into());
-            }
-            decoded.clear();
-            block::append_decoded_chunk_body(&mut decoded, &body).map_err(Error::Block)?;
+            let (dlen, hdr, typ) = minlz_chunk_header(&body)?;
+            let d = block_dict(sd, typ, dlen, max_block)?;
+            decoded.room(dlen, sd, max_block);
+            decode_minlz_block(&mut decoded, &body, dlen, typ, hdr, d)?;
             if !ignore_crc {
                 let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
-                    let (_, n) = get_uvarint(&body).ok_or(Error::Corrupt)?;
-                    &body[n..]
+                    &body[hdr..]
                 } else {
                     &decoded[..]
                 };
@@ -425,15 +449,17 @@ fn worker_loop(submit_rx: Receiver<DecodeJob>) {
                     return Err(Error::Crc.into());
                 }
             }
-            Ok(std::mem::take(&mut decoded))
+            Ok(())
         })();
         // body is the compressed buffer; return to its pool regardless.
         compressed_pool.release(body);
-        // If we couldn't produce decoded output (or it was moved out
-        // already), return whatever decoded buffer we still have.
-        if !decoded.is_empty() || decoded.capacity() > 0 {
-            decoded_pool.release(decoded);
-        }
+        let res = match res {
+            Ok(()) => Ok(decoded),
+            Err(e) => {
+                decoded_pool.release(decoded);
+                Err(e)
+            }
+        };
         let _ = result_tx.send(DecodeOutput { result: res });
     }
 }
@@ -443,7 +469,7 @@ fn writer_loop<W: Write + Send>(
     order_rx: Receiver<Receiver<DecodeOutput>>,
     finish_tx: SyncSender<io::Result<ConcurrentDecode<W>>>,
     err_slot: Arc<Mutex<Option<io::Error>>>,
-    decoded_pool: Arc<BufferPool>,
+    decoded_pool: Arc<BufferPool<DecBuf>>,
 ) {
     let mut written: u64 = 0;
     let res = (|| -> io::Result<()> {
@@ -485,7 +511,11 @@ fn record(slot: &Arc<Mutex<Option<io::Error>>>, e: io::Error) -> io::Error {
 }
 
 fn clone_io_err(e: &io::Error) -> io::Error {
-    io::Error::new(e.kind(), e.to_string())
+    // A stream error stays one, so callers can still tell which, such as a missing dictionary.
+    match e.get_ref().and_then(|i| i.downcast_ref::<Error>()) {
+        Some(se) => io::Error::new(e.kind(), se.clone()),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
 }
 
 // -------------------- I/O helpers --------------------

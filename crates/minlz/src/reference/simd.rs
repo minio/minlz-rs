@@ -14,41 +14,45 @@
 
 use std::sync::LazyLock;
 
+use super::dict::{DictWalker, RefDict};
 use super::pivco::{PivcoTable, new_pivco_table};
 use super::{MAX_BLOCK_SIZE, MAX_CODE_LEN, MAX_VARINT_LEN64, uvarint};
 
 // Streams of a chunk, in order, then the literals.
-const STREAM_TOKENS: usize = 0;
-const STREAM_LIT_LENS: usize = 1;
-const STREAM_OFFSETS: usize = 2;
-const STREAM_ESCAPES: usize = 3;
-const STREAM_OFFSET_BITS: usize = 4;
-const STREAM_LITERALS: usize = 5;
+pub(super) const STREAM_TOKENS: usize = 0;
+pub(super) const STREAM_LIT_LENS: usize = 1;
+pub(super) const STREAM_OFFSETS: usize = 2;
+pub(super) const STREAM_ESCAPES: usize = 3;
+pub(super) const STREAM_OFFSET_BITS: usize = 4;
+pub(super) const STREAM_LITERALS: usize = 5;
 
 // Entry modes.
-const MODE_STORED: usize = 0;
-const MODE_CURRENT: usize = 1;
-const MODE_CODE_LENGTHS: usize = 2;
-// 3 is class lengths, the default of read_table.
-const MODE_DELTA_LENGTHS: usize = 4;
+pub(super) const MODE_STORED: usize = 0;
+pub(super) const MODE_CURRENT: usize = 1;
+pub(super) const MODE_CODE_LENGTHS: usize = 2;
+pub(super) const MODE_CLASS_LENGTHS: usize = 3;
+pub(super) const MODE_DELTA_LENGTHS: usize = 4;
 
 /// The most chunks of a block.
 const MAX_CHUNKS: usize = 128;
 /// The most literal blocks of a block.
 const MAX_LIT_BLOCKS: usize = 1024;
 
-/// The values of each class, in ascending order.
-struct ClassLayout(Vec<Vec<usize>>);
+/// The highest token of type 4 blocks: match length code 49 (SPEC_DICT.md 2.4).
+pub(super) const MAX_ENTRY_TOKEN: usize = 199;
 
-struct SimdStream {
-    name: &'static str,
-    lo: usize,
-    hi: usize,
-    classes: ClassLayout,
+/// The values of each class, in ascending order.
+pub(super) struct ClassLayout(pub(super) Vec<Vec<usize>>);
+
+pub(super) struct SimdStream {
+    pub(super) name: &'static str,
+    pub(super) lo: usize,
+    pub(super) hi: usize,
+    pub(super) classes: ClassLayout,
 }
 
 // For tokens, the classes are the match length code groups.
-static SIMD_STREAMS: LazyLock<[SimdStream; STREAM_LITERALS + 1]> = LazyLock::new(|| {
+pub(super) static SIMD_STREAMS: LazyLock<[SimdStream; STREAM_LITERALS + 1]> = LazyLock::new(|| {
     let s = |name, lo, hi, classes| SimdStream {
         name,
         lo,
@@ -85,10 +89,21 @@ static SIMD_STREAMS: LazyLock<[SimdStream; STREAM_LITERALS + 1]> = LazyLock::new
     ]
 });
 
-static DELTA_CLASSES: LazyLock<ClassLayout> = LazyLock::new(|| {
+pub(super) static DELTA_CLASSES: LazyLock<ClassLayout> = LazyLock::new(|| {
     classes_of(0, 255, |b| {
         (usize::BITS - b.min(256 - b).leading_zeros()) as usize
     })
+});
+
+/// The match length code groups of type 4 token tables: those of type 1, then 4 groups of entry
+/// codes (SPEC_DICT.md 2.4).
+pub(super) static ENTRY_TOKEN_GROUPS: LazyLock<ClassLayout> = LazyLock::new(|| {
+    last_values(
+        0,
+        &[
+            0, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 31, 32, 33, 37, 41, 45, 49,
+        ],
+    )
 });
 
 /// Returns the classes of the values from `first` on, given the last value of each class.
@@ -156,7 +171,7 @@ fn literal_class(b: usize) -> usize {
 }
 
 /// Returns the code lengths inside a class of `n` values.
-fn in_class_lengths(n: usize) -> Vec<usize> {
+pub(super) fn in_class_lengths(n: usize) -> Vec<usize> {
     let k = n.ilog2() as usize;
     (0..n)
         .map(|i| k + usize::from(i >= (1 << (k + 1)) - n))
@@ -165,7 +180,7 @@ fn in_class_lengths(n: usize) -> Vec<usize> {
 
 impl ClassLayout {
     /// Returns the code length of each value, given the length of each class.
-    fn lengths(&self, cl: &[usize]) -> [usize; 256] {
+    pub(super) fn lengths(&self, cl: &[usize]) -> [usize; 256] {
         let mut lens = [0; 256];
         for (c, vals) in self.0.iter().enumerate() {
             if cl[c] == 0 {
@@ -211,32 +226,60 @@ fn complete(l: &[usize]) -> bool {
         == 1 << 15
 }
 
-/// Reads a table of stream `k` from `tab`, and returns it and its size.
-fn read_table(k: usize, mode: usize, tab: &[u8]) -> Result<(PivcoTable, usize), String> {
+/// Reads a table of stream `k` from `tab`, and returns it and its size. With `entries`, token
+/// tables have the layout of type 4 blocks (SPEC_DICT.md 2.4).
+pub(super) fn read_table(
+    k: usize,
+    mode: usize,
+    tab: &[u8],
+    entries: bool,
+) -> Result<(PivcoTable, usize), String> {
     let s = &SIMD_STREAMS[k];
+    let hi = if k == STREAM_TOKENS && entries {
+        MAX_ENTRY_TOKEN
+    } else {
+        s.hi
+    };
     let named = |e: String| format!("{}: {e}", s.name);
     let (lens, n) = if mode == MODE_CODE_LENGTHS {
-        let (l, n) = nibbles(tab, s.hi + 1).map_err(named)?;
+        let (l, n) = nibbles(tab, hi + 1).map_err(named)?;
         let mut lens = [0; 256];
         lens[..l.len()].copy_from_slice(&l);
         (lens, n)
     } else if k == STREAM_TOKENS {
-        let (l, n) = nibbles(tab, 22).map_err(named)?;
-        if !complete(&l[..14]) || !complete(&l[14..18]) || !complete(&l[18..]) {
+        // The group lengths, then a flag code for match length codes 0-31, one for 32-33, and
+        // with entries one for the entry codes 34-49.
+        let (groups, flag_codes) = if entries {
+            (&*ENTRY_TOKEN_GROUPS, 3)
+        } else {
+            (&s.classes, 2)
+        };
+        let (l, n) = nibbles(tab, groups.0.len() + 4 * flag_codes).map_err(named)?;
+        let (g, f) = l.split_at(groups.0.len());
+        if !complete(g)
+            || !complete(&f[..4])
+            || !complete(&f[4..8])
+            || entries && !complete(&f[8..])
+        {
             return Err(named(
                 "token group lengths or flag codes are not complete codes".into(),
             ));
         }
-        let ml = s.classes.lengths(&l[..14]);
+        // Tokens with an entry code and bit 0 set have no code.
+        if entries && (f[9] != 0 || f[11] != 0) {
+            return Err(named("token flag lengths 27 or 29 are not 0".into()));
+        }
+        let ml = groups.lengths(g);
         let mut lens = [0; 256];
-        for t in 0..136 {
-            let f = if t >> 2 >= 32 {
-                l[18 + (t & 3)]
-            } else {
-                l[14 + (t & 3)]
+        for t in 0..=hi {
+            let c = t >> 2;
+            let fl = match c {
+                34.. => f[8 + (t & 3)],
+                32.. => f[4 + (t & 3)],
+                _ => f[t & 3],
             };
-            if ml[t >> 2] != 0 && f != 0 {
-                lens[t] = ml[t >> 2] + f;
+            if ml[c] != 0 && fl != 0 {
+                lens[t] = ml[c] + fl;
             }
         }
         (lens, n)
@@ -261,9 +304,15 @@ fn read_table(k: usize, mode: usize, tab: &[u8]) -> Result<(PivcoTable, usize), 
                 s.name
             ));
         }
-        if v < s.lo || v > s.hi {
+        if v < s.lo || v > hi {
             return Err(format!(
                 "{}: code for value {v} outside the stream's range",
+                s.name
+            ));
+        }
+        if k == STREAM_TOKENS && entries && v >> 2 >= 34 && v & 1 != 0 {
+            return Err(format!(
+                "{}: code for token {v}, an entry code with bit 0 set",
                 s.name
             ));
         }
@@ -283,7 +332,7 @@ struct EntryReader<'a> {
     data: &'a [u8],
 }
 
-struct SimdDecoder<'w> {
+struct SimdDecoder<'w, 'd> {
     size: usize,
     tables: [Option<PivcoTable>; STREAM_LITERALS + 1],
     lits: Vec<u8>,
@@ -293,7 +342,12 @@ struct SimdDecoder<'w> {
     repeat: usize,
     ops: usize,
     strict: bool,
-    w: &'w mut dyn SimdWalker,
+    w: &'w mut dyn DictWalker,
+    /// With a dictionary, `out` starts with its content of `base` bytes, and `entries` is set in
+    /// type 4 blocks.
+    dict: Option<&'d RefDict>,
+    base: usize,
+    entries: bool,
 }
 
 /// Receives the contents of a SIMD block from [`walk_simd_block`]. The methods do nothing by default.
@@ -310,28 +364,44 @@ pub trait SimdWalker {
     fn op(&mut self, _lits: usize, _ml: usize, _offset: usize, _repeat: bool) {}
 }
 
+/// Reports to a [`SimdWalker`] alone.
+struct SimdOnly<'a>(&'a mut dyn SimdWalker);
+
+impl DictWalker for SimdOnly<'_> {
+    fn simd(&mut self) -> Option<&mut dyn SimdWalker> {
+        Some(&mut *self.0)
+    }
+}
+
 struct NoWalker;
 
-impl SimdWalker for NoWalker {}
+impl DictWalker for NoWalker {}
 
 /// A reference decoder of SIMD blocks, as specified in SPEC_SIMD.md. `src` is the block, including
 /// its indicator byte. It is not optimized for speed, but for readability.
 pub fn decode_simd_block(src: &[u8]) -> Result<Vec<u8>, String> {
-    decode(src, false, &mut NoWalker)
+    decode_simd(src, false, &mut NoWalker, None)
 }
 
 /// [`decode_simd_block`], but also rejects matches in chunks with the no-overlap flag that rely on
 /// their offset being raised, which SPEC_SIMD.md allows. It checks encoders.
 pub fn decode_simd_block_strict(src: &[u8]) -> Result<Vec<u8>, String> {
-    decode(src, true, &mut NoWalker)
+    decode_simd(src, true, &mut NoWalker, None)
 }
 
 /// [`decode_simd_block`], and reports the contents of the block to `w`.
 pub fn walk_simd_block(src: &[u8], w: &mut dyn SimdWalker) -> Result<Vec<u8>, String> {
-    decode(src, false, w)
+    decode_simd(src, false, &mut SimdOnly(w), None)
 }
 
-fn decode(src: &[u8], strict: bool, w: &mut dyn SimdWalker) -> Result<Vec<u8>, String> {
+/// Decodes a block of type 1, or of type 2 or 4 with the dictionary `dict`, and reports its
+/// operations to `w`.
+pub(super) fn decode_simd(
+    src: &[u8],
+    strict: bool,
+    w: &mut dyn DictWalker,
+    dict: Option<&RefDict>,
+) -> Result<Vec<u8>, String> {
     let Some((0, src)) = src.split_first() else {
         return Err("indicator byte is not 0".into());
     };
@@ -339,8 +409,15 @@ fn decode(src: &[u8], strict: bool, w: &mut dyn SimdWalker) -> Result<Vec<u8>, S
     if v >= 1 << 32 {
         return Err("header varint above 32 bits".into());
     }
-    if v >> 24 != 1 {
-        return Err(format!("block type {} is not a SIMD block", v >> 24));
+    let typ = v >> 24;
+    match dict {
+        None if typ != 1 => return Err(format!("block type {typ} is not a SIMD block")),
+        Some(_) if typ != 2 && typ != 4 => {
+            return Err(format!(
+                "block type {typ} is not a SIMD block with a dictionary"
+            ));
+        }
+        _ => {}
     }
     let size = (v & ((1 << 24) - 1)) as usize;
     if size > MAX_BLOCK_SIZE {
@@ -364,26 +441,43 @@ fn decode(src: &[u8], strict: bool, w: &mut dyn SimdWalker) -> Result<Vec<u8>, S
         return Err(format!("LZ section size {lz_size} larger than the block"));
     }
     let lz = lz_size as usize;
+    // The output follows the content, so positions count from its start (SPEC_DICT.md 2.1).
+    let content = dict.map_or(&[][..], |d| &d.content[..]);
+    let mut out = Vec::with_capacity(content.len() + size);
+    out.extend_from_slice(content);
     let mut d = SimdDecoder {
         size,
         tables: Default::default(),
         lits: Vec::new(),
         l: 0,
-        out: Vec::with_capacity(size),
-        repeat: 1,
+        out,
+        repeat: dict.map_or(1, |d| d.repeat),
         ops: 0,
         strict,
         w,
+        dict,
+        base: content.len(),
+        entries: typ == 4,
     };
     d.literals(&body[lz..])?;
     if lz > 0 {
         d.chunks(&body[..lz], (1024 << (flags & 7)).min(65535))?;
     }
-    d.out.extend_from_slice(&d.lits[d.l..]);
-    if d.out.len() != size {
-        return Err(format!("decoded {} bytes, want {size}", d.out.len()));
+    // The literals left end the output, which they must fill before the walker gets them.
+    let n = d.out.len() - d.base + d.lits.len() - d.l;
+    if n != size {
+        return Err(format!("decoded {n} bytes, want {size}"));
     }
-    Ok(d.out)
+    lits(d.w, d.out.len() - d.base, d.lits.len() - d.l);
+    d.out.extend_from_slice(&d.lits[d.l..]);
+    Ok(d.out.split_off(d.base))
+}
+
+/// Reports a run of `n` literals at `pos` to `w`, if it has any.
+pub(super) fn lits(w: &mut dyn DictWalker, pos: usize, n: usize) {
+    if n > 0 {
+        w.literals(pos, n);
+    }
 }
 
 /// Splits a section into its records, after their reverse varint size, and the data before them.
@@ -413,7 +507,20 @@ fn length(code: usize, esc: &mut &[u8], ops: usize) -> Result<usize, String> {
     Ok(code + next(esc, "escape", ops)?)
 }
 
-impl SimdDecoder<'_> {
+/// Reads `n` raw bits of `raw`, from bit `*nbits` on, least significant first (SPEC_SIMD.md 4.4).
+fn raw_bits(raw: &[u8], nbits: &mut usize, n: usize, ops: usize) -> Result<usize, String> {
+    let mut v = 0;
+    for i in 0..n {
+        if *nbits >= 8 * raw.len() {
+            return Err(format!("operation {ops}: offset bits missing"));
+        }
+        v += (((raw[*nbits >> 3] >> (*nbits & 7)) & 1) as usize) << i;
+        *nbits += 1;
+    }
+    Ok(v)
+}
+
+impl SimdDecoder<'_, '_> {
     /// Decodes the literal section.
     fn literals(&mut self, sec: &[u8]) -> Result<(), String> {
         let mut r = entries(sec, "literal")?;
@@ -432,7 +539,8 @@ impl SimdDecoder<'_> {
             self.lits.extend_from_slice(&v);
             i += 1;
         }
-        if self.lits.is_empty() {
+        // With a dictionary, the operations may output the whole block (SPEC_DICT.md 2.1).
+        if self.lits.is_empty() && self.dict.is_none() {
             return Err("no literal blocks".into());
         }
         if !r.data.is_empty() {
@@ -468,7 +576,11 @@ impl SimdDecoder<'_> {
                     match k {
                         STREAM_TOKENS => {
                             counts[STREAM_LIT_LENS] += usize::from((v >> 1) & 1);
-                            counts[STREAM_OFFSETS] += usize::from((v & 1) ^ 1);
+                            // Entry codes, in type 4, read raw bits but no offset symbol
+                            // (SPEC_DICT.md 2.4).
+                            if v >> 2 < 34 {
+                                counts[STREAM_OFFSETS] += usize::from((v & 1) ^ 1);
+                            }
                             if v >> 2 == 33 {
                                 counts[STREAM_ESCAPES] += 1;
                             }
@@ -508,26 +620,39 @@ impl SimdDecoder<'_> {
         let (mut vals, data) = r.data.split_at(size as usize);
         r.data = data;
         let mut tab = 0;
-        match mode {
-            MODE_STORED => {}
-            _ if mode > MODE_DELTA_LENGTHS => {
-                return Err(format!("{}: reserved mode {mode}", s.name));
+        // The table of a dictionary that the entry selects.
+        let mut selected = None;
+        if mode == MODE_STORED {
+            // The values follow as they are, with no table.
+        } else if let Some(d) = self.dict
+            && k != STREAM_OFFSET_BITS
+            && (mode > MODE_DELTA_LENGTHS || mode == MODE_DELTA_LENGTHS && k != STREAM_LITERALS)
+        {
+            // The modes that are invalid in type 1 blocks select a dictionary table, which
+            // doesn't become the current table (SPEC_DICT.md 2.3).
+            let i = mode - MODE_DELTA_LENGTHS - usize::from(k == STREAM_LITERALS);
+            let Some((_, t)) = d.tables[k].get(i) else {
+                return Err(format!(
+                    "{}: mode {mode} selects dictionary table {i}, which the dictionary doesn't have",
+                    s.name
+                ));
+            };
+            selected = Some(t);
+        } else if mode > MODE_DELTA_LENGTHS {
+            return Err(format!("{}: reserved mode {mode}", s.name));
+        } else if k == STREAM_OFFSET_BITS {
+            return Err(format!("offset bits in mode {mode}"));
+        } else if mode == MODE_DELTA_LENGTHS && k != STREAM_LITERALS {
+            return Err(format!("{}: delta lengths outside the literals", s.name));
+        } else if mode == MODE_CURRENT {
+            if self.tables[k].is_none() {
+                return Err(format!("{}: no current table", s.name));
             }
-            _ if k == STREAM_OFFSET_BITS => return Err(format!("offset bits in mode {mode}")),
-            MODE_DELTA_LENGTHS if k != STREAM_LITERALS => {
-                return Err(format!("{}: delta lengths outside the literals", s.name));
-            }
-            MODE_CURRENT => {
-                if self.tables[k].is_none() {
-                    return Err(format!("{}: no current table", s.name));
-                }
-            }
-            _ => {
-                let (t, tn) = read_table(k, mode, r.recs)?;
-                r.recs = &r.recs[tn..];
-                self.tables[k] = Some(t);
-                tab = tn;
-            }
+        } else {
+            let (t, tn) = read_table(k, mode, r.recs, self.entries)?;
+            r.recs = &r.recs[tn..];
+            self.tables[k] = Some(t);
+            tab = tn;
         }
         let vals = if mode == MODE_STORED {
             vals.to_vec()
@@ -542,19 +667,28 @@ impl SimdDecoder<'_> {
                     u16::from_le_bytes([*a, *b]).into()
                 }
             };
-            let t = self.tables[k]
-                .as_ref()
+            let t = selected
+                .or(self.tables[k].as_ref())
                 .expect("table read or checked above");
             t.decode(vals, count)
                 .map_err(|e| format!("{}: {e}", s.name))?
         };
-        if let Some(v) = vals
-            .iter()
-            .find(|&&v| (v as usize) < s.lo || v as usize > s.hi)
-        {
-            return Err(format!("{}: value {v} outside the stream's range", s.name));
+        let hi = if k == STREAM_TOKENS && self.entries {
+            MAX_ENTRY_TOKEN
+        } else {
+            s.hi
+        };
+        for &v in &vals {
+            if (v as usize) < s.lo || v as usize > hi {
+                return Err(format!("{}: value {v} outside the stream's range", s.name));
+            }
+            if k == STREAM_TOKENS && v >> 2 >= 34 && v & 1 != 0 {
+                return Err(format!("token {v} with an entry code and bit 0 set"));
+            }
         }
-        self.w.entry(k, mode, vals.len(), size as usize, tab);
+        if let Some(w) = self.w.simd() {
+            w.entry(k, mode, vals.len(), size as usize, tab);
+        }
         Ok(vals)
     }
 
@@ -575,13 +709,17 @@ impl SimdDecoder<'_> {
         if tok.is_empty() || tok.len() > limit {
             return Err(format!("chunk of {} operations, limit {limit}", tok.len()));
         }
-        self.w.chunk(flags, tok.len());
+        if let Some(w) = self.w.simd() {
+            w.chunk(flags, tok.len());
+        }
+        let end = self.base + self.size;
         let (mut nbits, start) = (0, self.out.len());
         for &t in tok {
-            if self.ops == 0 && t & 2 == 0 {
+            // With a dictionary, the first operation can copy from the content (SPEC_DICT.md 2.1).
+            if self.ops == 0 && t & 2 == 0 && self.dict.is_none() {
                 return Err("first operation without literals".into());
             }
-            let mut lits = 0;
+            let mut nlits = 0;
             if t & 2 != 0 {
                 let n = next(&mut ll, "literal length", self.ops)?;
                 let n = length(n, &mut esc, self.ops)?;
@@ -591,7 +729,7 @@ impl SimdDecoder<'_> {
                         self.ops
                     ));
                 }
-                if self.out.len() + n > self.size {
+                if self.out.len() + n > end {
                     return Err(format!(
                         "operation {}: output past the decoded size",
                         self.ops
@@ -603,6 +741,7 @@ impl SimdDecoder<'_> {
                     // The no-overlap flag raises delta references to 32 first.
                     r = self.repeat.max(32).min(p);
                 }
+                lits(self.w, p - self.base, n);
                 for j in 0..n {
                     let mut b = self.lits[self.l + j];
                     if delta && j < 32 && r > 0 {
@@ -611,7 +750,29 @@ impl SimdDecoder<'_> {
                     self.out.push(b);
                 }
                 self.l += n;
-                lits = n;
+                nlits = n;
+            }
+            let code = (t >> 2) as usize;
+            if code >= 34 {
+                // An entry operation of type 4 copies entry 2^n - 1 plus n raw bits, and keeps the
+                // repeat offset (SPEC_DICT.md 2.4).
+                let n = code - 34;
+                let num = raw_bits(raw, &mut nbits, n, self.ops)? + (1 << n) - 1;
+                // Numbers from the count up copy nothing, as entries of length 0 do.
+                let e = self
+                    .dict
+                    .and_then(|d| d.entries.as_ref()?.get(num))
+                    .map_or(&[][..], |e| &e[..]);
+                if self.out.len() + e.len() > end {
+                    return Err(format!(
+                        "operation {}: output past the decoded size",
+                        self.ops
+                    ));
+                }
+                self.w.entry(self.out.len() - self.base, num);
+                self.out.extend_from_slice(e);
+                self.ops += 1;
+                continue;
             }
             if t & 1 == 0 {
                 let sym = next(&mut offc, "offset symbol", self.ops)?;
@@ -620,16 +781,17 @@ impl SimdDecoder<'_> {
                     let (b, m) = ((sym + 16) >> 3, (sym + 16) & 7);
                     (off, nb) = ((8 + m) << (b - 3), b - 3);
                 }
-                for i in 0..nb {
-                    if nbits >= 8 * raw.len() {
-                        return Err(format!("operation {}: offset bits missing", self.ops));
-                    }
-                    off += (((raw[nbits >> 3] >> (nbits & 7)) & 1) as usize) << i;
-                    nbits += 1;
-                }
-                self.repeat = off;
+                self.repeat = off + raw_bits(raw, &mut nbits, nb, self.ops)?;
             }
-            let ml = length((t >> 2) as usize, &mut esc, self.ops)?;
+            let ml = length(code, &mut esc, self.ops)?;
+            // Only an empty content and a first operation without literals allow this
+            // (SPEC_DICT.md 2.1).
+            if ml > 0 && self.out.is_empty() {
+                return Err(format!(
+                    "operation {}: match of {ml} bytes at position 0",
+                    self.ops
+                ));
+            }
             let mut r = self.repeat.min(self.out.len());
             if flags & 2 != 0 {
                 if self.strict && r < ml.min(32) {
@@ -646,16 +808,21 @@ impl SimdDecoder<'_> {
                     self.ops
                 ));
             }
-            if self.out.len() + ml > self.size {
+            if self.out.len() + ml > end {
                 return Err(format!(
                     "operation {}: output past the decoded size",
                     self.ops
                 ));
             }
+            if ml > 0 {
+                self.w.copy(self.out.len() - self.base, ml, r, t & 1 != 0);
+            }
             for _ in 0..ml {
                 self.out.push(self.out[self.out.len() - r]);
             }
-            self.w.op(lits, ml, r, t & 1 != 0);
+            if let Some(w) = self.w.simd() {
+                w.op(nlits, ml, r, t & 1 != 0);
+            }
             self.ops += 1;
         }
         if self.out.len() - start < tok.len() {

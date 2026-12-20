@@ -14,10 +14,10 @@
 
 //! MinLZ: fast LZ77-style block and stream compression.
 //!
-//! Implements the MinLZ v1.1 specification: the v1.0 block and stream
-//! formats plus SIMD blocks.  See [`SPEC.md`] §1–§4 and [`SPEC_SIMD.md`]
-//! in the repository of the Go implementation (`github.com/minio/minlz`)
-//! for the wire format.
+//! Implements the MinLZ v1.2 specification: the v1.0 block and stream
+//! formats, SIMD blocks (v1.1) and dictionaries (v1.2).  See [`SPEC.md`]
+//! §1–§4, [`SPEC_SIMD.md`] and [`SPEC_DICT.md`] in the repository of the Go
+//! implementation (`github.com/minio/minlz`) for the wire format.
 //!
 //! # Example
 //!
@@ -50,8 +50,11 @@
 //!   for when the SIMD levels pay off and who can read them.
 //! * SIMD decoding with AVX-512 or AVX2 on x86-64 and NEON on aarch64,
 //!   picked at runtime by CPU feature detection, with portable code
-//!   everywhere else.  The SIMD encoders and both ultra levels write the
-//!   same bytes as Go's.
+//!   everywhere else.
+//! * Dictionaries — [`Dict`] gives small blocks of similar data, such as
+//!   records, shared data to start from, in blocks and in streams;
+//!   [`DictBuilder`](dict::DictBuilder) builds them from samples.  See
+//!   [`mod@dict`].
 //! * Streaming codec — [`stream::Reader`] / [`stream::Writer`] over any
 //!   [`Read`](std::io::Read) / [`Write`](std::io::Write), with a
 //!   multi-threaded variant ([`stream::MtWriter`],
@@ -66,12 +69,13 @@
 //!
 //! # What's *not* here
 //!
-//! Dictionaries, LZ4 conversion, and the Snappy/S2 fallback decoder paths
-//! are explicitly out of scope.  Block search tables (`SPEC.md` §4.13) are
-//! not implemented in this crate.
+//! LZ4 conversion and the Snappy/S2 fallback decoder paths are explicitly
+//! out of scope.  Block search tables (`SPEC.md` §4.13) are not
+//! implemented in this crate.
 //!
 //! [`SPEC.md`]: https://github.com/minio/minlz/blob/main/SPEC.md
 //! [`SPEC_SIMD.md`]: https://github.com/minio/minlz/blob/main/SPEC_SIMD.md
+//! [`SPEC_DICT.md`]: https://github.com/minio/minlz/blob/main/SPEC_DICT.md
 //!
 //! # Endianness
 //!
@@ -92,12 +96,14 @@ pub mod block;
 pub mod cpu;
 #[cfg(not(feature = "unstable-internals"))]
 mod cpu;
+pub mod dict;
 mod error;
 #[cfg(test)]
 mod fuzz_seeds;
 #[cfg(test)]
 mod guard;
 pub mod index;
+mod pcg;
 #[cfg(feature = "unstable-internals")]
 #[doc(hidden)]
 pub mod pivco;
@@ -116,12 +122,14 @@ pub mod xxh3;
 mod xxh3;
 
 pub use block::{
-    Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, decode, decoded_len, encode, is_minlz,
-    max_encoded_len, try_encode,
+    EncodeOptions, Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, decode, decoded_len,
+    encode, is_minlz, max_encoded_len, try_encode,
 };
+pub use dict::{Dict, MAX_DICT_CONTENT_SIZE};
 pub use error::Error;
 pub use index::{
-    CHUNK_TYPE_INDEX, Index, OffsetPair, index_stream, remove_index_headers, restore_index_headers,
+    CHUNK_TYPE_INDEX, CHUNK_TYPE_INDEX_DICT, Index, IndexEntry, OffsetPair, StreamInfo,
+    index_stream, remove_index_headers, restore_index_headers,
 };
 
 /// A specialized [`Result`] type for MinLZ operations.

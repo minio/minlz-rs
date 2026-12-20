@@ -35,17 +35,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::block;
+use crate::dict::Dict;
 use crate::index::Index;
 
-use super::error::Error;
 use super::format::{
-    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, CHUNK_TYPE_PADDING, DEFAULT_BLOCK_SIZE,
-    MAX_BLOCK_SIZE, MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64,
-    MIN_BLOCK_SIZE, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, make_stream_header, put_uvarint,
+    CHECKSUM_SIZE, CHUNK_HEADER_SIZE, CHUNK_TYPE_EOF, DEFAULT_BLOCK_SIZE, MAX_USER_CHUNK_SIZE,
+    MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE,
+    put_uvarint,
 };
 use super::mt_pool::BufferPool;
 use super::writer::{
-    Written, encode_block, put_chunk_header, put_uncompressed_header, simd_stream,
+    StreamDict, Written, check_config, encode_block, index_with_padding, pad_size,
+    put_chunk_header, put_uncompressed_header, reset_index, simd_stream, stream_start,
+    write_padding,
 };
 
 /// One item in the per-stream order queue.  The writer thread drains
@@ -56,6 +58,8 @@ enum OrderItem {
     /// Pre-formatted bytes — header / EOF / padding / user-chunk.  Written
     /// directly without waiting on a worker.
     Raw(Vec<u8>),
+    /// The data of a 0x21 chunk, the dictionary without its comment, written from the `Dict`.
+    Embed(Dict),
     /// Flush `W` and answer once everything queued before it is written.
     Flush(SyncSender<()>),
     /// End of stream, sent by `finish` after the EOF chunk: write padding and
@@ -65,8 +69,8 @@ enum OrderItem {
     Finish(bool),
 }
 
-/// A worker's encoded block.  `input` is the block's uncompressed bytes; the
-/// writer thread returns it to the input pool, so the buffer round-trips
+/// A worker's encoded block.  `input` is the block's uncompressed bytes, after the content of the
+/// dictionary; the writer thread returns it to the input pool, so the buffer round-trips
 /// without crossing the pool mutex twice per block.
 enum Encoded {
     /// `buf[..len]` is the whole chunk; `buf` goes back to the output pool (a
@@ -76,7 +80,7 @@ enum Encoded {
         len: usize,
         input: Vec<u8>,
     },
-    /// A 0x01 chunk: `hdr` then `input`, written without a copy.
+    /// A 0x01 chunk: `hdr` then the block in `input`, written without a copy.
     Stored {
         hdr: [u8; CHUNK_HEADER_SIZE + CHECKSUM_SIZE],
         input: Vec<u8>,
@@ -84,9 +88,10 @@ enum Encoded {
 }
 
 struct BlockJob {
-    /// Owned input bytes to compress.  Pulled from `input_pool` by
+    /// Owned input bytes to compress, after the content of `dict`.  Pulled from `input_pool` by
     /// the dispatcher and returned by the writer thread via [`Encoded`].
     uncompressed: Vec<u8>,
+    dict: Option<Dict>,
     level: block::Level,
     uncompressed_mode: bool,
     /// Single-slot channel the worker writes its result into.
@@ -263,6 +268,7 @@ pub struct MtWriterBuilder {
     concurrency: usize,
     generate_index: bool,
     append_index: bool,
+    dict: Option<StreamDict>,
 }
 
 impl Default for MtWriterBuilder {
@@ -275,6 +281,7 @@ impl Default for MtWriterBuilder {
             concurrency: 0,
             generate_index: true,
             append_index: false,
+            dict: None,
         }
     }
 }
@@ -287,8 +294,30 @@ impl MtWriterBuilder {
 
     /// Set the maximum uncompressed block size.  Must lie in
     /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]`; validated by [`build`](Self::build).
+    /// With a dictionary, blocks hold this size minus its content, as with
+    /// [`WriterBuilder::block_size`](super::WriterBuilder::block_size).
     pub fn block_size(mut self, n: usize) -> Self {
         self.block_size = n;
+        self
+    }
+
+    /// Encode blocks with the dictionary `d` and embed it in the stream (chunk 0x21).
+    /// Matches [`WriterBuilder::dict`](super::WriterBuilder::dict).
+    pub fn dict(mut self, d: Dict) -> Self {
+        self.dict = Some(StreamDict {
+            dict: d,
+            by_id: false,
+        });
+        self
+    }
+
+    /// Encode blocks with the dictionary `d`, which the stream names by its ID (chunk 0x22).
+    /// Matches [`WriterBuilder::dict_by_id`](super::WriterBuilder::dict_by_id).
+    pub fn dict_by_id(mut self, d: Dict) -> Self {
+        self.dict = Some(StreamDict {
+            dict: d,
+            by_id: true,
+        });
         self
     }
 
@@ -346,17 +375,10 @@ impl MtWriterBuilder {
     /// Consume the builder and wrap `w`.
     ///
     /// # Errors
-    /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`] if `block_size` is outside
-    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or `padding` exceeds `MAX_BLOCK_SIZE`.
+    /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`](super::Error::Config) as
+    /// [`WriterBuilder::build`](super::WriterBuilder::build).
     pub fn build<W: Write + Send + 'static>(self, w: W) -> io::Result<MtWriter<W>> {
-        if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&self.block_size) {
-            return Err(
-                Error::Config("block_size must be in [MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]").into(),
-            );
-        }
-        if self.padding as usize > MAX_BLOCK_SIZE {
-            return Err(Error::Config("padding must be ≤ MAX_BLOCK_SIZE").into());
-        }
+        check_config(self.block_size, self.padding, self.dict.as_ref())?;
         let concurrency = super::worker_count(self.concurrency);
         Ok(MtWriter::with_builder(w, self, concurrency))
     }
@@ -393,7 +415,16 @@ impl MtWriterBuilder {
 /// [`finish`]: MtWriter::finish
 /// [`close_index`]: MtWriter::close_index
 pub struct MtWriter<W: Write + Send + 'static> {
+    /// The uncompressed size of blocks: the maximum block size less the content.
     block_size: usize,
+    /// The maximum block size of the stream identifier.
+    max_block: usize,
+    dict: Option<StreamDict>,
+    /// The size of the content in front of input buffers, 0 without a dictionary.
+    cl: usize,
+    /// With a dictionary, the input buffers, which start with its content: copied once per
+    /// buffer, so blocks are encoded after it where they are.
+    dict_pool: Option<Arc<BufferPool>>,
     level: block::Level,
     uncompressed: bool,
     ibuf: Vec<u8>,
@@ -433,11 +464,20 @@ impl<W: Write + Send + 'static> MtWriter<W> {
         let err_writer = err.clone();
         let comp_written = Arc::new(AtomicU64::new(0));
         let comp_counter = comp_written.clone();
-        let input_pool_w = engine.input_pool.clone();
+        let cl = b.dict.as_ref().map_or(0, |sd| sd.dict.content_size());
+        let dict_pool = b.dict.as_ref().map(|_| {
+            // As many as the engine's input pool.
+            Arc::new(BufferPool::new(concurrency + 4, b.block_size))
+        });
+        let input_pool_w = dict_pool
+            .clone()
+            .unwrap_or_else(|| engine.input_pool.clone());
         let obuf_pool_w = engine.obuf_pool.clone();
-        let writer_index = if b.generate_index || b.append_index {
+        let has_index = b.generate_index || b.append_index;
+        let writer_index = if has_index {
             let mut idx = Index::default();
-            idx.reset(b.block_size);
+            let simd = simd_stream(b.level, b.uncompressed);
+            reset_index(&mut idx, b.block_size, simd, b.dict.as_ref());
             // Totals stay unknown (None) until `append_to` records them at close.
             Some(idx)
         } else {
@@ -458,25 +498,51 @@ impl<W: Write + Send + 'static> MtWriter<W> {
                 writer_index,
                 append_index_w,
                 padding_w,
+                cl,
             );
         }));
 
-        Self {
-            block_size: b.block_size,
+        let mut w = Self {
+            block_size: b.block_size - cl,
+            max_block: b.block_size,
+            dict: b.dict,
+            cl,
+            dict_pool,
             level: b.level,
             uncompressed: b.uncompressed,
-            ibuf: engine.input_pool.acquire(),
+            ibuf: Vec::new(),
             next_worker: 0,
             order_tx: Some(order_tx),
             finish_rx,
-            has_index: b.generate_index || b.append_index,
+            has_index,
             engine: Some(engine),
             err,
             uncomp_written: 0,
             comp_written,
             wrote_header: false,
             _w: PhantomData,
+        };
+        w.ibuf = w.new_input();
+        w
+    }
+
+    /// An empty input buffer: after the content of the dictionary, if any.
+    fn new_input(&self) -> Vec<u8> {
+        let Some(pool) = &self.dict_pool else {
+            return self.engine().input_pool.acquire();
+        };
+        // The buffers of the pool keep the content in front.
+        let mut b = pool.reuse();
+        if b.len() < self.cl {
+            b.clear();
+            let sd = self
+                .dict
+                .as_ref()
+                .expect("a pool of dictionary buffers has a dictionary");
+            b.extend_from_slice(sd.dict.content().bytes());
         }
+        b.truncate(self.cl);
+        b
     }
 
     /// Uncompressed bytes handed to the workers, and compressed bytes the writer thread has
@@ -569,7 +635,9 @@ impl<W: Write + Send + 'static> MtWriter<W> {
         // stream parks the engine.
         if res.is_ok() {
             let engine = self.engine.take().unwrap();
-            engine.input_pool.release(std::mem::take(&mut self.ibuf));
+            if self.dict_pool.is_none() {
+                engine.input_pool.release(std::mem::take(&mut self.ibuf));
+            }
             engine.park();
         }
         res
@@ -590,32 +658,38 @@ impl<W: Write + Send + 'static> MtWriter<W> {
         Ok(())
     }
 
+    /// Queues the chunks that start the stream, once: the identifier, and the dictionary chunk.
     fn ensure_header(&mut self) -> io::Result<()> {
         if self.wrote_header {
             return Ok(());
         }
         self.wrote_header = true;
-        let hdr = make_stream_header(self.block_size, simd_stream(self.level, self.uncompressed));
-        self.submit_raw(hdr.to_vec())
+        let simd = simd_stream(self.level, self.uncompressed);
+        self.submit_raw(stream_start(self.max_block, simd, self.dict.as_ref()))?;
+        match self.dict.as_ref().filter(|sd| !sd.by_id) {
+            Some(sd) => self.submit(OrderItem::Embed(sd.dict.clone())),
+            None => Ok(()),
+        }
     }
 
     fn submit_raw(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        self.submit(OrderItem::Raw(bytes))
+    }
+
+    fn submit(&mut self, item: OrderItem) -> io::Result<()> {
         // `order_tx` is `Some` for the writer's entire usable life; it is
         // only `.take()`n in `finish()` (which consumes `self`) and `Drop`
         // (terminal), so no submit path can observe `None` here.
-        match self.order_tx.as_ref().unwrap().send(OrderItem::Raw(bytes)) {
+        match self.order_tx.as_ref().unwrap().send(item) {
             Ok(()) => Ok(()),
             Err(_) => Err(self.collect_pipeline_error()),
         }
     }
 
-    /// Acquire a pooled input buffer, copy `block` into it, and submit
-    /// to a worker.  The buffer round-trips back to the pool via the
-    /// writer thread.
-    fn submit_block(&mut self, block: &[u8]) -> io::Result<()> {
-        self.uncomp_written += block.len() as u64;
-        let mut input = self.engine().input_pool.acquire();
-        input.extend_from_slice(block);
+    /// Submit `input`, an input buffer with a block after the content, to a worker.  The buffer
+    /// round-trips back to the pool via the writer thread.
+    fn submit_block(&mut self, input: Vec<u8>) -> io::Result<()> {
+        self.uncomp_written += (input.len() - self.cl) as u64;
         let (result_tx, result_rx) = mpsc::sync_channel::<io::Result<Encoded>>(1);
         // Push order slot first so the writer thread can drain in order.
         // `order_tx` is `Some` until `finish()`/`Drop` (see `submit_raw`).
@@ -631,6 +705,7 @@ impl<W: Write + Send + 'static> MtWriter<W> {
         }
         let job = BlockJob {
             uncompressed: input,
+            dict: self.dict.as_ref().map(|sd| sd.dict.clone()),
             level: self.level,
             uncompressed_mode: self.uncompressed,
             result_tx,
@@ -689,21 +764,37 @@ impl<W: Write + Send + 'static> MtWriter<W> {
         }
     }
 
+    /// Submits `data` as blocks, each copied to an input buffer.
     fn write_blocks(&mut self, mut data: &[u8]) -> io::Result<()> {
+        // As in Go, only a block starts a stream with a dictionary: an empty one is the EOF
+        // chunk alone.
+        if data.is_empty() && self.dict.is_some() {
+            return Ok(());
+        }
         self.ensure_header()?;
         while !data.is_empty() {
             self.check_err()?;
             let n = data.len().min(self.block_size);
             let (block, rest) = data.split_at(n);
-            self.submit_block(block)?;
+            let mut input = self.new_input();
+            input.extend_from_slice(block);
+            self.submit_block(input)?;
             data = rest;
         }
         Ok(())
     }
 
     fn flush_ibuf(&mut self) -> io::Result<()> {
-        if self.ibuf.is_empty() {
+        if self.ibuf.len() == self.cl {
             return Ok(());
+        }
+        if self.dict_pool.is_some() {
+            // The block follows the content in ibuf, so the buffer goes to the encoder.
+            self.ensure_header()?;
+            self.check_err()?;
+            let next = self.new_input();
+            let input = std::mem::replace(&mut self.ibuf, next);
+            return self.submit_block(input);
         }
         let buf = std::mem::take(&mut self.ibuf);
         let res = self.write_blocks(&buf);
@@ -723,8 +814,8 @@ impl<W: Write + Send + 'static> Write for MtWriter<W> {
         let mut written = 0;
         let mut p = p;
         while !p.is_empty() {
-            let free = self.block_size - self.ibuf.len();
-            if self.ibuf.is_empty() && p.len() >= self.block_size {
+            let free = self.block_size - (self.ibuf.len() - self.cl);
+            if self.dict_pool.is_none() && self.ibuf.is_empty() && p.len() >= self.block_size {
                 let n = p.len() - (p.len() % self.block_size);
                 let n = n.min(p.len());
                 self.write_blocks(&p[..n])?;
@@ -736,7 +827,7 @@ impl<W: Write + Send + 'static> Write for MtWriter<W> {
             self.ibuf.extend_from_slice(&p[..take]);
             written += take;
             p = &p[take..];
-            if self.ibuf.len() == self.block_size {
+            if take == free {
                 self.flush_ibuf()?;
             }
         }
@@ -782,6 +873,7 @@ fn worker_loop(submit_rx: Receiver<BlockJob>) {
     while let Ok(job) = submit_rx.recv() {
         let BlockJob {
             uncompressed,
+            dict,
             level,
             uncompressed_mode,
             result_tx,
@@ -791,7 +883,7 @@ fn worker_loop(submit_rx: Receiver<BlockJob>) {
         let n = if uncompressed_mode {
             0
         } else {
-            match encode_block(&mut obuf, &uncompressed, level) {
+            match encode_block(&mut obuf, &uncompressed, level, dict.as_ref()) {
                 Ok(n) => n,
                 Err(e) => {
                     obuf_pool.release(obuf);
@@ -810,7 +902,8 @@ fn worker_loop(submit_rx: Receiver<BlockJob>) {
         } else {
             obuf_pool.release(obuf);
             let mut hdr = [0u8; CHUNK_HEADER_SIZE + CHECKSUM_SIZE];
-            put_uncompressed_header(&mut hdr, &uncompressed);
+            let cl = dict.as_ref().map_or(0, Dict::content_size);
+            put_uncompressed_header(&mut hdr, &uncompressed[cl..]);
             Encoded::Stored {
                 hdr,
                 input: uncompressed,
@@ -832,6 +925,8 @@ fn writer_loop<W: Write + Send + 'static>(
     mut index: Option<Index>,
     append_index: bool,
     padding: u32,
+    // The size of the content in front of the blocks in input buffers.
+    cl: usize,
 ) {
     let mut comp_written: u64 = 0;
     let mut uncomp_written: u64 = 0;
@@ -846,6 +941,11 @@ fn writer_loop<W: Write + Send + 'static>(
                 OrderItem::Raw(bytes) => {
                     w.write_all(&bytes).map_err(|e| record(&err_slot, e))?;
                     comp_written += bytes.len() as u64;
+                    comp_counter.store(comp_written, Ordering::Relaxed);
+                }
+                OrderItem::Embed(d) => {
+                    w.write_all(d.bare()).map_err(|e| record(&err_slot, e))?;
+                    comp_written += d.bare().len() as u64;
                     comp_counter.store(comp_written, Ordering::Relaxed);
                 }
                 OrderItem::Flush(done) => {
@@ -874,11 +974,11 @@ fn writer_loop<W: Write + Send + 'static>(
                             (res, len, input)
                         }
                         Encoded::Stored { hdr, input } => {
-                            let res = w.write_all(&hdr).and_then(|()| w.write_all(&input));
-                            (res, hdr.len() + input.len(), input)
+                            let res = w.write_all(&hdr).and_then(|()| w.write_all(&input[cl..]));
+                            (res, hdr.len() + input.len() - cl, input)
                         }
                     };
-                    uncomp_written += input.len() as u64;
+                    uncomp_written += (input.len() - cl) as u64;
                     input_pool.release(input);
                     res.map_err(|e| record(&err_slot, e))?;
                     comp_written += chunk_len as u64;
@@ -887,31 +987,27 @@ fn writer_loop<W: Write + Send + 'static>(
             }
         };
         // Wire order from here matches Go's `writer.go:closeIndex`:
-        // data → EOF → padding → index.  Padding is emitted *before*
-        // the index but its size includes the index length, so the
-        // total compressed size is aligned to `padding`.
+        // data → EOF → padding → index.  The index counts the padding in
+        // its compressed size, and with `append_index` the padding aligns
+        // the end of the index.
         let mut idx_bytes = Vec::new();
+        let mut pad = pad_size(comp_written, padding);
+        // An empty stream has nothing to seek to.
         if (build_index || append_index)
+            && uncomp_written > 0
             && let Some(idx) = index.as_mut()
         {
-            // `total_compressed` is bytes-before-index; if padding will
-            // be added, store -1 (unknown) so seekers don't rely on it.
-            let comp_total = if padding <= 1 {
-                Some(comp_written)
-            } else {
-                None
-            };
-            idx.append_to(&mut idx_bytes, Some(uncomp_written), comp_total)
-                .map_err(|e| record(&err_slot, e))?;
-            if append_index {
-                comp_written += idx_bytes.len() as u64;
-            }
+            pad = index_with_padding(
+                idx,
+                &mut idx_bytes,
+                uncomp_written,
+                comp_written,
+                padding,
+                append_index,
+            )
+            .map_err(|e| record(&err_slot, e))?;
         }
-
-        if padding > 1 {
-            emit_mt_padding(&mut w, &mut comp_written, padding, &err_slot)?;
-        }
-
+        write_padding(&mut w, pad).map_err(|e| record(&err_slot, e))?;
         if append_index {
             w.write_all(&idx_bytes).map_err(|e| record(&err_slot, e))?;
         }
@@ -920,44 +1016,6 @@ fn writer_loop<W: Write + Send + 'static>(
     })();
     let payload = res.map(|idx_bytes| (w, idx_bytes));
     let _ = finish_tx.send(payload);
-}
-
-/// Emit a single padding (`0xfe`) chunk so that the total bytes
-/// written (`*comp_written`, including the upcoming index chunk for
-/// `append_index = true`) is aligned to `multiple`.  Zero body — the
-/// decoder skips the chunk regardless of payload.  Mirrors the ST
-/// writer's `emit_padding` (`stream/writer.rs`).
-fn emit_mt_padding<W: Write>(
-    w: &mut W,
-    comp_written: &mut u64,
-    multiple: u32,
-    err_slot: &Arc<Mutex<Option<io::Error>>>,
-) -> io::Result<()> {
-    let multiple = multiple as u64;
-    let leftover = *comp_written % multiple;
-    if leftover == 0 {
-        return Ok(());
-    }
-    let mut to_add = multiple - leftover;
-    while to_add < CHUNK_HEADER_SIZE as u64 {
-        to_add += multiple;
-    }
-    if to_add as usize > MAX_BLOCK_SIZE + CHUNK_HEADER_SIZE {
-        return Ok(());
-    }
-    let body_len = (to_add as usize) - CHUNK_HEADER_SIZE;
-    let mut hdr = [0u8; CHUNK_HEADER_SIZE];
-    put_chunk_header(&mut hdr, CHUNK_TYPE_PADDING, body_len);
-    w.write_all(&hdr).map_err(|e| record(err_slot, e))?;
-    let zeros = [0u8; 4096];
-    let mut remaining = body_len;
-    while remaining > 0 {
-        let n = remaining.min(zeros.len());
-        w.write_all(&zeros[..n]).map_err(|e| record(err_slot, e))?;
-        remaining -= n;
-    }
-    *comp_written += to_add;
-    Ok(())
 }
 
 fn record(slot: &Arc<Mutex<Option<io::Error>>>, e: io::Error) -> io::Error {

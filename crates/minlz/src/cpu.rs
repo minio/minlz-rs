@@ -129,7 +129,12 @@ fn detect() -> u32 {
     m
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(miri)
+))]
 fn detect() -> u32 {
     // ASIMD is part of ARMv8.
     NEON
@@ -145,7 +150,11 @@ fn detect() -> u32 {
     miri,
     not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_pointer_width = "64"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     ))
 ))]

@@ -19,7 +19,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use minlz::{Level, encode};
+use minlz::{Dict, Level, encode};
 
 thread_local! {
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
@@ -144,6 +144,37 @@ fn encode_allocs() {
         ] {
             check_allocs(&format!("size {n} level {level:?}"), || {
                 encode(&mut dst, &src[..n], level).unwrap();
+            });
+        }
+    }
+}
+
+/// TestDictEncodeAllocs: encoding with a dictionary takes its buffers and tables from pools, at
+/// every level, for small blocks too, and so does a block that is stored.
+#[test]
+fn dict_encode_allocs() {
+    let text = text();
+    let d = Dict::from_content(&text[..64 << 10], Some(1000)).unwrap();
+    let src = &text[64 << 10..];
+    let mut x = 1u64;
+    let noise: Vec<u8> = (0..64 << 10)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect();
+    let mut dst = Vec::new();
+    for (what, src) in [
+        ("100", &src[..100]),
+        ("64K", &src[..64 << 10]),
+        ("stored", &noise),
+    ] {
+        for level in [-1, 1, 2, 3, 8, 4, 5, 6, 7, 9, 260, 261, 262] {
+            let level = Level::try_from(level).unwrap();
+            check_allocs(&format!("{what} level {level:?}"), || {
+                d.encode(&mut dst, src, level, None).unwrap();
             });
         }
     }
