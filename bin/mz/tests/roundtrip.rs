@@ -947,3 +947,186 @@ fn compress_stream_verify() {
         );
     }
 }
+
+/// `--enc.opts` reaches streams on one thread and more, blocks, blocks with a dictionary and the
+/// bench: each is the library's output with the options, larger than without them, as `ent=6`
+/// stores what Huffman codes would compress, and round-trips. Classic levels and `-0` ignore
+/// the options, and a step out of range fails at any level (Go `TestEncOpts`).
+#[test]
+fn enc_opts_flag() {
+    use minlz::stream::{MtWriterBuilder, WriterBuilder};
+    use minlz::{Dict, EncodeOptions, Level};
+    let dir = tmp_dir();
+    let payload = sample_payload(31, 300 << 10);
+    let opts = EncodeOptions::new().entropy_limit(6).split_long(2);
+    let flag = "--enc.opts=ent=6,split=2";
+    let (level, bs) = (Level::BalancedSimd, 64 << 10);
+    let mz = |args: &[&str], input: &[u8]| {
+        mz_pipe(&mz_bin(), &[args, &["-c", "-q", "-"]].concat(), input)
+    };
+
+    for cpu in ["1", "4"] {
+        let args = ["c", "--cpu", cpu, "--block-size", "64K"];
+        let plain = mz(&args, &payload);
+        let got = mz(&[&args[..], &[flag]].concat(), &payload);
+        let want = if cpu == "1" {
+            let b = WriterBuilder::new().level(level).block_size(bs);
+            let mut w = b
+                .append_index()
+                .encode_options(opts)
+                .build(Vec::new())
+                .unwrap();
+            w.write_all(&payload).unwrap();
+            w.finish().unwrap()
+        } else {
+            let b = MtWriterBuilder::new()
+                .level(level)
+                .block_size(bs)
+                .concurrency(4);
+            let mut w = b
+                .append_index()
+                .encode_options(opts)
+                .build(Vec::new())
+                .unwrap();
+            w.write_all(&payload).unwrap();
+            w.finish().unwrap()
+        };
+        assert!(got == want, "cpu {cpu}: stream differs from the library's");
+        assert!(
+            got.len() > plain.len(),
+            "cpu {cpu}: {} <= {}",
+            got.len(),
+            plain.len()
+        );
+        assert!(mz(&["d"], &got) == payload, "cpu {cpu}: round trip");
+    }
+
+    let d = Dict::from_content(&sample_payload(32, 32 << 10), None).unwrap();
+    let dict_file = dir.join("d.mzd");
+    fs::write(&dict_file, d.as_bytes()).unwrap();
+    let dict_arg: &[&str] = &["--dict", dict_file.to_str().unwrap()];
+    for dict in [None, Some(&d)] {
+        let args = [&["--block"][..], dict.map_or(&[], |_| dict_arg)].concat();
+        let plain = mz(&[&["c"], &args[..]].concat(), &payload);
+        let got = mz(&[&["c", flag], &args[..]].concat(), &payload);
+        let mut want = Vec::new();
+        match dict {
+            Some(d) => d.encode(&mut want, &payload, level, Some(&opts)).unwrap(),
+            None => minlz::encode_opt(&mut want, &payload, level, &opts).unwrap(),
+        }
+        let has_dict = dict.is_some();
+        assert!(
+            got == want,
+            "dict {has_dict}: block differs from the library's"
+        );
+        assert!(
+            got.len() > plain.len(),
+            "dict {has_dict}: {} <= {}",
+            got.len(),
+            plain.len()
+        );
+        let dec = mz(&[&["d"], &args[..]].concat(), &got);
+        assert!(dec == payload, "dict {has_dict}: round trip");
+    }
+
+    for args in [
+        &["c", "--classic"][..],
+        &["c", "--block", "--classic"],
+        &["c", "-0"],
+    ] {
+        let got = mz(&[args, &[flag]].concat(), &payload);
+        assert!(
+            got == mz(args, &payload),
+            "{args:?}: the options changed the output"
+        );
+    }
+
+    for (args, want) in [
+        (&["--enc.opts=split=9"][..], "split=9: must be 0 to 2"),
+        (
+            &["--classic", "--enc.opts", "split=9"],
+            "split=9: must be 0 to 2",
+        ),
+        (&["--enc.opts=foo"], r#"unknown option "foo""#),
+        (&["--enc.opts=ent=1,ent=2"], "ent given twice"),
+    ] {
+        let out = Command::new(mz_bin())
+            .args([&["c", "-c", "-q"], args, &["-"]].concat())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(2) && stderr.contains(want),
+            "{args:?}: {}: {stderr}",
+            out.status
+        );
+    }
+
+    let src = dir.join("x");
+    fs::write(&src, &payload).unwrap();
+    let bench_size = |args: &[&str]| -> u64 {
+        let out = Command::new(mz_bin())
+            .args([&["c", "--bench", "1"], args].concat())
+            .arg(&src)
+            .env("MZ_TEST_BENCH_UNIT_MS", "5")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        let line = stderr.lines().find(|l| l.starts_with("iter 1/1: "));
+        line.and_then(|l| l.split(" -> ").nth(1)?.split(' ').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{args:?}: no size in: {stderr}"))
+    };
+    for cpu in ["1", "4"] {
+        let (plain, got) = (
+            bench_size(&["--cpu", cpu]),
+            bench_size(&["--cpu", cpu, flag]),
+        );
+        assert!(
+            got > plain,
+            "--bench --cpu {cpu}: {got} bytes with ent=6, {plain} without"
+        );
+    }
+}
+
+/// Each step of a bench round repeats until it has run for the bench unit, which the tests
+/// shorten, and at least once, and prints its runs and the time of each when more than one;
+/// `--bench n` is n rounds (Go #153).
+#[test]
+fn bench_steps_repeat() {
+    let dir = tmp_dir();
+    let src = dir.join("x");
+    fs::write(&src, sample_payload(37, 16 << 10)).unwrap();
+    run_ok(Command::new(mz_bin()).args(["c", "-q"]).arg(&src));
+    let mz_file = dir.join("x.mz");
+    for (unit, repeat) in [("0", false), ("100", true)] {
+        for (args, file) in [
+            (&["c", "--verify"][..], &src),
+            (&["d", "--cpu", "1"], &mz_file),
+            (&["bench"], &src),
+        ] {
+            let out = Command::new(mz_bin())
+                .args([args, &["--bench", "2"]].concat())
+                .arg(file)
+                .env("MZ_TEST_BENCH_UNIT_MS", unit)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {stderr}");
+            let rounds: Vec<_> = stderr.lines().filter(|l| l.starts_with("iter ")).collect();
+            assert_eq!(rounds.len(), 2, "{args:?}: {stderr}");
+            for r in rounds {
+                // Each step is "<name> [<runs> x ]<time>, <speed>MB/s".
+                let steps: Vec<_> = r.split_once("]; ").unwrap().1.split(", ").collect();
+                assert!(steps.len() >= 4 && steps.len() % 2 == 0, "{args:?}: {r}");
+                for s in steps.chunks(2) {
+                    assert!(
+                        s[1].ends_with("MB/s") && s[0].contains(" x ") == repeat,
+                        "{args:?}, unit {unit}: {r}"
+                    );
+                }
+            }
+        }
+    }
+}

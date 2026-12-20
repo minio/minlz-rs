@@ -23,6 +23,7 @@ mod bench;
 mod compress;
 mod decompress;
 mod dict;
+mod enc_opts;
 mod io_util;
 mod verify;
 
@@ -65,6 +66,13 @@ Options (compress):
   --simd.delta        Store SIMD literals as deltas, mainly for binary data.
                       Not with --classic, -0, -3 or --ultra, which decide
                       themselves.
+  --enc.opts LIST     Options of SIMD blocks that trade size for decode speed,
+                      comma-separated: noov=0-3, split=0-2, maxlen=0-3,
+                      ent=0-6, opcost=0-4, near, shape, backref=0-3,
+                      minmatch=0-5, nodelta, bigchunks, smallchunks, lits.
+                      A key alone is step 1.  Of bigchunks and smallchunks,
+                      the last applies.  Levels an option doesn't apply to
+                      ignore it.
   --block-size N      Max block size (default 8M).  Units: K, M, G accepted.
   --pad N             Pad total output to a multiple of N bytes.
   --block             Single-block mode (.mzb).  Loads entire input into memory.
@@ -100,8 +108,10 @@ Common options:
   -q, --quiet         Don't print progress.
   --verify            Read + validate without producing output (decompress).
                       Or, for compress, re-decode in parallel and check.
-  --bench N           Repeat operation N times; print best/avg throughput.
-                      Not with dictionaries.
+  --bench N           Run N rounds, repeating each step for at least a
+                      second; print the runs, time per run and throughput of
+                      each step, then the best throughput.  Not with
+                      dictionaries.
   --threads N, --cpu N
                       Worker-thread count (default: available_parallelism()).
                       `1` forces the single-threaded path.
