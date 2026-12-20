@@ -291,6 +291,58 @@ decompressed many times.  They are ports of Go's `LevelUltra` and
 `mz c --ultra` compresses with `Level::UltraSimd`, and
 `mz c --ultra --classic` with `Level::Ultra`.
 
+## Tuning decompression speed
+
+SIMD blocks can trade a larger output for faster decompression.
+`EncodeOptions` select the trade: `encode_opt` takes them for a block,
+`Dict::encode` for a block with a dictionary, and
+`WriterBuilder::encode_options` / `MtWriterBuilder::encode_options` for a
+stream.  The options are hints: levels they don't apply to ignore them.
+The output stays a regular SIMD block that every decoder reads.
+
+```rust
+use std::io::Write;
+use minlz::{encode_opt, EncodeOptions, Level};
+use minlz::stream::WriterBuilder;
+
+fn main() -> std::io::Result<()> {
+    let src = b"MinLZ compresses repeated text well. ".repeat(100);
+
+    let opts = EncodeOptions::new().shape_tables(true).split_long(1);
+    let mut block = Vec::new();
+    encode_opt(&mut block, &src, Level::BalancedSimd, &opts)?;
+
+    let mut w = WriterBuilder::new()
+        .level(Level::BalancedSimd)
+        .encode_options(EncodeOptions::new().entropy_limit(2).min_match(2))
+        .build(Vec::new())?;
+    w.write_all(&src)?;
+    w.finish()?;
+    Ok(())
+}
+```
+
+| Option | Steps | Effect |
+|---|--:|---|
+| `shape_tables(true)` | | Shapes the Huffman tables to decode faster. |
+| `split_long(n)` | 0-2 | Literal runs and matches of 33-63 bytes (1), or of any length over 32 (2), in parts of 32 bytes. |
+| `max_length(n)` | 0-3 | Literal runs and matches of at most 128 (1), 96 (2) or 64 bytes (3). |
+| `entropy_limit(n)` | 0-6 | Leaves data that compresses poorly uncompressed, and keeps Huffman tables longer. 6 compresses with matches only. |
+| `min_match(n)` | 0-5 | Matches of at least 5 bytes, and 6 from 1 KiB back (1), or of 6, 8, 10 or 12 bytes, 2 less where they repeat the last offset. |
+| `op_cost(n)` | 0-4 | Smallest and Ultra take fewer, longer matches. |
+| `no_overlap(n)` | 0-3 | Splits matches that overlap their own output at offsets below 16 (1), 32 (2) or 64 (3). |
+| `near_align(true)` | | Balanced, Smallest and Ultra avoid matches that some CPUs wait for. |
+| `limit_back_ref(n)` | 0-3 | Matches from at most 1 MiB (1), 256 KiB (2) or 64 KiB (3) back. |
+| `delta(false)` | | Smallest and Ultra don't store literals as differences, which decode slower. |
+| `big_chunks(true)` | | Chunks of up to 65535 operations instead of 32768. |
+| `small_chunks(true)` | | Chunks of up to 16384 operations instead of 32768. |
+| `literals_only(true)` | | Stores every byte as a literal: very fast to compress, but much larger. |
+
+A step out of range is an `InvalidInput` error, at any level.  Of
+`big_chunks` and `small_chunks`, the last one turned on applies.  These
+are ports of Go's encoder options; Go's README has their measurements.
+`mz c --enc.opts` takes them as Go's `mz` does.
+
 ## Dictionaries
 
 A small block compresses poorly on its own: there is little before it
