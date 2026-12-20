@@ -2988,6 +2988,52 @@ fn concurrent_after_crc_error() {
     }
 }
 
+/// A seek one byte past the end of the decoded block goes through the index, and a seek to its
+/// end, after a jump back into it, reads on from the source.
+#[test]
+#[cfg_attr(miri, ignore = "64 KiB stream too slow for miri")]
+fn read_seeker_seek_past_block_end() {
+    const BS: usize = 16 << 10;
+    let data = seek_test_data(4 * BS, 1);
+    let stream = write_stream(&data, WriterBuilder::new().block_size(BS).append_index());
+    let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&stream))).unwrap();
+    let mut p = vec![0; BS];
+    rs.read_exact(&mut p[..1]).unwrap();
+    rs.read_exact(&mut p[1..]).unwrap();
+    for pos in [BS + 1, BS] {
+        let mut got = [0; 100];
+        rs.read_exact_at(&mut got, pos as u64).unwrap();
+        assert!(got[..] == data[pos..pos + 100], "read_at({pos})");
+        // Back to the end of the first block, through the index and the reader's buffer.
+        rs.seek(SeekFrom::Start(BS as u64 - 1)).unwrap();
+        rs.read_exact(&mut got[..1]).unwrap();
+    }
+}
+
+/// After an index jump, output read through the reader's buffer counts toward the output since
+/// the jump: the next stream identifier without the EOF chunk of the stream jumped into is
+/// corrupt.
+#[test]
+#[cfg_attr(miri, ignore = "48 KiB streams too slow for miri")]
+fn read_seeker_jump_buffered_block_then_identifier() {
+    const BS: usize = 16 << 10;
+    let (a, b) = (seek_test_data(2 * BS, 1), seek_test_data(BS, 2));
+    let sa = write_stream(&a, WriterBuilder::new().block_size(BS));
+    let sb = write_stream(&b, WriterBuilder::new().block_size(BS));
+    let idx = crate::index::index_stream(&[&sa[..], &sb].concat()[..]).unwrap();
+    let eof = find_chunk(&sa, 1, |t| t == CHUNK_TYPE_EOF);
+    let cut = [&sa[..eof], &sb].concat();
+    let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&cut)), &idx).unwrap();
+    // A jump to the second block of the first stream, read through the reader's buffer.
+    rs.seek(SeekFrom::Start(BS as u64)).unwrap();
+    let mut got = vec![0; BS];
+    rs.read_exact(&mut got[..1]).unwrap();
+    rs.read_exact(&mut got[1..]).unwrap();
+    assert!(got == a[BS..]);
+    let e = rs.read(&mut got).unwrap_err();
+    assert!(is_corrupt(&e), "{e}");
+}
+
 /// The decode buffer zero-fills only where it grows: an output overwrites the bytes of earlier
 /// ones, also after a smaller classic block, a dropped output, a reset, and with a content.
 #[test]
