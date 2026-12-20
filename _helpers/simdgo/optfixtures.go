@@ -38,6 +38,24 @@ const optDictInput = "textlike-2048"
 // optChunkInput has more operations than a chunk of 32768, as a chunk takes without the chunk options.
 const optChunkInput = "sparse-786432"
 
+// optPinned are blocks of sets at levels whose code the blocks above leave unpinned, on inputs where Go's choices show
+// it: LevelUltraSIMD's prices of the operations that maxlen splits, also with an op cost; the spill of big chunks with
+// the no-overlap budget; and LevelSmallestSIMD's prices of the literal runs and long matches that maxlen splits.
+var optPinned = []struct {
+	opts   string
+	input  string
+	levels []int
+}{
+	{"maxlen=1", "sawyer-65536", []int{9}},
+	{"maxlen=3", "sawyer-65536", []int{9}},
+	{"maxlen=3,opcost=2", "sawyer-65536", []int{9}},
+	{"maxlen=3,opcost=2", "sparse-65536", []int{9}},
+	{"bigchunks,noov=1", "sparse-524288", []int{4, 5, 6}},
+	{"opcost=4,maxlen=3", "dna-36864", []int{7}},
+	{"opcost=4,maxlen=3", "dna-81920", []int{7}},
+	{"maxlen=3", "sparse-200000", []int{7}},
+}
+
 const optManifestHeader = `# SIMD blocks of the Go encoder with encoder options, written by _helpers/simdgo built with -tags noasm against a
 # clean git archive of Go 511a7b2:
 #   simdgo-noasm optfixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/simd_opts.zip
@@ -153,6 +171,13 @@ func optFixtures(path string, text []byte) error {
 	for _, opts := range []string{"bigchunks", "smallchunks"} {
 		for _, level := range []int{4, 6, 7, 262} {
 			if err := block(optChunkInput, level, opts, "-"); err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range optPinned {
+		for _, level := range p.levels {
+			if err := block(p.input, level, p.opts, "-"); err != nil {
 				return err
 			}
 		}

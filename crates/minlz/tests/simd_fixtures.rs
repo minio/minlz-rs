@@ -447,6 +447,7 @@ fn input(name: &str, text: &[u8]) -> Vec<u8> {
         "sparse" => r.sparse(size),
         "sawyer" => r.sawyer(text, size),
         "mixed" => r.mixed(text, size),
+        "dna" => r.dna(size),
         _ => r.period_runs(
             kind.strip_prefix("period")
                 .and_then(|p| p.parse().ok())
@@ -507,6 +508,23 @@ impl Rng {
             }
             for _ in 0..1 + self.intn(8) {
                 b.extend_from_slice(&p);
+            }
+        }
+        b.truncate(size);
+        b
+    }
+
+    /// Random bases, and after the first 1000 one time in 50 a copy of 20 to 399 earlier ones
+    /// instead.
+    fn dna(&mut self, size: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        while b.len() < size {
+            if b.len() > 1000 && self.intn(50) == 0 {
+                let n = 20 + self.intn(380);
+                let s = self.intn(b.len() - n);
+                b.extend_from_within(s..s + n);
+            } else {
+                b.push(b"ACGT"[self.intn(4)]);
             }
         }
         b.truncate(size);
@@ -740,6 +758,7 @@ fn cross_inputs() -> Vec<(String, Vec<u8>)> {
         "period32",
         "period33",
         "period100",
+        "dna",
     ] {
         for size in sizes {
             let name = format!("{kind}-{size}");
