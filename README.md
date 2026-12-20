@@ -154,7 +154,8 @@ the rest of a stream and appends it to `dst`, decoding blocks concurrently
 straight into it. It can't continue from a block that `read` has returned only
 part of, so use it on a new or `reset` reader. When the compressed stream is in
 memory, `stream::append_decompressed(&mut dst, src, max, threads, builder)` does
-the same without a reader, and grows `dst` once. Both fail with
+the same without a reader, and grows `dst` once for all the blocks it reads
+before it decodes them. Both fail with
 `Error::TooLarge` if the output would be larger than `max` bytes (`None` for no
 limit); on an error, `dst` holds every block before the one that failed.
 

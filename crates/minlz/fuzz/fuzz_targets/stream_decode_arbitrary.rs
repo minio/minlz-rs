@@ -38,7 +38,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use minlz::stream::{ReaderBuilder, append_decompressed};
+use minlz::stream::{MAX_BLOCK_SIZE, ReaderBuilder, append_decompressed};
 
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 9 * 1024 * 1024 {
@@ -102,7 +102,7 @@ fuzz_target!(|data: &[u8]| {
     // A limit one byte below the output keeps every block but the last.
     if !out.is_empty() {
         // Read returns one whole block per call into a buffer that holds any block.
-        let (mut r, mut p, mut last) = (reader(), vec![0; 4 << 20], 0);
+        let (mut r, mut p, mut last) = (reader(), vec![0; MAX_BLOCK_SIZE], 0);
         while let Ok(n @ 1..) = r.read(&mut p) {
             last = n;
         }

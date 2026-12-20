@@ -578,7 +578,8 @@ impl<R: Read> Reader<R> {
     /// The buffers of each thread are sized for the largest block the reader
     /// accepts, [`ReaderBuilder::max_block_size`] until it has read a stream
     /// identifier. Setting that to the stream's block size uses less memory
-    /// with small blocks.
+    /// with small blocks. The reader keeps up to 64 MiB of them for its next
+    /// call, as [`append_to`](Self::append_to) does.
     ///
     /// `w` is written from a scoped thread, so it may be borrowed, such as `&mut Vec<u8>`.
     ///

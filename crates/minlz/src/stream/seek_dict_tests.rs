@@ -21,14 +21,14 @@ use std::sync::Arc;
 
 use super::dict_tests::{
     Cfg, Fixtures, block_chunk, check_err, chunk, dict_chunk, eof, id_chunk, is_corrupt,
-    is_missing, reader, records, remote_ref,
+    is_missing, reader, records, remote_ref, stream_err,
 };
 use super::format::{
     CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_EOF, CHUNK_TYPE_PADDING,
     CHUNK_TYPE_REMOTE_BLOCK_REF, MAGIC_BODY, make_dict_stream_header, make_stream_header,
     read_chunk_len,
 };
-use super::{ReadSeeker, Reader, ReaderBuilder};
+use super::{Error, ReadSeeker, Reader, ReaderBuilder};
 use crate::block::Level;
 use crate::dict::Dict;
 use crate::index::{CHUNK_TYPE_INDEX_DICT, Index, StreamInfo, index_stream};
@@ -131,15 +131,38 @@ fn entries(ix: &Index) -> Vec<(u64, u64)> {
 }
 
 /// The output of `file` read to its end from the uncompressed `off` with a reader that starts at
-/// an entry of `ix`.
+/// an entry of `ix`. If the start leaves no decoded bytes, `append_to` from there must give the
+/// same, and fail or succeed alike, with the same missing dictionary if one is (Go
+/// `testEntryRead`).
 fn entry_read(ix: &Arc<Index>, file: &[u8], off: u64, dicts: &[Dict]) -> io::Result<Vec<u8>> {
-    let mut r = ReaderBuilder::new().dicts(dicts.iter().cloned()).build_at(
-        Cursor::new(file),
-        ix.clone(),
-        off,
-    )?;
+    let new_reader = || {
+        ReaderBuilder::new().dicts(dicts.iter().cloned()).build_at(
+            Cursor::new(file),
+            ix.clone(),
+            off,
+        )
+    };
+    let mut r = new_reader()?;
+    let whole = r.decoded_pos == r.decoded.len();
     let mut got = Vec::new();
-    match r.read_to_end(&mut got) {
+    let res = r.read_to_end(&mut got);
+    if whole {
+        let mut app = Vec::new();
+        let ares = new_reader()?.append_to(&mut app, None, 2);
+        let missing = |e: &io::Error| match stream_err(e) {
+            Some(&Error::DictMissing(id)) => Some(id),
+            _ => None,
+        };
+        assert!(
+            ares.is_ok() == res.is_ok()
+                && app == got
+                && res.as_ref().err().map(missing) == ares.as_ref().err().map(missing),
+            "append_to from {off}: {} bytes, {ares:?}; read: {} bytes, {res:?}",
+            app.len(),
+            got.len()
+        );
+    }
+    match res {
         Ok(_) => Ok(got),
         Err(e) => Err(io::Error::new(e.kind(), PartialRead(got, e))),
     }
@@ -1108,6 +1131,7 @@ fn listed_stream_starts() {
                 "decode_concurrent",
                 r().decode_concurrent(io::sink(), 2).map(drop),
             ),
+            ("append_to", r().append_to(&mut Vec::new(), None, 2)),
             // A skip past the end fails at the end of the input.
             (
                 "skip",

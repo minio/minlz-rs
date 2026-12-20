@@ -242,7 +242,8 @@ pub(super) fn reader<'a>(stream: &'a [u8], dicts: &[Dict]) -> Reader<&'a [u8]> {
 }
 
 /// Checks that `stream` decodes to `want` with `dicts` from the application: with Read,
-/// decode_concurrent, and skips past blocks they don't decode (Go `testDictRead`).
+/// decode_concurrent, append_decompressed, append_to, and skips past blocks they don't decode
+/// (Go `testDictRead`).
 fn check_read(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
     let mut got = Vec::new();
     let res = reader(stream, dicts).read_to_end(&mut got);
@@ -258,6 +259,20 @@ fn check_read(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
         let res = reader(stream, dicts).decode_concurrent(&mut got, threads);
         res.unwrap_or_else(|e| panic!("{name}: decode_concurrent({threads}): {e}"));
         assert!(got == want, "{name}: decode_concurrent({threads})");
+    }
+    let mut got = Vec::new();
+    let b = ReaderBuilder::new().dicts(dicts.iter().cloned());
+    append_decompressed(&mut got, stream, None, 4, b)
+        .unwrap_or_else(|e| panic!("{name}: append_decompressed: {e}"));
+    assert!(got == want, "{name}: append_decompressed");
+    // After reset, append_to decodes SIMD blocks with a dictionary in the buffers it kept.
+    let mut r = reader(stream, dicts);
+    for api in ["append_to", "append_to after reset"] {
+        r.reset(stream);
+        let mut got = Vec::new();
+        r.append_to(&mut got, None, 4)
+            .unwrap_or_else(|e| panic!("{name}: {api}: {e}"));
+        assert!(got == want, "{name}: {api}");
     }
     for off in [want.len() / 3, want.len().saturating_sub(1)] {
         let mut r = reader(stream, dicts);

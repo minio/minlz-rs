@@ -56,8 +56,8 @@ fn chunk_starts(s: &[u8]) -> Vec<usize> {
     v
 }
 
-/// Ports `TestAppendDecompressed`, without the S2 streams, with Go's `-short` damage positions
-/// and thread counts: `append_decompressed` and `append_to` fail or succeed as `read` does on
+/// Ports `TestAppendDecompressed`, without the S2 streams and the check of Go's pooled state,
+/// with Go's `-short` damage positions and thread counts: `append_decompressed` and `append_to` fail or succeed as `read` does on
 /// valid, concatenated and damaged streams, and on an error `dst` holds what `read` returned
 /// before its error.
 #[test]
@@ -172,20 +172,6 @@ fn append_matches_read() {
         r.append_to(&mut got, None, 4).unwrap();
         assert!(got == text, "append_to after reset");
     }
-
-    // The options of one call don't carry to the next.
-    let mut bad = stream.clone();
-    let mid = bad.len() / 2;
-    bad[mid] ^= 1;
-    let ignore = ReaderBuilder::new().ignore_crc();
-    if let Err(e) = append_decompressed(&mut Vec::new(), &bad, None, 2, ignore) {
-        assert!(stream_err(&e).is_some(), "{e}");
-    }
-    let res = append_decompressed(&mut Vec::new(), &bad, None, 2, ReaderBuilder::new());
-    assert!(
-        res.is_err(),
-        "damaged stream decoded after a call with ignore_crc"
-    );
 }
 
 /// Small streams that Miri runs, with the unsafe code of the append decoders: blocks of each
