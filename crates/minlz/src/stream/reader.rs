@@ -38,8 +38,8 @@ use super::format::{
     CHUNK_TYPE_STREAM_IDENTIFIER, CHUNK_TYPE_UNCOMPRESSED_DATA, DICT_ID_SIZE, MAGIC_BODY,
     MAGIC_BODY_LEN, MAX_BLOCK_SIZE, MAX_NON_SKIPPABLE_CHUNK, MAX_STREAM_ID_LEN,
     MAX_USER_NON_SKIPPABLE_CHUNK, MAX_VARINT_LEN_64, MIN_USER_NON_SKIPPABLE_CHUNK,
-    MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, StreamId, get_uvarint, parse_stream_id,
-    read_chunk_len, read_u32_le,
+    MIN_USER_SKIPPABLE_CHUNK, SIMD_HASH_SIZE, StreamId, get_uvarint, non_skippable,
+    parse_stream_id, read_chunk_len, read_u32_le,
 };
 use super::mt_pool::Pooled;
 use super::seek::Seeking;
@@ -134,6 +134,8 @@ impl ReaderBuilder {
     /// The callback receives `(id, payload)` and returns an [`io::Result`].
     /// An `Err` aborts decoding and is surfaced via the next read.
     /// An `id` outside `0x80..=0xfd` makes [`build`](Self::build) fail.
+    /// Non-skippable chunks (`0xc0..=0xfd`) are corrupt outside a stream, before its identifier
+    /// or after its EOF chunk, also with a callback (`SPEC.md` 4.6).
     ///
     /// # Example
     ///
@@ -293,9 +295,6 @@ pub struct Reader<R> {
     /// The last dictionaries the resolver returned, newest last.
     resolved: Vec<Dict>,
     pub(super) max_dict_size: usize,
-    /// The compressed offset of the next chunk: from where the reader started, or after a start
-    /// at an index entry from offset 0 of the source.
-    pub(super) cpos: u64,
     /// Set after a start at an index entry that skipped the identifier of its stream, until the
     /// next identifier or EOF chunk: an identifier may then follow before any output, where the
     /// stream it starts in is found to have no EOF chunk (`SPEC.md` 4.6).
@@ -337,7 +336,6 @@ impl<R: Read> Reader<R> {
             resolver: b.resolver,
             resolved: Vec::new(),
             max_dict_size: b.max_dict_size,
-            cpos: 0,
             jumped: false,
             seeking: None,
         }
@@ -350,7 +348,6 @@ impl<R: Read> Reader<R> {
         self.dict = None;
         self.want_dict = false;
         self.last_dict = None;
-        self.cpos = 0;
         self.jumped = false;
         self.seeking = None;
         self.decoded_pos = 0;
@@ -427,9 +424,6 @@ impl<R: Read> Reader<R> {
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
                 Ok(ReadOutcome::Eof) => {
-                    if let Err(e) = self.listed_end() {
-                        return self.set_io_err(e);
-                    }
                     let e = io::Error::from(io::ErrorKind::UnexpectedEof);
                     let cloned = clone_io_err(&e);
                     self.err = Some(e);
@@ -444,7 +438,7 @@ impl<R: Read> Reader<R> {
             if !self.header_read {
                 if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                     self.header_read = true;
-                } else if chunk_type <= MAX_NON_SKIPPABLE_CHUNK && chunk_type != CHUNK_TYPE_EOF {
+                } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
                     return self.set_err::<()>(Error::Corrupt);
                 }
             }
@@ -466,7 +460,6 @@ impl<R: Read> Reader<R> {
             if let Err(e) = res {
                 return self.set_io_err::<()>(e);
             }
-            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
         }
         Ok(())
     }
@@ -625,12 +618,7 @@ impl<R: Read> Reader<R> {
             }
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
-                Ok(ReadOutcome::Eof) => {
-                    return self
-                        .listed_end()
-                        .map(|()| false)
-                        .or_else(|e| self.set_io_err(e));
-                }
+                Ok(ReadOutcome::Eof) => return Ok(false),
                 Ok(ReadOutcome::Ok) => {}
                 Err(e) => return self.set_io_err(e),
             }
@@ -640,7 +628,7 @@ impl<R: Read> Reader<R> {
             if !self.header_read {
                 if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                     self.header_read = true;
-                } else if chunk_type <= MAX_NON_SKIPPABLE_CHUNK && chunk_type != CHUNK_TYPE_EOF {
+                } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
                     return self.set_err::<()>(Error::Corrupt).map(|_| false);
                 }
             }
@@ -660,7 +648,6 @@ impl<R: Read> Reader<R> {
             if let Err(e) = res {
                 return self.set_io_err::<()>(e).map(|_| false);
             }
-            self.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
             // Else loop: either decoded was populated (top-of-loop returns
             // Ok(true)) or this was a metadata chunk and we read another.
         }
@@ -877,24 +864,11 @@ impl<R: Read> Reader<R> {
         }
         let mut tmp = [0u8; MAX_STREAM_ID_LEN];
         let body = read_stream_identifier_body(&mut self.r, chunk_len, &mut tmp)?;
-        if let Some(s) = self.seeking.as_mut().filter(|s| s.listed) {
-            s.check_stream_id(self.cpos, body)?;
-        }
         let id = parse_minlz_stream_id(body, self.max_block_user)?;
         (self.simd, self.max_block) = (id.simd, id.max_block);
         (self.dict, self.want_dict) = (None, id.dict);
         (self.expect_eof, self.jumped) = (true, false);
         Ok(())
-    }
-
-    /// At the end of the input after a start at an entry of an index that lists streams: a
-    /// listed stream after the last identifier read had none at its position, also one at or
-    /// after the end (`SPEC_DICT.md` A.3, Go `listedEnd`).
-    pub(super) fn listed_end(&self) -> Result<()> {
-        match &self.seeking {
-            Some(s) if s.listed && s.passed_listed(u64::MAX) => Err(Error::Corrupt.into()),
-            _ => Ok(()),
-        }
     }
 
     fn handle_skippable(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
@@ -958,12 +932,7 @@ impl<R: Read> Reader<R> {
     /// first of these chunks to the EOF chunk, the stream is read as between streams, where
     /// blocks are corrupt. So no block decodes without its dictionary.
     pub(super) fn dict_chunk(&mut self, t: u8) -> Result<()> {
-        // A listed stream has its dictionary chunk (A.3).
-        let listed = self.seeking.as_ref().is_some_and(|s| s.listed_at.is_some());
-        if self.want_dict
-            && (t == CHUNK_TYPE_SEARCH_INFO || t == CHUNK_TYPE_REMOTE_BLOCK_REF)
-            && !listed
-        {
+        if self.want_dict && (t == CHUNK_TYPE_SEARCH_INFO || t == CHUNK_TYPE_REMOTE_BLOCK_REF) {
             self.header_read = false;
             return Ok(());
         }
@@ -989,14 +958,9 @@ impl<R: Read> Reader<R> {
     }
 
     /// Reads a dictionary chunk of type `t` and `n` bytes, whose dictionary is that of the stream
-    /// (Go `readDict`). The chunk of a listed stream must be the listed one (`SPEC_DICT.md` A.3).
+    /// (Go `readDict`).
     pub(super) fn read_dict(&mut self, t: u8, n: usize) -> Result<()> {
         self.want_dict = false;
-        let at = self.seeking.as_mut().and_then(|s| s.listed_at.take());
-        let size = (t == CHUNK_TYPE_DICT).then_some(CHUNK_HEADER_SIZE + n);
-        if at.is_some_and(|s| s.dict_chunk_size() != size) {
-            return Err(Error::Corrupt.into());
-        }
         let d = if t == CHUNK_TYPE_DICT {
             self.embedded_dict(n)?
         } else {
@@ -1005,15 +969,8 @@ impl<R: Read> Reader<R> {
             }
             let mut id = [0; DICT_ID_SIZE];
             read_exact_or_corrupt(&mut self.r, &mut id)?;
-            let id = u64::from_le_bytes(id);
-            if at.is_some_and(|s| s.dict_id() != Some(id)) {
-                return Err(Error::Corrupt.into());
-            }
-            self.app_dict(id)?
+            self.app_dict(u64::from_le_bytes(id))?
         };
-        if at.is_some_and(|s| s.dict_id() != Some(d.id())) {
-            return Err(Error::Corrupt.into());
-        }
         self.dict = Some(d);
         Ok(())
     }

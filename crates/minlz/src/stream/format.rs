@@ -89,6 +89,12 @@ pub(crate) const STREAM_HEADER_LEN: usize = CHUNK_HEADER_SIZE + MAGIC_BODY_LEN;
 /// Maximum encoded form of a uvarint(u64).
 pub(crate) const MAX_VARINT_LEN_64: usize = 10;
 
+/// Reports whether chunk type `t` is non-skippable: reserved or user (`SPEC.md` 4.8, 4.11).
+pub(crate) fn non_skippable(t: u8) -> bool {
+    t <= MAX_NON_SKIPPABLE_CHUNK
+        || (MIN_USER_NON_SKIPPABLE_CHUNK..=MAX_USER_NON_SKIPPABLE_CHUNK).contains(&t)
+}
+
 /// Map a block size (a power of two between [`MIN_BLOCK_SIZE`] and
 /// [`MAX_BLOCK_SIZE`]) to the indicator byte stored in the stream header.
 ///

@@ -38,7 +38,7 @@ use super::format::{
     CHUNK_TYPE_MINLZ_SIMD, CHUNK_TYPE_REMOTE_BLOCK_REF, CHUNK_TYPE_STREAM_IDENTIFIER,
     CHUNK_TYPE_UNCOMPRESSED_DATA, MAX_BLOCK_SIZE, MAX_NON_SKIPPABLE_CHUNK,
     MAX_USER_NON_SKIPPABLE_CHUNK, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK,
-    read_chunk_len, read_u32_le,
+    non_skippable, read_chunk_len, read_u32_le,
 };
 use super::mt_pool::BufferPool;
 use super::reader::{
@@ -169,7 +169,7 @@ fn dispatch_loop<R: Read>(
         }
         let mut hdr = [0u8; CHUNK_HEADER_SIZE];
         match read_full_or_eof(&mut reader.r, &mut hdr, !reader.expect_eof)? {
-            ReadOutcome::Eof => return reader.listed_end(),
+            ReadOutcome::Eof => return Ok(()),
             ReadOutcome::Ok => {}
         }
         let chunk_type = hdr[0];
@@ -178,7 +178,7 @@ fn dispatch_loop<R: Read>(
         if !reader.header_read {
             if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                 reader.header_read = true;
-            } else if chunk_type <= MAX_NON_SKIPPABLE_CHUNK && chunk_type != CHUNK_TYPE_EOF {
+            } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
                 return Err(io::Error::from(Error::Corrupt));
             }
         }
@@ -309,7 +309,6 @@ fn dispatch_loop<R: Read>(
                 handle_skippable_dispatch(reader, chunk_type, chunk_len)?;
             }
         }
-        reader.cpos += (CHUNK_HEADER_SIZE + chunk_len) as u64;
     }
 }
 

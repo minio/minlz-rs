@@ -25,7 +25,10 @@ use crate::stream::format::{
     MAX_STREAM_ID_LEN, STREAM_FLAG_SIMD, get_uvarint, make_stream_header, put_uvarint,
     read_chunk_len,
 };
-use crate::stream::{Error, MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, WriterBuilder};
+use crate::stream::{
+    Error, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, MtWriterBuilder, ReadSeeker,
+    Reader, ReaderBuilder, WriterBuilder,
+};
 
 // -------------------- builders --------------------
 
@@ -438,6 +441,83 @@ fn user_chunk_callback_error_aborts_decode() {
     let mut buf = Vec::new();
     let err = { reader }.read_to_end(&mut buf).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
+/// Readers stop at a non-skippable user chunk outside a stream, also with a callback, while they
+/// read a skippable chunk there, and a non-skippable user chunk with a callback in a stream.
+/// `index_stream` has no callbacks, so it stops at a non-skippable user chunk anywhere (Go
+/// `TestNonSkippableUserChunk`).
+#[test]
+#[cfg_attr(miri, ignore = "16 MiB index_stream buffers are slow under miri")]
+fn non_skippable_user_chunk() {
+    use io::ErrorKind::{InvalidData, Unsupported};
+    let (skippable, non_skippable) = (MIN_USER_SKIPPABLE_CHUNK, MIN_USER_NON_SKIPPABLE_CHUNK);
+    let data = seek_test_data(64 << 10, 1);
+    let a = write_stream(&data, WriterBuilder::new());
+    let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+    w.write_all(&data).unwrap();
+    w.add_user_chunk(non_skippable, b"chunk").unwrap();
+    let in_stream = w.finish().unwrap();
+    let chunk = |id: u8| [id, 1, 0, 0, 0];
+    let reader = |s: &[u8]| {
+        ReaderBuilder::new()
+            .user_chunk_callback(skippable, |_, _| Ok(()))
+            .user_chunk_callback(non_skippable, |_, _| Ok(()))
+            .build(Cursor::new(s.to_vec()))
+            .unwrap()
+    };
+    let want = data.repeat(2);
+    // Whether readers with callbacks read the stream, and the error of index_stream.
+    for (name, s, read, index) in [
+        (
+            "non-skippable in a stream",
+            [&in_stream[..], &a].concat(),
+            true,
+            Some(Unsupported),
+        ),
+        (
+            "skippable after EOF",
+            [&a[..], &chunk(skippable), &a].concat(),
+            true,
+            None,
+        ),
+        (
+            "non-skippable after EOF",
+            [&a[..], &chunk(non_skippable), &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+        (
+            "non-skippable first",
+            [&chunk(non_skippable)[..], &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+    ] {
+        let e = crate::index::index_stream(&s[..]).err();
+        assert_eq!(e.map(|e| e.kind()), index, "{name}: index_stream");
+        let mut got = Vec::new();
+        let read_all = reader(&s[..]).read_to_end(&mut got).map(|_| got);
+        let conc = reader(&s[..])
+            .decode_concurrent(Vec::new(), 2)
+            .map(|c| c.writer);
+        // A skip of all the output leaves nothing to read.
+        let mut r = reader(&s[..]);
+        let skip = r.skip(want.len() as u64).and_then(|()| {
+            let mut rest = want.clone();
+            r.read_to_end(&mut rest).map(|_| rest)
+        });
+        for (api, res) in [
+            ("Read", read_all),
+            ("decode_concurrent", conc),
+            ("skip", skip),
+        ] {
+            match res {
+                Ok(got) => assert!(read && got == want, "{name}, {api}: {} bytes", got.len()),
+                Err(e) => assert!(!read && is_corrupt(&e), "{name}, {api}: {e}"),
+            }
+        }
+    }
 }
 
 // -------------------- options --------------------
@@ -908,6 +988,20 @@ fn reader_empty_stream() {
         .finish()
         .unwrap();
     assert!(mt == empty, "MtWriter: {mt:x?}");
+    // Encoders always emit the EOF chunk (SPEC.md 4.6), also with nothing written or flushed.
+    for flush in [false, true] {
+        let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+        let mut m = MtWriterBuilder::new()
+            .concurrency(2)
+            .build(Vec::new())
+            .unwrap();
+        if flush {
+            w.flush().unwrap();
+            m.flush().unwrap();
+        }
+        assert_eq!(w.finish().unwrap(), empty, "Writer, flush {flush}");
+        assert_eq!(m.finish().unwrap(), empty, "MtWriter, flush {flush}");
+    }
     let (_, idx) = WriterBuilder::new()
         .padding(64)
         .build(Vec::new())

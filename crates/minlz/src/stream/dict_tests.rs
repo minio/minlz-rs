@@ -28,7 +28,9 @@ use super::format::{
     CHUNK_TYPE_UNCOMPRESSED_DATA, SIMD_HASH_SIZE, get_uvarint, make_dict_stream_header,
     make_stream_header, put_uvarint, read_chunk_len,
 };
-use super::{Error, MtWriterBuilder, Reader, ReaderBuilder, WriterBuilder};
+use super::{
+    Error, MIN_USER_NON_SKIPPABLE_CHUNK, MtWriterBuilder, Reader, ReaderBuilder, WriterBuilder,
+};
 use crate::Error as BlockError;
 use crate::block::{self, Level};
 use crate::dict::{Dict, IdDisplay};
@@ -460,7 +462,7 @@ fn dict_chunks() {
         ("flag then end", hdr.clone()),
         // After a sidecar's identifier: a chunk other than 0x44, or the end, before the first
         // 0x47 chunk; a first 0x47 chunk without the reference to the dictionary chunk; after
-        // it, a chunk of type 0x00-0x3f other than an EOF chunk.
+        // it, a non-skippable chunk other than an EOF chunk.
         ("sidecar reference", [&hdr[..], &rf, &unc, &eof3].concat()),
         (
             "search info, a block",
@@ -554,6 +556,14 @@ fn dict_chunks() {
             ReaderBuilder::new().dicts([d.clone()])
         });
     }
+    // A non-skippable user chunk after the reference, also with a callback for it.
+    let user = chunk(MIN_USER_NON_SKIPPABLE_CHUNK, &[]);
+    let after_ref = [&hdr[..], &rf, &user, &eof(0)].concat();
+    check_err("user chunk after reference", &after_ref, is_corrupt, || {
+        ReaderBuilder::new()
+            .dicts([d.clone()])
+            .user_chunk_callback(MIN_USER_NON_SKIPPABLE_CHUNK, |_, _| Ok(()))
+    });
     // The reader's limit on embedded dictionaries.
     let too_large = [&hdr[..], &dict_chunk(&big), &c3, &eof3].concat();
     check_err("too large", &too_large, is_dict_too_large, || {

@@ -30,7 +30,8 @@ use crate::dict::{
     SIMD_PHRASE_BLOCK_TYPE,
 };
 use crate::stream::{
-    Error as StreamError, MAX_BLOCK_SIZE, MAX_STREAM_ID_LEN, MAX_USER_CHUNK_SIZE, parse_stream_id,
+    Error as StreamError, MAX_BLOCK_SIZE, MAX_STREAM_ID_LEN, MAX_USER_CHUNK_SIZE, non_skippable,
+    parse_stream_id,
 };
 
 /// Errors from index parsing and construction. The public API returns them as [`io::Error`]s:
@@ -108,7 +109,6 @@ const CHUNK_TYPE_DICT_ID: u8 = 0x22;
 const CHUNK_TYPE_SEARCH_INFO: u8 = 0x44;
 const CHUNK_TYPE_REMOTE_BLOCK_REF: u8 = 0x47;
 const CHUNK_TYPE_STREAM_IDENTIFIER: u8 = 0xff;
-const MAX_NON_SKIPPABLE_CHUNK: u8 = 0x3f;
 const CHUNK_HEADER_SIZE: usize = 4;
 const CHECKSUM_SIZE: usize = 4;
 const SIMD_HASH_SIZE: usize = 8;
@@ -528,13 +528,6 @@ impl Index {
     /// the implicit entry 0, 0 of that index, which needs no listed stream (`SPEC_DICT.md` 3.4).
     pub(crate) fn link_start(&self, c: u64) -> bool {
         self.links.binary_search_by_key(&c, |l| l.c).is_ok()
-    }
-
-    /// The start of the data of the joined index after the one of compressed offset `c`, or
-    /// `u64::MAX`.
-    pub(crate) fn next_link(&self, c: u64) -> u64 {
-        let n = self.links.partition_point(|l| l.c <= c);
-        self.links.get(n).map_or(u64::MAX, |l| l.c)
     }
 
     /// Reduce entry count to ≤ 65 535 by dropping entries while widening
@@ -1188,6 +1181,10 @@ fn entry_streams(held: &mut Vec<StreamInfo>, offs: &[OffsetPair]) {
 /// the index lists the stream of each entry, in a 0x41 chunk (`SPEC_DICT.md` 3.4). It then has no
 /// entries in S2 and Snappy streams, which it can't list.
 ///
+/// It takes no user chunk callbacks, so it fails at non-skippable chunks, reserved (`0x00..=0x3f`)
+/// or user (`0xc0..=0xfd`): with [`io::ErrorKind::Unsupported`] in a stream, and with
+/// [`io::ErrorKind::InvalidData`] outside one, where they are corrupt (`SPEC.md` 4.6).
+///
 /// Matches Go `IndexStream`.
 ///
 /// # Example
@@ -1259,7 +1256,7 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
         let chunk_type = hdr[0];
         if !read_header {
             if chunk_type != CHUNK_TYPE_STREAM_IDENTIFIER && chunk_type != CHUNK_TYPE_EOF {
-                return Err(Error::BadFormat("missing stream identifier").into());
+                return Err(Error::Invalid("missing stream identifier").into());
             }
             read_header = true;
         }
@@ -1438,10 +1435,17 @@ pub fn index_stream<R: Read>(mut r: R) -> io::Result<Vec<u8>> {
                 }
                 (dict, ended, want_eof, stream_start) = (None, true, false, uncomp_pos);
             }
-            t if t <= MAX_NON_SKIPPABLE_CHUNK => {
-                return Err(Error::BadFormat("reserved unskippable chunk").into());
+            // No callback reads user chunks here, so non-skippable chunks are unsupported, and
+            // corrupt outside a stream (SPEC.md 4.6).
+            t if non_skippable(t) => {
+                return Err(if ended {
+                    Error::Invalid("non-skippable chunk outside a stream")
+                } else {
+                    Error::BadFormat("non-skippable chunk")
+                }
+                .into());
             }
-            _ => {} // skippable / padding / user chunks
+            _ => {} // skippable chunks and padding
         }
     }
 }

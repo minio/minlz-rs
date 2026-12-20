@@ -76,7 +76,7 @@ pub use format::{
     MAX_USER_CHUNK_SIZE, MAX_USER_NON_SKIPPABLE_CHUNK, MAX_USER_SKIPPABLE_CHUNK, MIN_BLOCK_SIZE,
     MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK,
 };
-pub(crate) use format::{MAX_STREAM_ID_LEN, parse_stream_id};
+pub(crate) use format::{MAX_STREAM_ID_LEN, non_skippable, parse_stream_id};
 pub use mt_reader::ConcurrentDecode;
 pub use mt_writer::{MtWriter, MtWriterBuilder};
 pub use reader::{Reader, ReaderBuilder, UserChunkCb};

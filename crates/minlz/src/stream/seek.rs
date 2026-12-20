@@ -26,11 +26,10 @@ use std::sync::Arc;
 
 use crate::dict::{self, Dict};
 use crate::index::{
-    CHUNK_TYPE_INDEX, CHUNK_TYPE_INDEX_DICT, Index, LEGACY_INDEX_CHUNK, StreamInfo,
-    restore_index_headers,
+    CHUNK_TYPE_INDEX, CHUNK_TYPE_INDEX_DICT, Index, LEGACY_INDEX_CHUNK, restore_index_headers,
 };
 
-use super::error::{Error, Result};
+use super::error::Error;
 use super::format::{
     CHUNK_HEADER_SIZE, CHUNK_TYPE_DICT, CHUNK_TYPE_DICT_ID, CHUNK_TYPE_STREAM_IDENTIFIER,
     MAGIC_BODY, read_chunk_len,
@@ -49,9 +48,8 @@ const INDEX_DICT_HEADER: &[u8; 6] = b"mZIDx\x00";
 /// The most dictionaries of 0x21 chunks that a reader keeps for later starts in their streams.
 const MAX_SEEK_DICTS: usize = 8;
 
-/// What a reader that starts at index entries knows of the file: the index, the listed streams it
-/// has checked, and while it reads on from a start, the streams it reads against those the index
-/// lists (Go `indexReads` and `Reader.listed*`).
+/// What a reader that starts at index entries knows of the file: the index, and the listed streams
+/// it has checked (Go `indexReads`).
 pub(super) struct Seeking {
     pub(super) index: Arc<Index>,
     /// The listed streams whose identifier and dictionary chunk were read and checked.
@@ -59,83 +57,16 @@ pub(super) struct Seeking {
     /// The dictionaries of the 0x21 chunks of up to [`MAX_SEEK_DICTS`] checked streams, by
     /// stream, for later starts in them.
     pub(super) dicts: Vec<(usize, Dict)>,
-    /// Set after a start at an entry of an index that lists streams, until the next start: the
-    /// reader then checks the streams it reads against those that the index lists
-    /// (`SPEC_DICT.md` 3.4).
-    pub(super) listed: bool,
-    /// The listed stream with a dictionary whose identifier the reader read last, until its
-    /// dictionary chunk.
-    pub(super) listed_at: Option<StreamInfo>,
-    /// The compressed offset of the start, or after that of the last identifier read since: a
-    /// listed stream from there to the next identifier, or the end of the input, has no
-    /// identifier at its position.
-    listed_from: u64,
 }
 
 impl Seeking {
-    /// The state of a reader with `index`, which reads on from where it is: no entry of the index
-    /// started it, so until a start it checks no streams against it.
+    /// The state of a reader with `index`.
     pub(super) fn new(index: Arc<Index>) -> Box<Seeking> {
         Box::new(Seeking {
             checked: vec![false; index.streams().len()],
             index,
             dicts: Vec::new(),
-            listed: false,
-            listed_at: None,
-            listed_from: 0,
         })
-    }
-
-    /// Reports whether a listed stream starts from `listed_from` up to the compressed offset `c`,
-    /// where the reader read no stream identifier (Go `passedListed`).
-    pub(super) fn passed_listed(&self, c: u64) -> bool {
-        c > 0
-            && self
-                .index
-                .stream_at(c - 1)
-                .is_some_and(|k| self.index.streams()[k].offset() >= self.listed_from)
-    }
-
-    /// Checks the stream identifier with the body `b` at the compressed offset `pos`, which the
-    /// reader has just read after a start at an entry of an index that lists streams (Go
-    /// `checkStreamID`): at a listed offset, it must be the listed one, and after one that isn't
-    /// listed, no stored entry may come before the next listed offset. No listed offset may come
-    /// before it since the last identifier read or the start (`SPEC_DICT.md` A.3).
-    pub(super) fn check_stream_id(&mut self, pos: u64, b: &[u8]) -> Result<()> {
-        self.listed_at = None;
-        if self.passed_listed(pos) {
-            return Err(Error::Corrupt.into());
-        }
-        self.listed_from = pos + 1;
-        let ix = &self.index;
-        if ix.lenient(pos) {
-            return Ok(());
-        }
-        let ss = ix.streams();
-        let k = ix.stream_at(pos);
-        if let Some(s) = k.map(|k| &ss[k]).filter(|s| s.offset() == pos) {
-            if &b[..MAGIC_BODY.len()] != MAGIC_BODY || &b[MAGIC_BODY.len()..] != s.identifier() {
-                return Err(Error::Corrupt.into());
-            }
-            self.listed_at = s.dict_id().map(|_| *s);
-            return Ok(());
-        }
-        // The entries of the next joined index are those of its own streams.
-        let next_k = k.map_or(0, |k| k + 1);
-        let next = ss
-            .get(next_k)
-            .map_or(u64::MAX, |s| s.offset())
-            .min(ix.next_link(pos));
-        let offs = ix.offsets();
-        let mut n = offs.partition_point(|o| o.compressed < pos);
-        // At the start of a joined index, the entry is its implicit one, which is not stored.
-        if offs.get(n).is_some_and(|o| o.compressed == pos) && ix.link_start(pos) {
-            n += 1;
-        }
-        if offs.get(n).is_some_and(|o| o.compressed < next) {
-            return Err(Error::Corrupt.into());
-        }
-        Ok(())
     }
 }
 
@@ -150,8 +81,9 @@ impl ReaderBuilder {
     /// [`Error::Corrupt`] if they are not what the index lists (`SPEC_DICT.md` 3.4). A stream that
     /// names its dictionary by ID needs it from [`dicts`](Self::dicts) or the
     /// [resolver](Self::dict_resolver), else this fails with [`Error::DictMissing`]. Entries of
-    /// indexes that list no streams start as after a seek of a [`ReadSeeker`]. The index is
-    /// shared, so many readers can start in one file.
+    /// indexes that list no streams start as after a seek of a [`ReadSeeker`]. From the entry on,
+    /// it reads as a reader from the start of the file does: it checks no later stream against
+    /// the index. The index is shared, so many readers can start in one file.
     ///
     /// # Errors
     /// [`io::ErrorKind::UnexpectedEof`] for an `offset` past the end that the index knows, the
@@ -208,13 +140,11 @@ impl<R: Read + Seek> Reader<R> {
         let exact = c == s.offset();
         let c = if exact { c + s.start_len() } else { c };
         self.r.seek(SeekFrom::Start(c))?;
-        let sk = self.seeking.as_mut().expect("seeking");
-        (sk.listed, sk.listed_at, sk.listed_from) = (true, None, c);
         (self.dict, self.want_dict) = (d, false);
         (self.max_block, self.simd) = (s.max_block_size(), s.simd());
         (self.header_read, self.expect_eof, self.jumped) = (true, true, !exact);
         self.stream_start = if exact { u..=u } else { 0..=u };
-        self.start_at(c, u);
+        self.start_at(u);
         Ok(())
     }
 
@@ -233,22 +163,15 @@ impl<R: Read + Seek> Reader<R> {
         // Until the next identifier there is no dictionary, so blocks that use one are corrupt
         // (`SPEC_DICT.md` 3.4: entries of a 0x40 index).
         (self.dict, self.want_dict) = (None, false);
-        // Only the skipped identifier goes unchecked: check_stream_id exempts the data of joined
-        // indexes that list no streams.
-        let sk = self.seeking.as_mut().expect("seeking");
-        sk.listed = !sk.index.streams().is_empty();
-        (sk.listed_at, sk.listed_from) = (None, c);
-        self.start_at(c, u);
+        self.start_at(u);
         Ok(())
     }
 
-    /// Drops the decoded block, so the next chunk, at the compressed `c`, starts at the
-    /// uncompressed `u`.
-    fn start_at(&mut self, c: u64, u: u64) {
+    /// Drops the decoded block, so the next chunk starts at the uncompressed `u`.
+    fn start_at(&mut self, u: u64) {
         self.decoded.clear();
         self.decoded_pos = 0;
         self.block_start = u;
-        self.cpos = c;
     }
 
     /// Returns the dictionary of listed stream `k`, which a decoder that starts in the stream
@@ -447,9 +370,6 @@ impl<R: Read + Seek> ReadSeeker<R> {
     ///   minus the 4-byte chunk header, the `"s2idx\x00"` header, the
     ///   stored 4-byte size, and the `"\x00xdi2s"` trailer (~20 bytes
     ///   smaller).  Useful for sidecar storage.
-    ///
-    /// Reads go on from where `reader` is, which no entry of the index started: until a seek,
-    /// they check no streams against it.
     pub fn with_index(mut reader: Reader<R>, index_bytes: &[u8]) -> io::Result<Self> {
         let mut index = Index::default();
         if looks_like_full_index_chunk(index_bytes) {
@@ -596,7 +516,7 @@ impl<R: Read + Seek> ReadSeeker<R> {
             if self.seek_index(pos).is_err() {
                 self.reader.err = Some(clone_io_err(&e));
                 if stopped.as_ref().is_some_and(is_dict_missing) {
-                    self.reader.start_at(self.reader.cpos, pos);
+                    self.reader.start_at(pos);
                     self.reader.err = stopped.as_ref().map(clone_io_err);
                 }
             }

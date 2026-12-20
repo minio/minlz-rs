@@ -678,7 +678,6 @@ fn join_entries() {
     assert_eq!(j.find_entry(2 << 20).unwrap().stream, None);
     let e = j.find_entry(3 << 20).unwrap();
     assert_eq!(e.stream.map(StreamInfo::offset), Some(2200));
-    assert_eq!((j.next_link(500), j.next_link(2000)), (2000, u64::MAX));
     // Entries past the data of their index are corrupt.
     let bad = load(&index41(900, &ss[..2], &[0, 950]));
     assert!(join(&[(bad, 0)], 900, 2).is_err());
@@ -777,7 +776,8 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// `index_stream` checks the stream structure that `SPEC_DICT.md` A.3 adds, and the block sizes
-/// and EOF chunks as Go's rewritten `IndexStream` does. The streams have 64 KiB blocks.
+/// and EOF chunks as Go's rewritten `IndexStream` does, and non-skippable chunks. The streams have
+/// 64 KiB blocks.
 #[test]
 #[cfg_attr(miri, ignore = "16 MiB index_stream buffers are slow under miri")]
 fn index_stream_dict_checks() {
@@ -1071,6 +1071,23 @@ fn index_stream_dict_checks() {
         (
             "block in a sidecar before its reference",
             cat(&[&id, &search, &stored(10)]),
+            Err(Corrupt),
+        ),
+        // No callback reads non-skippable chunks, which are corrupt outside a stream (SPEC.md
+        // 4.6), as after the reference of a sidecar.
+        (
+            "reserved chunk",
+            cat(&[&pid, &chunk(0x04, &[0]), &eof(0)]),
+            Err(Unsupported),
+        ),
+        (
+            "reserved chunk after the EOF chunk",
+            cat(&[&pid, &eof(0), &chunk(0x04, &[0])]),
+            Err(Corrupt),
+        ),
+        (
+            "user chunk in a sidecar",
+            cat(&[&id, &reference(max as u64), &chunk(0xc0, &[0]), &eof(0)]),
             Err(Corrupt),
         ),
         // Identifiers of later versions.

@@ -49,6 +49,8 @@ for random access).  The format is specified in the Go repository's
   post-hoc with `index::index_stream` over a sequential reader.
 - **User-defined chunks** — embed metadata inline in a stream
   (chunk IDs 0x80–0xFD, skippable and non-skippable).
+  `index::index_stream` takes no callbacks, so it returns an error on
+  non-skippable ones.
 - **CRC32C and XXH3** — CRC32C is hardware-accelerated on x86_64
   (SSE4.2) and aarch64 (CRC32 extension), with a portable table
   fallback.  XXH3-64 is built in (AVX-512, AVX2 or SSE2 on x86_64,

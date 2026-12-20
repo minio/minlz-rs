@@ -342,9 +342,8 @@ fn seek_dict_mixed() {
     let mut got = Vec::new();
     rs.read_to_end(&mut got).unwrap();
     assert!(got == want[off as usize..], "read on from {off}");
-    // A reader that loads another index reads on as from no entry of it: after a start in stream
-    // 0, a 0x40 index with entries in stream 1 doesn't make the read into stream 1 report a stream
-    // with entries that it doesn't list.
+    // A reader that loads another index reads on as before: after a start in stream 0, a 0x40
+    // index with entries in stream 1 plays no part in the read into stream 1.
     let in1: Vec<(u64, u64)> = entries(&ix)
         .into_iter()
         .filter(|&(c, _)| c >= cstarts[1] && c < cstarts[2])
@@ -390,72 +389,97 @@ fn seek_dict_mixed() {
         );
     }
 
-    // Tampered indexes: a listed stream whose start differs, or a stream with entries left out.
+    // Tampered indexes: a listed stream whose start differs, or a stream with entries left out, is
+    // corrupt to a seek into it. A read from an entry before it reads on as from the start of the
+    // file, whatever the index lists.
     let all = entries(&ix);
     let in_k = |k: usize| starts[k] + 50000;
     type Streams = Vec<(u64, Vec<u8>, Option<(u64, usize)>)>;
-    let tamper = |name: &str, f: &dyn Fn(&mut Streams), off: u64, seek: bool| {
+    let tamper = |name: &str, f: &dyn Fn(&mut Streams), off: u64, read_on: bool| {
         let b = rebuild(&ix, &all, f);
         let mut bad = Index::default();
         bad.load(&b).unwrap_or_else(|e| panic!("{name}: {e}"));
-        if seek {
-            let e = read_seeker(&stream, &b, &app)
-                .read_at(&mut [0; 10], off)
-                .unwrap_err();
-            assert!(is_corrupt(&e), "{name}: seek to {off}: {e}");
+        let res = entry_read(&Arc::new(bad), &stream, off, &app);
+        if read_on {
+            let got = res.unwrap_or_else(|e| panic!("{name}: read from {off}: {e}"));
+            assert!(got == want[off as usize..], "{name}: read from {off}");
+            let mut rs = read_seeker(&stream, &b, &app);
+            rs.seek(SeekFrom::Start(off))
+                .unwrap_or_else(|e| panic!("{name}: seek to {off}: {e}"));
+            let mut got = Vec::new();
+            rs.read_to_end(&mut got)
+                .unwrap_or_else(|e| panic!("{name}: seek to {off} and read on: {e}"));
+            assert!(
+                got == want[off as usize..],
+                "{name}: seek to {off} and read on"
+            );
+            return;
         }
-        let e = entry_read(&Arc::new(bad), &stream, off, &app).unwrap_err();
+        let e = res.unwrap_err();
         assert!(is_corrupt(partial(&e).1), "{name}: read from {off}: {e}");
+        let e = read_seeker(&stream, &b, &app)
+            .read_at(&mut [0; 10], off)
+            .unwrap_err();
+        assert!(is_corrupt(&e), "{name}: seek to {off}: {e}");
     };
     let flip =
         |id: &mut Option<(u64, usize)>, f: &dyn Fn(&mut (u64, usize))| f(id.as_mut().unwrap());
-    tamper("ID", &|ss| flip(&mut ss[0].2, &|d| d.0 ^= 1), in_k(0), true);
+    tamper(
+        "ID",
+        &|ss| flip(&mut ss[0].2, &|d| d.0 ^= 1),
+        in_k(0),
+        false,
+    );
     tamper(
         "size",
         &|ss| flip(&mut ss[4].2, &|d| d.1 -= 1),
         in_k(4),
-        true,
+        false,
     );
     // One ID has one size, so the 0x22 chunk is listed as a 0x21 chunk with another ID.
-    tamper("0x22 as 0x21", &|ss| ss[2].2 = Some((7, 14)), in_k(2), true);
-    tamper("identifier", &|ss| ss[1].1[0] ^= 0x10, in_k(1), true);
-    tamper("position", &|ss| ss[4].0 -= 1, in_k(4), true);
-    // Decoders that read on into a listed stream check its dictionary chunk too.
+    tamper(
+        "0x22 as 0x21",
+        &|ss| ss[2].2 = Some((7, 14)),
+        in_k(2),
+        false,
+    );
+    tamper("identifier", &|ss| ss[1].1[0] ^= 0x10, in_k(1), false);
+    tamper("position", &|ss| ss[4].0 -= 1, in_k(4), false);
     tamper(
         "ID, read on",
         &|ss| flip(&mut ss[4].2, &|d| d.0 ^= 1),
         in_k(3),
-        false,
+        true,
     );
     tamper(
         "size, read on",
         &|ss| flip(&mut ss[4].2, &|d| d.1 -= 1),
         in_k(3),
-        false,
+        true,
     );
     tamper(
         "0x22 as 0x21, read on",
         &|ss| ss[2].2 = Some((7, 14)),
         in_k(1),
-        false,
+        true,
     );
-    // A decoder that reads on into a left out stream with an entry reports it. One that starts
-    // in that stream starts with the stream before, which has no dictionary for its blocks.
-    tamper("stream left out", &|ss| drop(ss.remove(2)), in_k(1), false);
+    tamper("stream left out", &|ss| drop(ss.remove(2)), in_k(1), true);
+    // A start in a left out stream starts with the stream before, which has no dictionary for its
+    // blocks.
     tamper(
         "stream left out, entry in it",
         &|ss| drop(ss.remove(2)),
         in_k(2),
-        true,
+        false,
     );
     tamper(
         "listed identifier of another stream",
         &|ss| (ss[2].1, ss[2].2) = (ss[1].1.clone(), None),
         in_k(1),
-        false,
+        true,
     );
     // A 0x40 index has no streams, so its entries can't start in blocks that use a dictionary.
-    tamper("0x40", &|ss| ss.clear(), starts[0] + (40 << 10), true);
+    tamper("0x40", &|ss| ss.clear(), starts[0] + (40 << 10), false);
 
     // A listed stream whose identifier or 0x22 chunk in the file is another chunk with the same
     // data, or whose 0x22 chunk has another size.
@@ -550,9 +574,9 @@ fn seek_dict_from_app() {
         std::slice::from_ref(&d_a),
     );
 
-    // decode_concurrent of a reader that started at an entry also checks the listed streams, and
-    // reports a missing dictionary (not a corrupt stream) after reading to it, also after Read
-    // stopped there (Go's open item about DecodeConcurrent after a missing dictionary).
+    // decode_concurrent of a reader that started at an entry reports a missing dictionary (not a
+    // corrupt stream) after reading to it, also after Read stopped there (Go's open item about
+    // DecodeConcurrent after a missing dictionary).
     // At an entry, as decode_concurrent doesn't start inside a block.
     let e1 = ix.find_entry(in1).unwrap().uncompressed;
     let mut r = ReaderBuilder::new()
@@ -776,9 +800,9 @@ fn seek_back_fails() {
     }
 }
 
-/// A reader that started at a listed entry still checks the listed streams after a seek to an
-/// entry in the data of a joined index that lists none, which fails without moving the source
-/// (Go `TestReadSeekerLenientSeekFails`).
+/// A reader that started at a listed entry reads on from there after a seek to an entry in the
+/// data of a joined index that lists none, which fails without moving the source (Go
+/// `TestReadSeekerLenientSeekFails`).
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
 fn seek_lenient_fails() {
@@ -789,11 +813,8 @@ fn seek_lenient_fails() {
         records(4, 1500 << 10),
     );
     let cfg = Cfg::new(&d, 64 << 10);
-    let sa = cfg.write(&a);
-    let mut listed = [&sa[..], &cfg.write(&b)].concat();
+    let listed = [cfg.write(&a), cfg.write(&b)].concat();
     let idx = index_stream(&listed[..]).unwrap();
-    // The second listed stream has another identifier than the index lists (SPEC_DICT.md A.3).
-    listed[sa.len() + CHUNK_HEADER_SIZE + MAGIC_BODY.len()] ^= 0x10;
     let mut w = super::WriterBuilder::new()
         .block_size(64 << 10)
         .append_index()
@@ -815,8 +836,13 @@ fn seek_lenient_fails() {
     rs.get_mut().at = Some(e.compressed);
     let err = rs.seek(SeekFrom::Start(off)).unwrap_err();
     assert_eq!(err.to_string(), "seek failed");
-    let e = rs.read_to_end(&mut Vec::new()).unwrap_err();
-    assert!(is_corrupt(&e), "read on after the failed seek: {e}");
+    let mut got = Vec::new();
+    rs.read_to_end(&mut got)
+        .unwrap_or_else(|e| panic!("read on after the failed seek: {e}"));
+    assert!(
+        got == [&a[..], &b, &c].concat()[1000..],
+        "read on after the failed seek"
+    );
 }
 
 /// A reader stopped at a missing dictionary stays stopped there after a seek that skips from an
@@ -975,15 +1001,17 @@ fn eof_before_identifier() {
     assert!(got == b, "the next stream");
 }
 
-/// `SPEC_DICT.md` A.3 for decoders that start at an entry: a listed stream has its dictionary
-/// chunk, not the reference of a sidecar; a listed position that decoding reaches holds a stream
-/// identifier, also that of an empty stream without a dictionary, whose EOF chunk is valid after
-/// padding in place of its identifier (Go `TestReaderDictChunks`, its listed streams).
+/// `SPEC_DICT.md` 3.4 and A.3 for decoders that start at an entry: the start of the entry's stream
+/// has its dictionary chunk, not the reference of a sidecar. From the entry on, they read as from
+/// the start of the file, whatever the index lists at later positions: a dictionary chunk where
+/// a sidecar has its reference, an empty stream, padding in place of its identifier, or the end
+/// of the input (Go `TestReaderDictChunks`, its listed streams).
 #[test]
 #[cfg_attr(miri, ignore = "reads the fixture zip")]
 fn listed_stream_starts() {
     let fx = Fixtures::load();
     let d = fx.dict("c4k");
+    let dicts = std::slice::from_ref(&d);
     let (t3, src) = fx.block("c4k", 3, 16 << 10);
     let hdr = make_dict_stream_header(64 << 10, true).to_vec();
     let c3 = block_chunk(src, t3);
@@ -993,6 +1021,8 @@ fn listed_stream_starts() {
     let mut full = Index::default();
     full.load(&index_stream(&two[..]).unwrap()).unwrap();
     assert_eq!(full.streams().len(), 2);
+    let last = *full.offsets().last().unwrap();
+    assert!(last.compressed >= s1.len() as u64, "last entry {last:?}");
     // The index of the stream with a block, without the entry of the second.
     let first: Vec<(u64, u64)> = entries(&full)
         .into_iter()
@@ -1011,19 +1041,31 @@ fn listed_stream_starts() {
         ix.load(&b).unwrap();
         Arc::new(ix)
     };
-    let ix = with(
-        full.streams(),
-        s1.len() + hdr.len() + idc.len() + eof(0).len(),
-    );
+    let full = Arc::new(full);
+    // As long as the 0x22 chunk, so the block after it is where the index has it.
     let side_ref = chunk(
         CHUNK_TYPE_REMOTE_BLOCK_REF,
         &[0, 0x80, 0x80, 0x04, 0, 0, 0, 0],
     );
     for (c, ok) in [(&idc, true), (&side_ref, false)] {
+        // Without blocks, which would fail after a reference anyway.
         let file = [&s1[..], &hdr, c, &eof(0)].concat();
-        match entry_read(&ix, &file, 0, std::slice::from_ref(&d)) {
-            Ok(got) => assert!(ok && got == src, "listed stream with chunk {:#x}", c[0]),
-            Err(e) => assert!(!ok && is_corrupt(partial(&e).1), "chunk {:#x}: {e}", c[0]),
+        match entry_read(&full, &file, 0, dicts) {
+            Ok(got) => assert!(got == src, "read on with chunk {:#x}", c[0]),
+            Err(e) => panic!("read on with chunk {:#x}: {e}", c[0]),
+        }
+        let file = [&s1[..], &hdr, c, &c3, &eof(src.len())].concat();
+        match entry_read(&full, &file, last.uncompressed, dicts) {
+            Ok(got) => assert!(
+                ok && got == src,
+                "start in a listed stream with chunk {:#x}",
+                c[0]
+            ),
+            Err(e) => assert!(
+                !ok && is_corrupt(partial(&e).1),
+                "start in a listed stream with chunk {:#x}: {e}",
+                c[0]
+            ),
         }
     }
 
@@ -1037,19 +1079,18 @@ fn listed_stream_starts() {
     let ix = with(&listed, s1.len() + empty.len());
     let mut padded = plain.clone();
     padded[0] = CHUNK_TYPE_PADDING;
-    for (name, file, ok) in [
-        ("identifier", [&s1[..], &empty].concat(), true),
-        ("padding", [&s1[..], &padded, &eof(0)].concat(), false),
+    for (name, file) in [
+        ("identifier", [&s1[..], &empty].concat()),
+        ("padding", [&s1[..], &padded, &eof(0)].concat()),
         (
             "padding, then a stream",
             [&s1[..], &padded, &eof(0), &empty].concat(),
-            false,
         ),
         (
             "padding, then an EOF chunk",
             [&s1[..], &padded, &eof(0), &eof(0)].concat(),
-            false,
         ),
+        ("the end of the input", s1.clone()),
     ] {
         let r = || {
             ReaderBuilder::new()
@@ -1058,6 +1099,10 @@ fn listed_stream_starts() {
                 .unwrap()
         };
         let res = [
+            (
+                "from the start",
+                reader(&file, dicts).read_to_end(&mut Vec::new()).map(drop),
+            ),
             ("Read", r().read_to_end(&mut Vec::new()).map(drop)),
             (
                 "decode_concurrent",
@@ -1073,56 +1118,108 @@ fn listed_stream_starts() {
             ),
         ];
         for (api, res) in res {
-            match res {
-                Ok(()) => assert!(ok, "listed empty stream, {name}: {api}: no error"),
-                Err(e) => assert!(
-                    !ok && is_corrupt(&e),
-                    "listed empty stream, {name}: {api}: {e}"
-                ),
-            }
+            res.unwrap_or_else(|e| panic!("listed empty stream, {name}: {api}: {e}"));
         }
     }
 }
 
-/// A reader that started at an entry of an index that lists streams reports the input that ends
-/// before a listed stream after the last identifier it read: that stream has no identifier at its
-/// position (`SPEC_DICT.md` A.3), whether the input ends at its position or before.
+/// A reader that started at an entry reads on as a reader from the start of the file does,
+/// whatever the index lists after the entry's stream (`SPEC_DICT.md` 3.4): the input that ends
+/// where the index lists the next stream ends cleanly, and the input that ends inside that stream
+/// is corrupt, after the same output.
 #[test]
 #[cfg_attr(miri, ignore = "too slow for miri")]
-fn listed_stream_past_end() {
+fn listed_stream_cut() {
     let c = Cfg::new(&new_dict(1), 32 << 10);
-    let (sa, sb) = (
-        c.write(&records(2, 100 << 10)),
-        c.write(&records(3, 100 << 10)),
-    );
-    let pad = chunk(CHUNK_TYPE_PADDING, &[0; 10]);
-    for (name, file) in [
-        ("at the end", [&sa[..], &sb].concat()),
-        ("after the end", [&sa[..], &pad, &sb].concat()),
-    ] {
-        let mut ix = Index::default();
-        ix.load(&index_stream(&file[..]).unwrap()).unwrap();
-        assert_eq!(ix.streams().len(), 2);
-        let ix = Arc::new(ix);
-        let cut = &file[..sa.len()];
+    let sa = c.write(&records(2, 100 << 10));
+    let file = [&sa[..], &c.write(&records(3, 100 << 10))].concat();
+    let mut ix = Index::default();
+    ix.load(&index_stream(&file[..]).unwrap()).unwrap();
+    assert_eq!(ix.streams()[1].offset(), sa.len() as u64);
+    let e1 = ix.offsets()[1];
+    assert!(e1.compressed < sa.len() as u64, "entry {e1:?}");
+    let ix = Arc::new(ix);
+    for (cut, ok) in [(sa.len(), true), (sa.len() + 100, false)] {
+        let cut = &file[..cut];
+        let mut want = Vec::new();
+        let res = reader(cut, &[]).read_to_end(&mut want);
+        assert_eq!(res.is_ok(), ok, "cut at {}, from the start", cut.len());
         // At entries: decode_concurrent refuses a reader in a decoded block.
-        for off in [0, ix.offsets()[1].uncompressed] {
+        for off in [0, e1.uncompressed] {
             let r = || {
                 ReaderBuilder::new()
                     .build_at(Cursor::new(cut), ix.clone(), off)
                     .unwrap()
             };
-            for (api, res) in [
-                ("Read", r().read_to_end(&mut Vec::new()).map(drop)),
+            let (mut read, mut conc) = (Vec::new(), Vec::new());
+            let res = [
+                ("Read", r().read_to_end(&mut read).map(drop)),
                 (
                     "decode_concurrent",
-                    r().decode_concurrent(io::sink(), 2).map(drop),
+                    r().decode_concurrent(&mut conc, 2).map(drop),
                 ),
-                ("skip", r().skip(1 << 40)),
-            ] {
-                let e = res.unwrap_err();
-                assert!(is_corrupt(&e), "{name}, from {off}, {api}: {e}");
+                // A skip past the end fails at the end of the input.
+                (
+                    "skip",
+                    r().skip(1 << 40).or_else(|e| match e.kind() {
+                        io::ErrorKind::UnexpectedEof => Ok(()),
+                        _ => Err(e),
+                    }),
+                ),
+            ];
+            let tag = format!("cut at {}, from {off}", cut.len());
+            for (api, res) in res {
+                match res {
+                    Ok(()) => assert!(ok, "{tag}, {api}: no error"),
+                    Err(e) => assert!(!ok && is_corrupt(&e), "{tag}, {api}: {e}"),
+                }
             }
+            assert!(read == want[off as usize..], "{tag}, Read: output");
+            assert!(
+                conc == want[off as usize..],
+                "{tag}, decode_concurrent: output"
+            );
+        }
+    }
+}
+
+/// A listed stream whose identifier differs in a reserved bit is corrupt to a start in it
+/// (`SPEC_DICT.md` A.3). A read on into it from a start in the data of an index that lists no
+/// streams reads it as from the start of the file (Go `TestReadSeekerJoinIndexes`, "listed after
+/// a lenient start").
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn listed_after_lenient_start() {
+    let d = new_dict(1);
+    let write = |dict: bool, data: &[u8]| {
+        let mut b = super::WriterBuilder::new()
+            .block_size(64 << 10)
+            .append_index();
+        if dict {
+            b = b.dict(d.clone());
+        }
+        let mut w = b.build(Vec::new()).unwrap();
+        io::Write::write_all(&mut w, data).unwrap();
+        w.finish().unwrap()
+    };
+    let (a, b) = (records(2, 1500 << 10), records(3, 300 << 10));
+    let first = write(false, &a);
+    let mut file = [&first[..], &write(true, &b)].concat();
+    file[first.len() + CHUNK_HEADER_SIZE + MAGIC_BODY.len()] ^= 0x10;
+    let want = [&a[..], &b].concat();
+    for off in [a.len() - 1000, a.len() + 1000] {
+        let r = ReaderBuilder::new()
+            .dicts([d.clone()])
+            .build(Cursor::new(&file[..]))
+            .unwrap();
+        let mut rs = ReadSeeker::new(r).unwrap();
+        let mut got = [0; 2000];
+        match rs.read_exact_at(&mut got, off as u64) {
+            Ok(()) => assert!(
+                off < a.len() && got == want[off..][..2000],
+                "read_at({off})"
+            ),
+            Err(e) => assert!(off > a.len() && is_corrupt(&e), "read_at({off}): {e}"),
         }
     }
 }
