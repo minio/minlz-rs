@@ -610,14 +610,15 @@ impl<R: Read> Reader<R> {
         W: io::Write + Send,
     {
         let threads = super::worker_count(threads);
+        // A failed read can leave the block that failed in the buffer: the error comes first.
+        if let Some(err) = &self.err {
+            return Err(clone_io_err(err));
+        }
         if self.decoded_pos < self.decoded.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "decode_concurrent called after Read",
             ));
-        }
-        if let Some(err) = &self.err {
-            return Err(clone_io_err(err));
         }
         // The blocks that the decode passes on count in block_start, as Go's do, so the reader
         // ends at the end of the output, also for a seek from there.
@@ -654,14 +655,15 @@ impl<R: Read> Reader<R> {
         threads: usize,
     ) -> io::Result<()> {
         let threads = super::worker_count(threads);
+        // A failed read can leave the block that failed in the buffer: the error comes first.
+        if let Some(err) = &self.err {
+            return Err(clone_io_err(err));
+        }
         if self.decoded_pos < self.decoded.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "append_to called after Read",
             ));
-        }
-        if let Some(err) = &self.err {
-            return Err(clone_io_err(err));
         }
         self.pass_block();
         super::append::append_to(self, dst, max, threads).or_else(|e| self.set_io_err(e))

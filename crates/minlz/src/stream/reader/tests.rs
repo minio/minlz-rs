@@ -2958,6 +2958,36 @@ fn consume_after_block_error() {
     }
 }
 
+/// After a read fails at a block in the reader's buffer, `decode_concurrent` and `append_to`
+/// return that error, not `InvalidInput` for the bytes of the failed block left in the buffer.
+#[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn concurrent_after_crc_error() {
+    const BS: usize = 4 << 10;
+    let data: Vec<u8> = (0..3 * BS).map(|i| (i / 5 % 11) as u8).collect();
+    let b = || WriterBuilder::new().block_size(BS);
+    for (name, mut s) in [
+        ("MinLZ", write_stream(&data, b())),
+        ("uncompressed", write_stream(&data, b().uncompressed())),
+    ] {
+        let second = find_chunk(&s, 2, |t| matches!(t, 0x01 | 0x02));
+        s[second + CHUNK_HEADER_SIZE] ^= 1;
+        for api in ["decode_concurrent", "append_to"] {
+            let mut r = Reader::new(&s[..]);
+            let mut p = vec![0; BS];
+            r.read_exact(&mut p[..1]).unwrap();
+            r.read_exact(&mut p[1..]).unwrap();
+            r.read(&mut p[..100]).expect_err(name);
+            let e = match api {
+                "decode_concurrent" => r.decode_concurrent(io::sink(), 2).map(drop),
+                _ => r.append_to(&mut Vec::new(), None, 2),
+            }
+            .unwrap_err();
+            assert!(is_err(&e, Error::Crc), "{name}, {api}: {e}");
+        }
+    }
+}
+
 /// The decode buffer zero-fills only where it grows: an output overwrites the bytes of earlier
 /// ones, also after a smaller classic block, a dropped output, a reset, and with a content.
 #[test]
