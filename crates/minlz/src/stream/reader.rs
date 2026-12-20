@@ -135,8 +135,9 @@ impl ReaderBuilder {
     /// An `Err` aborts decoding and is surfaced via the next read.
     /// An `id` outside `0x80..=0xfd` makes [`build`](Self::build) fail.
     /// Non-skippable chunks (`0xc0..=0xfd`) are corrupt outside a stream, before its identifier
-    /// or after its EOF chunk, also with a callback (`SPEC.md` 4.6). Before the first stream
-    /// identifier of the input, any chunk but an EOF chunk is corrupt, also skippable ones.
+    /// or after its EOF chunk, also with a callback (`SPEC.md` 4.6). The first chunk of the input
+    /// must be a stream identifier or an EOF chunk, unless
+    /// [`ignore_stream_id`](Self::ignore_stream_id).
     ///
     /// # Example
     ///
@@ -390,8 +391,10 @@ impl<R: Read> Reader<R> {
         self.r
     }
 
-    /// Uncompressed offset at the start of the block currently being drained,
-    /// counted from the start of the first of any concatenated streams.
+    /// Uncompressed offset at the start of the decoded block that the reader holds, counted
+    /// from the start of the first of any concatenated streams. When it holds none, as after a
+    /// read that decoded a block straight into the caller's buffer, it is the offset after the
+    /// blocks read, [`current_offset`](Self::current_offset).
     pub fn block_start(&self) -> u64 {
         self.block_start
     }

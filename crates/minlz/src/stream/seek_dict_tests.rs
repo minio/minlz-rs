@@ -16,7 +16,7 @@
 //! streams without their EOF chunk (`SPEC.md` 4.6), ported from Go's `seek_simd_test.go` and
 //! `reader_test.go`.
 
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use super::dict_tests::{
@@ -1295,6 +1295,95 @@ fn read_whole_blocks_dict() {
             blocks >= input.len() / n && direct == want,
             "{level:?}: {direct} of {blocks} blocks read into p, want {want}"
         );
+    }
+}
+
+/// Random seeks, reads, read_at, skips, buffered reads and append_to of a `ReadSeeker` over
+/// streams with and without dictionaries, through indexes with every entry, every third, and
+/// none, return what a decode from the start does, at the position the reader reports.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn seek_random_ops() {
+    let (d1, d2) = (new_dict(1), new_dict(2));
+    let (file, want, _, _) = build(&[
+        part(None, false, Level::Balanced),
+        part(Some(&d1), false, Level::Fastest),
+        part(Some(&d2), true, Level::BalancedSimd),
+        part(None, false, Level::SuperFastSimd),
+    ]);
+    let full = index_stream(&file[..]).unwrap();
+    let mut ix = Index::default();
+    ix.load(&full).unwrap();
+    let e = entries(&ix);
+    let thin: Vec<_> = e.iter().copied().step_by(3).collect();
+    let total = want.len();
+    let sizes = [1, 1000, (32 << 10) - 1, 32 << 10, 100 << 10];
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    for idx in [
+        full.clone(),
+        rebuild(&ix, &thin, |_| {}),
+        rebuild(&ix, &[], |_| {}),
+    ] {
+        let r = ReaderBuilder::new().dicts([d2.clone()]);
+        let mut rs =
+            ReadSeeker::with_index(r.build(Cursor::new(&file[..])).unwrap(), &idx).unwrap();
+        let mut pos = 0;
+        for step in 0..1000 {
+            let (n, op) = (sizes[rnd(sizes.len())], rnd(6));
+            let at = match rnd(3) {
+                0 => rnd(total + 1),
+                1 => pos,
+                _ => rnd(total >> 15) << 15,
+            };
+            match op {
+                0 => pos = rs.seek(SeekFrom::Start(at as u64)).unwrap() as usize,
+                1 => {
+                    let mut p = vec![0; n];
+                    let k = rs.read(&mut p).unwrap();
+                    assert!(
+                        p[..k] == want[pos..pos + k] && (k > 0 || pos == total),
+                        "{step}"
+                    );
+                    pos += k;
+                }
+                2 => {
+                    let mut p = vec![0; n];
+                    let k = rs.read_at(&mut p, at as u64).unwrap();
+                    assert!(
+                        k == n.min(total - at) && p[..k] == want[at..at + k],
+                        "{step}"
+                    );
+                    pos = at + k;
+                }
+                3 => {
+                    let k = rnd(total - pos + 1);
+                    rs.reader.skip(k as u64).unwrap();
+                    pos += k;
+                }
+                4 => {
+                    let b = rs.reader.fill_buf().unwrap();
+                    assert!(*b == want[pos..pos + b.len()], "{step}");
+                    let k = rnd(b.len() + 1);
+                    rs.reader.consume(k);
+                    pos += k;
+                }
+                _ if rs.reader.decoded_pos == rs.reader.decoded.len() => {
+                    let mut v = Vec::new();
+                    rs.reader.append_to(&mut v, None, 2).unwrap();
+                    assert!(v == want[pos..], "{step}");
+                    pos = total;
+                }
+                _ => {}
+            }
+            assert_eq!(rs.reader.current_offset() as usize, pos, "{step}");
+        }
     }
 }
 

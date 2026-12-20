@@ -2858,6 +2858,74 @@ fn decode_concurrent_callback_panic_returns() {
     );
 }
 
+/// Every chunk type, also with a dictionary, decodes straight into slices of the size of its
+/// block, and a checksum or hash that doesn't match fails a read straight into the caller's
+/// buffer as one through the reader's, and stays; `ignore_crc` reads the data.
+#[test]
+fn direct_read_every_chunk_type() {
+    const BS: usize = 4 << 10;
+    let n = if cfg!(miri) {
+        2 * BS + 100
+    } else {
+        5 * BS + 100
+    };
+    let mut data: Vec<u8> = (0..n).map(|i| (i / 5 % 11) as u8).collect();
+    data[BS + 7] = 0xee;
+    let content: Vec<u8> = (0..2048)
+        .map(|i| (i / 5 % 11) as u8 ^ (i as u8 & 1))
+        .collect();
+    let dict = crate::dict::Dict::from_content(&content, None).unwrap();
+    let b = || WriterBuilder::new().block_size(BS);
+    // Blocks with the dictionary hold the block size less its content.
+    let bd = || {
+        WriterBuilder::new()
+            .block_size(BS + 2048)
+            .dict(dict.clone())
+    };
+    let base = write_stream(&data, b());
+    let mut streams = vec![
+        ("0x02", base.clone()),
+        ("0x03", crc_test_compressed_stream(&base).0),
+        ("0x01", write_stream(&data, b().uncompressed())),
+        ("dict 0x02", write_stream(&data, bd())),
+    ];
+    if !cfg!(miri) {
+        let simd = block::Level::BalancedSimd;
+        streams.push(("0x10", write_stream(&data, b().level(simd))));
+        streams.push(("dict 0x10", write_stream(&data, bd().level(simd))));
+    }
+    for (name, s) in &streams {
+        let mut r = Reader::new(&s[..]);
+        let mut got = Vec::new();
+        loop {
+            let mut p = vec![0xa5; BS.min(data.len() - got.len()).max(1)].into_boxed_slice();
+            let k = r.read(&mut p).unwrap();
+            if k == 0 {
+                break;
+            }
+            got.extend_from_slice(&p[..k]);
+        }
+        assert!(got == data, "{name}");
+        let first = find_chunk(s, 1, |t| matches!(t, 0x01 | 0x02 | 0x03 | 0x10));
+        let mut bad = s.clone();
+        bad[first + CHUNK_HEADER_SIZE] ^= 1;
+        for size in [BS, 100] {
+            let mut r = Reader::new(&bad[..]);
+            let mut p = vec![0xa5; size];
+            let e = r.read(&mut p).expect_err(name);
+            assert!(is_err(&e, Error::Crc), "{name}, read of {size}: {e}");
+            assert!(
+                r.read(&mut p).is_err(),
+                "{name}, read of {size}: not sticky"
+            );
+        }
+        let mut r = ReaderBuilder::new().ignore_crc().build(&bad[..]).unwrap();
+        let mut got = vec![0; data.len()];
+        r.read_exact(&mut got).unwrap();
+        assert!(got == data, "{name}: ignore_crc");
+    }
+}
+
 /// After a block fails to decode, through the reader's buffer or straight into the caller's,
 /// `consume` and `fill_buf` don't panic, and the error stays.
 #[test]
