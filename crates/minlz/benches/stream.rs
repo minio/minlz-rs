@@ -239,8 +239,9 @@ fn bench_decode_mt(c: &mut Criterion) {
     g.finish();
 }
 
-/// `stream_append_mt` — `append_decompressed` and `append_to` on every core, the inputs of
-/// `stream_decode_mt`, into a `Vec` with room for the output.
+/// `stream_append_mt` — `append_decompressed`, `append_to` and `decode_concurrent` on every core,
+/// the inputs of `stream_decode_mt`, into a `Vec` with room for the output. One reader, reset
+/// for each run, keeps its buffers.
 fn bench_append_mt(c: &mut Criterion) {
     let twain = load_twain();
     let sizes: &[(usize, &str)] = &[(5_000_000, "5e6"), (50_000_000, "5e7")];
@@ -261,13 +262,21 @@ fn bench_append_mt(c: &mut Criterion) {
                     append_decompressed(&mut out, &stream, None, 0, ReaderBuilder::new()).unwrap();
                 });
             });
+            let mut r = Reader::new(&stream[..]);
             let id = BenchmarkId::new(format!("{label}/append_to"), level_label(level));
             g.bench_function(id, |b| {
                 b.iter(|| {
                     out.clear();
-                    Reader::new(&stream[..])
-                        .append_to(&mut out, None, 0)
-                        .unwrap();
+                    r.reset(&stream[..]);
+                    r.append_to(&mut out, None, 0).unwrap();
+                });
+            });
+            let id = BenchmarkId::new(format!("{label}/decode_concurrent"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    r.reset(&stream[..]);
+                    r.decode_concurrent(&mut out, 0).unwrap();
                 });
             });
         }

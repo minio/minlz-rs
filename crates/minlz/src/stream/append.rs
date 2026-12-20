@@ -219,18 +219,18 @@ fn take<'a>(s: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
     Ok(b)
 }
 
-/// Decodes the stream in `src` and appends the output to `dst`, which must hold every block
-/// before an error (Go `AppendDecompressed`).
+/// Decodes the stream in `src` and appends the output to `dst` (Go `AppendDecompressed`).
 ///
 /// It reads the size of every block first and grows `dst` once to hold all of them, then decodes
 /// the blocks concurrently straight into `dst`, on up to `threads` threads, `0` for the host's
-/// available parallelism. Blocks keep the dictionaries of their streams until they are decoded:
-/// where those of the blocks read would take more than 64 MiB, these blocks are decoded before
-/// it reads on, and `dst` grows again for the blocks after them. `builder` sets the options of
-/// the reader it reads `src` with.
+/// available parallelism; one thread decodes on the calling thread, also where none can be
+/// spawned, as on wasm32-wasip1. Blocks keep the dictionaries of their streams until they are
+/// decoded: where those of the blocks read would take more than 64 MiB, these blocks are decoded
+/// before it reads on, and `dst` grows again for the blocks after them. `builder` sets the
+/// options of the reader it reads `src` with.
 ///
-/// A stream can decode to thousands of times its size, and `dst` grows before any block decodes:
-/// `max` bounds the memory that untrusted input takes.
+/// A chunk of a few bytes can decode to 8 MiB, and `dst` grows for the blocks read before any of
+/// them decodes, where a failed allocation aborts: use `max` for untrusted input.
 ///
 /// # Errors
 /// The errors of [`ReaderBuilder::build`] and of reading the stream, and [`Error::TooLarge`] if
@@ -389,7 +389,6 @@ impl<R: Read> Reader<R> {
     ) -> io::Result<Option<Block<Vec<u8>>>> {
         let b = self.next_block(|r, n| {
             let mut b = free.recv().unwrap_or_default();
-            b.clear();
             b.resize(n, 0);
             read_exact_or_corrupt(r, &mut b)?;
             Ok(b)

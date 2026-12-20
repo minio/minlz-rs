@@ -38,7 +38,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
-use minlz::stream::{MAX_BLOCK_SIZE, ReaderBuilder, append_decompressed};
+use minlz::stream::{Error, MAX_BLOCK_SIZE, ReaderBuilder, append_decompressed};
 
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 9 * 1024 * 1024 {
@@ -108,8 +108,12 @@ fuzz_target!(|data: &[u8]| {
         }
         let mut got = Vec::new();
         let res = append_decompressed(&mut got, payload, Some(out.len() - 1), threads, builder());
+        let too_large = res.as_ref().is_err_and(|e| {
+            let e = e.get_ref().and_then(|i| i.downcast_ref::<Error>());
+            matches!(e, Some(Error::TooLarge))
+        });
         assert!(
-            res.is_err() && got == out[..out.len() - last],
+            too_large && got == out[..out.len() - last],
             "append_decompressed max {}: {} bytes, {res:?}",
             out.len() - 1,
             got.len()

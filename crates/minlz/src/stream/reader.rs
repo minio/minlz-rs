@@ -576,7 +576,8 @@ impl<R: Read> Reader<R> {
     /// An error from decoding or writing is sticky: later reads return it too.
     ///
     /// `threads == 0` uses the host's available parallelism. `1` still spins up the MT pipeline
-    /// (one worker); use [`Read::read`] for the lowest-overhead single-threaded path.
+    /// (one worker); use [`Read::read`] for the lowest-overhead single-threaded path, and on
+    /// targets without threads, such as wasm32-wasip1, which can't spawn them.
     ///
     /// The buffers of each thread are sized for the largest block the reader
     /// accepts, [`ReaderBuilder::max_block_size`] until it has read a stream
@@ -637,7 +638,10 @@ impl<R: Read> Reader<R> {
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] while the reader holds decoded bytes that
     /// [`Read::read`] hasn't returned. Like [`decode_concurrent`](Self::decode_concurrent), it
-    /// keeps up to 64 MiB of buffers for the next call.
+    /// keeps up to 64 MiB of buffers for the next call, and decodes on spawned threads, also with
+    /// `threads == 1`, which targets without threads, such as wasm32-wasip1, can't spawn: there
+    /// use [`append_decompressed`](super::append_decompressed) with one thread, or
+    /// [`Read::read`].
     ///
     /// # Errors
     /// The errors of reading the stream, and [`Error::TooLarge`] if the output would be larger
