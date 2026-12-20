@@ -1757,6 +1757,25 @@ fn encode_chunk_body_reuses_dirty_buffer() {
     }
 }
 
+/// `decode_chunk_body_to` decodes to a slice of the decoded size as `decode_chunk_body_into`
+/// does to a `Vec`, and fails alike on bodies cut short.
+#[test]
+fn decode_chunk_body_to_slice() {
+    let src: Vec<u8> = (0..3000).map(|i| (i / 7 % 11) as u8).collect();
+    let mut body = Vec::new();
+    let n = encode_chunk_body(&mut body, 0, &src, Level::Balanced).unwrap();
+    assert!(n > 0);
+    for cut in [n, n - 1, n / 2] {
+        let b = &body[..cut];
+        let mut v = vec![0xa5; 5];
+        let want = decode_chunk_body_into(&mut v, 5, b).map(|k| v[5..5 + k].to_vec());
+        let mut out = vec![0xa5; src.len()];
+        let got = decode_chunk_body_to(&mut out, b).map(|()| out);
+        assert_eq!(got, want, "cut {cut}");
+        assert_eq!(cut == n, got.is_ok_and(|g| g == src), "cut {cut}");
+    }
+}
+
 /// Regression: the L1 encoders guarded the literal-then-copy emit with
 /// `d + (s - next_emit) > dst_limit` after `s` had been extended to the end
 /// of the match, so the match length was counted as literals.  When the

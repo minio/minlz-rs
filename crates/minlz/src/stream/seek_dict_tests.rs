@@ -1224,6 +1224,56 @@ fn listed_after_lenient_start() {
     }
 }
 
+/// Ports `TestReaderReadWholeBlocksDict`: `read` decodes MinLZ blocks that use the dictionary
+/// straight into `p` when `p` holds them, with the content in place, and SIMD blocks that use it
+/// after the content in the reader's buffer, and seeks back into a block that went into `p` find
+/// its bytes.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for miri")]
+fn read_whole_blocks_dict() {
+    const BS: usize = 16 << 10;
+    let input: Vec<u8> = (0..12 * BS).map(|i| (i / 97 % 13) as u8).collect();
+    let d = Dict::from_content(&input[..4 << 10], None).unwrap();
+    let n = BS - d.content_size();
+    for level in [
+        Level::Fastest,
+        Level::Balanced,
+        Level::SuperFastSimd,
+        Level::BalancedSimd,
+    ] {
+        let b = super::WriterBuilder::new().level(level).block_size(BS);
+        let mut w = b.dict(d.clone()).append_index().build(Vec::new()).unwrap();
+        io::Write::write_all(&mut w, &input).unwrap();
+        let stream = w.finish().unwrap();
+        let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&stream))).unwrap();
+        let (mut p, mut tmp) = (vec![0; BS], [0; 20]);
+        let (mut got, mut blocks, mut direct) = (Vec::new(), 0, 0);
+        loop {
+            let k = rs.read(&mut p).unwrap();
+            got.extend_from_slice(&p[..k]);
+            if k == n {
+                blocks += 1;
+                if rs.reader.decoded.is_empty() {
+                    direct += 1;
+                    let pos = rs.seek(SeekFrom::Current(-20)).unwrap() as usize;
+                    assert_eq!(pos, got.len() - 20, "{level:?}");
+                    rs.read_exact(&mut tmp).unwrap();
+                    assert!(tmp == input[pos..pos + 20], "{level:?}: read after seek");
+                }
+            }
+            if k == 0 {
+                break;
+            }
+        }
+        assert!(got == input, "{level:?}: {} bytes", got.len());
+        let want = if level.is_simd() { 0 } else { blocks };
+        assert!(
+            blocks >= input.len() / n && direct == want,
+            "{level:?}: {direct} of {blocks} blocks read into p, want {want}"
+        );
+    }
+}
+
 /// A seek of a reader that has not read from its source goes through the index, also when the
 /// reader reads without a stream identifier: the source may be anywhere.
 #[test]

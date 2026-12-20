@@ -385,6 +385,10 @@ fn decode_all(g: &mut Guards, d: &Dict, block: &[u8]) -> Result<Vec<u8>, Error> 
     if after.is_err() {
         assert_eq!(buf.len(), 7 + cl, "after the content: dst grew on error");
     }
+    // To a slice of the decoded size, as streams decode into the caller's buffer.
+    let mut out = vec![0xa5; blk.size];
+    let to = decode_dict_to(&mut out, d, &blk).map(|()| out);
+    assert_eq!(to, got, "to a slice");
 
     let first = decode_guarded(g, d, &blk, false, false);
     for (reloc, before) in [(false, true), (true, false), (true, true)] {

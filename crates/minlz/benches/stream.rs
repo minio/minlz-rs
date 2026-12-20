@@ -150,6 +150,31 @@ fn bench_decode(c: &mut Criterion) {
     g.finish();
 }
 
+/// `stream_decode_into` — `read_exact` into a buffer that holds the output, so each `read`
+/// decodes a block straight into it.
+fn bench_decode_into(c: &mut Criterion) {
+    let twain = load_twain();
+    let sizes: &[(usize, &str)] = &[(100_000, "1e5"), (1_000_000, "1e6")];
+    let levels = [Level::Fastest, Level::Balanced, Level::BalancedSimd];
+
+    let mut g = c.benchmark_group("stream_decode_into");
+    g.measurement_time(Duration::from_secs(8));
+    g.warm_up_time(Duration::from_secs(2));
+    for (n, label) in sizes {
+        let src = expand(&twain, *n);
+        g.throughput(Throughput::Bytes(*n as u64));
+        for &level in &levels {
+            let stream = encode_stream(&src, level);
+            let id = BenchmarkId::new(*label, level_label(level));
+            g.bench_with_input(id, &stream, |b, stream| {
+                let mut out = vec![0; src.len()];
+                b.iter(|| Reader::new(&stream[..]).read_exact(&mut out).unwrap());
+            });
+        }
+    }
+    g.finish();
+}
+
 fn bench_encode_mt(c: &mut Criterion) {
     let twain = load_twain();
     // MT shines on larger inputs.  5e6 ≈ a few blocks per thread on
@@ -277,6 +302,7 @@ criterion_group!(
     benches,
     bench_encode,
     bench_decode,
+    bench_decode_into,
     bench_encode_mt,
     bench_decode_mt,
     bench_index_seek_random,

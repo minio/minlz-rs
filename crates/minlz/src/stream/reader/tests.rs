@@ -2112,6 +2112,106 @@ fn read_seeker_seek_block_end() {
     assert_eq!(rs.get_ref().n, 0, "read_at({u}) after seek({u}) sought");
 }
 
+/// Ports `TestReaderReadWholeBlocks`: `read` decodes a block straight into `p` when `p` holds all
+/// of it, for compressed, SIMD and uncompressed chunks, mixed with reads that don't hold a block,
+/// and seeks back into such a block still find its bytes.
+#[test]
+#[cfg_attr(miri, ignore = "200 KB streams too slow for miri")]
+fn reader_read_whole_blocks() {
+    const BS: usize = 16 << 10;
+    const BLOCKS: usize = 12;
+    let mut input: Vec<u8> = (0..BLOCKS * BS + 1000)
+        .map(|i| (i / 97 % 13) as u8)
+        .collect();
+    // Every third block is random, so it is stored as an uncompressed chunk.
+    for b in (0..BLOCKS).step_by(3) {
+        input[b * BS..(b + 1) * BS].copy_from_slice(&rand_bytes(b as u64, BS));
+    }
+    use block::Level::{Balanced, BalancedSimd, Fastest, SuperFastSimd};
+    for level in [Fastest, Balanced, SuperFastSimd, BalancedSimd] {
+        let b = WriterBuilder::new().level(level).block_size(BS);
+        let stream = write_stream(&input, b.append_index());
+        for (name, sizes, want) in [
+            ("block", &[BS][..], BLOCKS),
+            ("larger", &[3 * BS], BLOCKS),
+            ("smaller", &[BS - 1], 0),
+            ("mixed", &[BS, 100, 3 * BS, BS - 1, 7, BS + 1], 4),
+        ] {
+            let mut r = Reader::new(&stream[..]);
+            let (mut got, mut direct) = (Vec::new(), 0);
+            for i in 0.. {
+                let mut p = vec![0; sizes[i % sizes.len()]];
+                let pending = r.decoded_pos < r.decoded.len();
+                let n = r.read(&mut p).unwrap();
+                got.extend_from_slice(&p[..n]);
+                if n == BS && !pending && r.decoded.is_empty() {
+                    direct += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            assert!(got == input, "{level:?}/{name}: {} bytes", got.len());
+            assert!(direct >= want, "{level:?}/{name}: {direct} reads into p");
+        }
+        let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&stream))).unwrap();
+        let (mut p, mut tmp) = (vec![0; 2 * BS], [0; 20]);
+        for b in 0..BLOCKS {
+            let n = rs.read(&mut p).unwrap();
+            assert!(
+                n == BS && p[..n] == input[b * BS..(b + 1) * BS],
+                "{level:?}: block {b}"
+            );
+            assert!(
+                rs.reader.decoded.is_empty(),
+                "{level:?}: block {b} not read into p"
+            );
+            // Seek back into the block that went into p and read up to its end.
+            let pos = rs.seek(SeekFrom::Current(-20)).unwrap() as usize;
+            assert_eq!(pos, (b + 1) * BS - 20, "{level:?}: block {b}");
+            rs.read_exact(&mut tmp).unwrap();
+            assert!(
+                tmp == input[pos..pos + 20],
+                "{level:?}: block {b}: read after seek"
+            );
+        }
+    }
+}
+
+/// Ports `TestReaderDecodeConcurrentAfterRead`: `decode_concurrent` carries on after `read` has
+/// returned every byte of the blocks it decoded, whether they went into `p` or into the reader's
+/// buffer, and fails while that holds unread bytes.
+#[test]
+#[cfg_attr(miri, ignore = "80 KB stream too slow for miri")]
+fn decode_concurrent_after_read() {
+    const BS: usize = 16 << 10;
+    let input: Vec<u8> = (0..5 * BS).map(|i| (i / 97 % 13) as u8).collect();
+    let stream = write_stream(&input, WriterBuilder::new().block_size(BS));
+    for (name, sizes, fails) in [
+        ("none", &[][..], false),
+        ("into p", &[BS], false),
+        ("buffered to block end", &[BS / 2, BS / 2], false),
+        (
+            "into p then buffered to block end",
+            &[2 * BS, BS - 1, 1],
+            false,
+        ),
+        ("unread buffered bytes", &[BS - 1], true),
+    ] {
+        let mut r = Reader::new(&stream[..]);
+        let mut got = Vec::new();
+        for &size in sizes {
+            let mut p = vec![0; size];
+            let n = r.read(&mut p).unwrap();
+            assert_eq!(n, size.min(BS), "{name}");
+            got.extend_from_slice(&p[..n]);
+        }
+        let res = r.decode_concurrent(&mut got, 2);
+        assert_eq!(res.is_err(), fails, "{name}");
+        assert!(fails || got == input, "{name}: {} bytes", got.len());
+    }
+}
+
 /// Two concatenated 400 and 300 KiB streams, their decoded bytes and index.
 fn seek_test_concat() -> (Vec<u8>, Vec<u8>, usize, Vec<u8>) {
     let (a, b) = (seek_test_data(400 << 10, 1), seek_test_data(300 << 10, 2));

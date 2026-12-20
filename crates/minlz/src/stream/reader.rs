@@ -250,6 +250,9 @@ impl ReaderBuilder {
 }
 
 /// Streaming reader over a MinLZ-compressed [`Read`] source.
+///
+/// [`Read::read`] decodes a block straight into the caller's buffer when it holds all of it,
+/// which saves a copy; [`BufRead::fill_buf`] returns the block from the reader's buffer.
 pub struct Reader<R> {
     pub(super) r: R,
     /// Decompressed payload of the current block, after the content of the stream's dictionary.
@@ -492,7 +495,7 @@ impl<R: Read> Reader<R> {
         if (dlen as u64) > *n {
             // Need decode for the partial block.
             self.block_start += self.decoded.len() as u64;
-            self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr)?;
+            self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr, &mut [])?;
             self.decoded_pos = *n as usize;
             *n = 0;
         } else {
@@ -511,7 +514,7 @@ impl<R: Read> Reader<R> {
         let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
         self.block_start += self.decoded.len() as u64;
         if (dlen as u64) > *n {
-            self.decode_simd_chunk(chunk_len, dlen, typ, block)?;
+            self.decode_simd_chunk(chunk_len, dlen, typ, block, &mut [])?;
             self.decoded_pos = *n as usize;
             *n = 0;
         } else {
@@ -616,17 +619,16 @@ impl<R: Read> Reader<R> {
 }
 
 impl<R: Read> Reader<R> {
-    /// Make sure `self.decoded` has unread bytes available, or report that
-    /// the stream has ended gracefully.  Returns `Ok(true)` if data is now
-    /// queued in `decoded`, `Ok(false)` on clean EOF, `Err` on failure.
-    fn fill_decoded(&mut self) -> io::Result<bool> {
+    /// Reads chunks until `self.decoded` has unread bytes, a block went straight into `p`, which
+    /// holds all of it, or the stream has ended gracefully. Returns the bytes in `p`.
+    fn fill_decoded(&mut self, p: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.decoded_pos < self.decoded.len() {
-                return Ok(true);
+                return Ok(0);
             }
             let mut hdr = [0u8; CHUNK_HEADER_SIZE];
             match read_full_or_eof(&mut self.r, &mut hdr, !self.expect_eof) {
-                Ok(ReadOutcome::Eof) => return Ok(false),
+                Ok(ReadOutcome::Eof) => return Ok(0),
                 Ok(ReadOutcome::Ok) => {}
                 Err(e) => return self.set_io_err(e),
             }
@@ -639,28 +641,34 @@ impl<R: Read> Reader<R> {
                 } else if chunk_type != CHUNK_TYPE_EOF
                     && (!self.started || non_skippable(chunk_type))
                 {
-                    return self.set_err::<()>(Error::Corrupt).map(|_| false);
+                    return self.set_err(Error::Corrupt);
                 }
                 self.started = true;
             }
 
-            let res: Result<()> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {
+            let res: Result<usize> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {
                 CHUNK_TYPE_MINLZ_COMPRESSED_DATA | CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC => {
-                    self.handle_compressed_chunk(chunk_type, chunk_len)
+                    self.handle_compressed_chunk(chunk_type, chunk_len, p)
                 }
-                CHUNK_TYPE_MINLZ_SIMD => self.handle_simd_chunk(chunk_len),
-                CHUNK_TYPE_UNCOMPRESSED_DATA => self.handle_uncompressed_chunk(chunk_len),
-                CHUNK_TYPE_EOF => self.handle_eof_chunk(chunk_len),
-                CHUNK_TYPE_STREAM_IDENTIFIER => self.handle_stream_identifier(chunk_len),
-                CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => self.read_dict(chunk_type, chunk_len),
+                CHUNK_TYPE_MINLZ_SIMD => self.handle_simd_chunk(chunk_len, p),
+                CHUNK_TYPE_UNCOMPRESSED_DATA => self.handle_uncompressed_chunk(chunk_len, p),
+                CHUNK_TYPE_EOF => self.handle_eof_chunk(chunk_len).map(|()| 0),
+                CHUNK_TYPE_STREAM_IDENTIFIER => {
+                    self.handle_stream_identifier(chunk_len).map(|()| 0)
+                }
+                CHUNK_TYPE_DICT | CHUNK_TYPE_DICT_ID => {
+                    self.read_dict(chunk_type, chunk_len).map(|()| 0)
+                }
                 t if t <= MAX_NON_SKIPPABLE_CHUNK => Err(Error::Unsupported.into()),
-                _ => self.handle_skippable(chunk_type, chunk_len),
+                _ => self.handle_skippable(chunk_type, chunk_len).map(|()| 0),
             });
-            if let Err(e) = res {
-                return self.set_io_err::<()>(e).map(|_| false);
+            match res {
+                Ok(0) => {}
+                Ok(n) => return Ok(n),
+                Err(e) => return self.set_io_err(e),
             }
             // Else loop: either decoded was populated (top-of-loop returns
-            // Ok(true)) or this was a metadata chunk and we read another.
+            // Ok(0)) or this was a metadata chunk and we read another.
         }
     }
 }
@@ -673,8 +681,9 @@ impl<R: Read> Read for Reader<R> {
         if p.is_empty() {
             return Ok(0);
         }
-        if !self.fill_decoded()? {
-            return Ok(0);
+        let n = self.fill_decoded(p)?;
+        if n > 0 {
+            return Ok(n);
         }
         let n = (self.decoded.len() - self.decoded_pos).min(p.len());
         p[..n].copy_from_slice(&self.decoded[self.decoded_pos..self.decoded_pos + n]);
@@ -692,9 +701,7 @@ impl<R: Read> BufRead for Reader<R> {
         if let Some(err) = &self.err {
             return Err(clone_io_err(err));
         }
-        if !self.fill_decoded()? {
-            return Ok(&[]);
-        }
+        self.fill_decoded(&mut [])?;
         Ok(&self.decoded[self.decoded_pos..])
     }
 
@@ -708,7 +715,14 @@ impl<R: Read> BufRead for Reader<R> {
 // -------------------- chunk handlers --------------------
 
 impl<R: Read> Reader<R> {
-    fn handle_compressed_chunk(&mut self, chunk_type: u8, chunk_len: usize) -> Result<()> {
+    /// Reads and decodes a MinLZ chunk, straight into `p` if it holds the block, and returns the
+    /// bytes in `p`.
+    fn handle_compressed_chunk(
+        &mut self,
+        chunk_type: u8,
+        chunk_len: usize,
+        p: &mut [u8],
+    ) -> Result<usize> {
         if chunk_len < CHECKSUM_SIZE {
             return Err(Error::Corrupt.into());
         }
@@ -716,7 +730,7 @@ impl<R: Read> Reader<R> {
         self.ensure_buf(chunk_len)?;
         read_exact_or_corrupt(&mut self.r, &mut self.buf[..chunk_len])?;
         let (dlen, typ, hdr) = self.check_compressed(chunk_len)?;
-        self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr)
+        self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr, p)
     }
 
     /// Checks the header of the block of the MinLZ chunk (0x02, 0x03) of `chunk_len` bytes in
@@ -736,8 +750,9 @@ impl<R: Read> Reader<R> {
         Ok((dlen, typ, hdr))
     }
 
-    /// Decodes the block that [`check_compressed`](Self::check_compressed) checked to
-    /// `self.decoded`, after the content of the stream's dictionary.
+    /// Decodes the block that [`check_compressed`](Self::check_compressed) checked to `p` if it
+    /// holds it, with the content of a dictionary in place, else to `self.decoded`, after the
+    /// content (Go `blockDst`). Returns the bytes in `p`.
     fn decode_compressed(
         &mut self,
         chunk_type: u8,
@@ -745,33 +760,47 @@ impl<R: Read> Reader<R> {
         dlen: usize,
         typ: u8,
         hdr: usize,
-    ) -> Result<()> {
+        p: &mut [u8],
+    ) -> Result<usize> {
         let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
         let body = &self.buf[CHECKSUM_SIZE..chunk_len];
-        self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
-        decode_minlz_block(&mut self.decoded, body, dlen, typ, hdr, self.dict.as_ref())?;
-        debug_assert_eq!(self.decoded.len(), dlen);
-
+        let d = self.dict.as_ref();
+        let direct = holds(p, dlen);
+        let out: &[u8] = if direct {
+            decode_minlz_block_to(&mut p[..dlen], body, typ, hdr, d)?;
+            &p[..dlen]
+        } else {
+            self.decoded.room(dlen, d, self.max_block);
+            decode_minlz_block(&mut self.decoded, body, dlen, typ, hdr, d)?;
+            &self.decoded
+        };
+        debug_assert_eq!(out.len(), dlen);
         if !self.ignore_crc {
-            let to_crc: &[u8] = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
-                // CRC for 0x03 chunks is over the compressed body, *after*
-                // stripping the varint.  Mirror `Go reader.go:343`.
-                &body[hdr..]
-            } else {
-                &self.decoded[..]
-            };
-            if masked_crc32c(to_crc) != checksum {
-                return Err(Error::Crc.into());
-            }
+            check_minlz_crc(chunk_type, checksum, &body[hdr..], out)?;
         }
-        self.decoded_pos = 0;
-        Ok(())
+        Ok(self.block_done(dlen, direct))
     }
 
-    fn handle_simd_chunk(&mut self, chunk_len: usize) -> Result<()> {
+    /// Records a block of `n` bytes that went to `p` if `direct`, else to `self.decoded`, and
+    /// returns the bytes in `p` (Go `blockDone`). A block in `p` is passed on whole:
+    /// `self.decoded` doesn't hold it, so it counts in `block_start`, and a seek into it goes
+    /// through the index.
+    fn block_done(&mut self, n: usize, direct: bool) -> usize {
+        self.decoded_pos = 0;
+        if !direct {
+            return 0;
+        }
+        self.block_start += n as u64;
+        self.decoded.clear();
+        n
+    }
+
+    /// Reads and decodes a SIMD chunk, as
+    /// [`handle_compressed_chunk`](Self::handle_compressed_chunk).
+    fn handle_simd_chunk(&mut self, chunk_len: usize, p: &mut [u8]) -> Result<usize> {
         self.block_start += self.decoded.len() as u64;
         let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
-        self.decode_simd_chunk(chunk_len, dlen, typ, block)
+        self.decode_simd_chunk(chunk_len, dlen, typ, block, p)
     }
 
     /// Reads a SIMD chunk of `chunk_len` bytes to `self.buf`, and returns its decoded size, block
@@ -787,29 +816,39 @@ impl<R: Read> Reader<R> {
         Ok((dlen, typ, chunk_len - block.len()))
     }
 
-    /// Decodes the SIMD chunk that [`read_simd_chunk`](Self::read_simd_chunk) read, to
-    /// `self.decoded`, after the content of the stream's dictionary.
+    /// Decodes the SIMD chunk that [`read_simd_chunk`](Self::read_simd_chunk) read, to `p` if
+    /// it holds the block and the block uses no dictionary, else to `self.decoded`, after the
+    /// content of the stream's dictionary. Returns the bytes in `p`.
     fn decode_simd_chunk(
         &mut self,
         chunk_len: usize,
         dlen: usize,
         typ: u8,
         block: usize,
-    ) -> Result<()> {
-        self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
-        self.decoded_pos = 0;
+        p: &mut [u8],
+    ) -> Result<usize> {
         let payload = &self.buf[..chunk_len];
         let d = block_dict(self.dict.as_ref(), typ, dlen, self.max_block)?;
+        // With the content in place, blocks that use the dictionary decode slower (Go `blockDst`).
+        let direct = d.is_none() && holds(p, dlen);
         // The decoder writes every byte, so a reused buffer needs no clearing.
-        let dst = match d {
-            Some(_) => self.decoded.with_content_mut(dlen),
-            None => self.decoded.out_mut(dlen),
+        let dst = if direct {
+            &mut p[..dlen]
+        } else {
+            self.decoded.room(dlen, self.dict.as_ref(), self.max_block);
+            match d {
+                Some(_) => self.decoded.with_content_mut(dlen),
+                None => self.decoded.out_mut(dlen),
+            }
         };
         decode_simd_chunk(dst, payload, &payload[block..], d, typ, self.ignore_crc)
-            .inspect_err(|_| self.decoded.clear())
+            .inspect_err(|_| self.decoded.clear())?;
+        Ok(self.block_done(dlen, direct))
     }
 
-    fn handle_uncompressed_chunk(&mut self, chunk_len: usize) -> Result<()> {
+    /// Reads an uncompressed chunk, straight into `p` if it holds the data, and returns the bytes
+    /// in `p`.
+    fn handle_uncompressed_chunk(&mut self, chunk_len: usize, p: &mut [u8]) -> Result<usize> {
         if chunk_len < CHECKSUM_SIZE || chunk_len > self.max_buf_size() {
             return Err(Error::Corrupt.into());
         }
@@ -825,11 +864,15 @@ impl<R: Read> Reader<R> {
         let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
 
         // The read overwrites the n bytes; errors are sticky, so a failed read exposes nothing.
-        self.decoded.room(n, self.dict.as_ref(), self.max_block);
-        let dst = self.decoded.out_mut(n);
+        let direct = holds(p, n);
+        let dst = if direct {
+            &mut p[..n]
+        } else {
+            self.decoded.room(n, self.dict.as_ref(), self.max_block);
+            self.decoded.out_mut(n)
+        };
         read_uncompressed(&mut self.r, dst, checksum, self.ignore_crc)?;
-        self.decoded_pos = 0;
-        Ok(())
+        Ok(self.block_done(n, direct))
     }
 
     fn handle_eof_chunk(&mut self, chunk_len: usize) -> Result<()> {
@@ -1132,6 +1175,55 @@ pub(super) fn decode_minlz_block(
     .map_err(Error::Block)?;
     dst.end = dst.start + n;
     Ok(())
+}
+
+/// [`decode_minlz_block`] to `dst`, which has the decoded size. Blocks of types 3 and 5 use `d`
+/// with its content in place.
+pub(super) fn decode_minlz_block_to(
+    dst: &mut [u8],
+    body: &[u8],
+    typ: u8,
+    hdr: usize,
+    d: Option<&Dict>,
+) -> Result<()> {
+    match d.filter(|_| typ != 0) {
+        None => block::decode_chunk_body_to(dst, body),
+        Some(d) => {
+            let blk = DictBlock {
+                typ,
+                size: dst.len(),
+                header: body,
+                body: &body[hdr..],
+            };
+            block::decode_dict_to(dst, d, &blk)
+        }
+    }
+    .map_err(|e| Error::Block(e).into())
+}
+
+/// Checks `checksum`, the CRC of a MinLZ chunk of type `chunk_type`: over `block`, the block
+/// after its header, for 0x03, else over `out`, its output.
+pub(super) fn check_minlz_crc(
+    chunk_type: u8,
+    checksum: u32,
+    block: &[u8],
+    out: &[u8],
+) -> Result<()> {
+    let c = if chunk_type == CHUNK_TYPE_MINLZ_COMPRESSED_DATA_COMP_CRC {
+        block
+    } else {
+        out
+    };
+    if masked_crc32c(c) != checksum {
+        return Err(Error::Crc.into());
+    }
+    Ok(())
+}
+
+/// Reports whether `p` holds a block of `n` bytes, which then decodes straight into it, saving the
+/// copy from the reader's buffer.
+fn holds(p: &[u8], n: usize) -> bool {
+    n > 0 && p.len() >= n
 }
 
 /// Returns the decoded size, the type and the SIMD block of the payload of a SIMD chunk

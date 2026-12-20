@@ -442,6 +442,34 @@ pub(crate) fn decode_dict_at(
     Ok(())
 }
 
+/// [`decode_dict_at`] to `dst`, which has the decoded size.
+///
+/// # Panics
+/// If `dst` doesn't have the decoded size.
+pub(crate) fn decode_dict_to(
+    dst: &mut [u8],
+    dict: &Dict,
+    blk: &DictBlock<'_>,
+) -> Result<(), Error> {
+    assert_eq!(dst.len(), blk.size);
+    let book = minlz_dict_book(dict, blk)?;
+    // SAFETY: `dst` has `blk.size` writable bytes, and as it is borrowed mutably, the content
+    // and the book of `dict` don't overlap it. The content is padded, and the book is the
+    // dictionary's, whose directory leaves PAD bytes after each offset. The dictionary's repeat
+    // offset is at least 1.
+    unsafe {
+        let cont = dict.content().padded();
+        decode::minlz_decode_reloc(
+            dst.as_mut_ptr(),
+            blk.size,
+            blk.body,
+            dict.repeat(),
+            cont,
+            book,
+        )
+    }
+}
+
 /// Decodes `blk`, a MinLZ block of type 3 or 5 of `dict`, to `buf[start..start + blk.size]`,
 /// after the content of `dict`, `buf[start - cl..start]` (the contiguous layout of `SPEC_DICT.md`
 /// Appendix B), which it doesn't check against `dict` and never writes. Copies don't reach
@@ -817,6 +845,17 @@ pub(crate) fn decode_chunk_body_into(
         }
     }
     Ok(dlen)
+}
+
+/// Decodes a MinLZ stream-chunk body to `dst`, which has its decoded size.
+///
+/// # Panics
+/// If `dst` doesn't have the decoded size.
+pub(crate) fn decode_chunk_body_to(dst: &mut [u8], body: &[u8]) -> Result<(), Error> {
+    let (dlen, compressed) = split_chunk_body(body)?;
+    assert_eq!(dst.len(), dlen);
+    // SAFETY: `dst` has `dlen` writable bytes.
+    unsafe { decode::minlz_decode(dst.as_mut_ptr(), dlen, compressed) }
 }
 
 /// Split a chunk body into `dlen` and the compressed bytes.  Unlike a

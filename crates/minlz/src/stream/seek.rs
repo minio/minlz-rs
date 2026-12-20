@@ -303,6 +303,10 @@ fn is_dict_missing(e: &io::Error) -> bool {
 /// is only checked to lie between the size decoded from the index entry to there and the
 /// uncompressed offset there.
 ///
+/// A read into a buffer that holds a whole block decodes the block straight into it, and the
+/// reader doesn't keep the block, so a seek back into it goes through the index: the block is
+/// read and decoded again.
+///
 /// `ReadSeeker` implements [`Read`] (forwarded to the inner reader) and
 /// [`Seek`] (interpreted as uncompressed offsets, never compressed).  See
 /// [`ReadSeeker::read_at`] for the [`std::io::Read`] + offset hybrid.
@@ -334,7 +338,7 @@ fn is_dict_missing(e: &io::Error) -> bool {
 /// ```
 pub struct ReadSeeker<R: Read + Seek> {
     /// Its `seeking` holds the index.
-    reader: Reader<R>,
+    pub(super) reader: Reader<R>,
 }
 
 impl<R: Read + Seek> ReadSeeker<R> {
@@ -492,8 +496,8 @@ impl<R: Read + Seek> ReadSeeker<R> {
         // Inside the current block, or at its end where the source already is. Before the reader
         // has read from the source, the source may be anywhere: with `ignore_stream_id` it has
         // `header_read` from the start, so it must also hold a block or be past offset 0. An
-        // index jump, or a skip that ends at a block boundary, leaves no decoded block with the
-        // source at the next chunk.
+        // index jump, a skip that ends at a block boundary, or a block read straight into the
+        // caller's buffer, leaves no decoded block with the source at the next chunk.
         let block_start = self.reader.block_start;
         let block_end = block_start + self.reader.decoded.len() as u64;
         if in_block
