@@ -452,7 +452,7 @@ fn make_test_data(n: usize) -> Vec<u8> {
 
 /// Go's `simdTestData`: n bytes of text, with a random part that doesn't compress and a table
 /// of numbers for delta literals.
-fn simd_test_data(n: usize) -> Vec<u8> {
+pub(crate) fn simd_test_data(n: usize) -> Vec<u8> {
     let mut b = make_test_data(n);
     let mut rng = xorshift(0x51);
     for v in &mut b[n / 3..n / 3 + (n / 8).min(48 << 10)] {

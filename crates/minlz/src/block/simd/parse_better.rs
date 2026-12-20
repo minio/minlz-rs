@@ -17,6 +17,7 @@
 
 use super::MAX_LEN;
 use super::encode::{Encoder, match_at, match_back};
+use super::opts::NEAR_OFF;
 use super::parse_block::Entry;
 use crate::block::Sink;
 use crate::block::format::INPUT_MARGIN;
@@ -41,6 +42,16 @@ pub(super) fn better_max_off(n: usize) -> [usize; 2] {
 }
 
 impl<'a, Sk: Sink> Encoder<'a, Sk> {
+    /// Returns better_max_off(n), with the limits of min_match(1). Go's `betterMaxOff`.
+    pub(super) fn better_max_off(&self, n: usize) -> [usize; 2] {
+        let m = better_max_off(n);
+        if self.min_near {
+            [0, m[1].min(NEAR_OFF)]
+        } else {
+            m
+        }
+    }
+
     /// Parses src like Go's function `encodeBlockBetterGo`, without its size and offset limits.
     pub(super) fn encode_block_better(&mut self, src: &'a [u8]) {
         let mut l_table = table_pool::get(&U32_17);
@@ -89,7 +100,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
 
-        let max_off = better_max_off(src.len() - s0);
+        let max_off = self.better_max_off(src.len() - s0);
         'outer: loop {
             let mut candidate_l;
             let mut next_s;
@@ -168,6 +179,28 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             // A match of MAX_LEN+1 bytes needs an escape, so leave its last byte as a literal.
             if length == MAX_LEN + 1 {
                 length -= 1;
+            }
+            // One branch for the options, which cost about 1% each where checked one by one.
+            if self.parse_opts {
+                if offset > self.back_ref {
+                    s = next_s + 1;
+                    if s >= s_limit {
+                        break 'outer;
+                    }
+                    // SAFETY: s < s_limit.
+                    cv = unsafe { load64(src, s) };
+                    continue;
+                }
+                if length < self.min_match && (!rep || length < self.min_rep) {
+                    // The match stays literals (min_match), and the search resumes after it.
+                    s = base + length;
+                    if s >= s_limit {
+                        break 'outer;
+                    }
+                    // SAFETY: s < s_limit.
+                    cv = unsafe { load64(src, s) };
+                    continue;
+                }
             }
             if !self.fast(src, next_emit, base, base + length, offset) {
                 if rep {
@@ -264,7 +297,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         // SAFETY: the block from s has more than MIN_SAVING bytes.
         let mut cv = unsafe { load64(src, s) };
 
-        let max_off = better_max_off(src.len() - self.pos);
+        let max_off = self.better_max_off(src.len() - self.pos);
         'outer: loop {
             let mut candidate_l;
             let mut next_s;
@@ -352,6 +385,28 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             // A match of MAX_LEN+1 bytes needs an escape, so leave its last byte as a literal.
             if length == MAX_LEN + 1 {
                 length -= 1;
+            }
+            // One branch for the options, which cost about 1% each where checked one by one.
+            if self.parse_opts {
+                if offset > self.back_ref {
+                    s = next_s + 1;
+                    if s >= s_limit {
+                        break 'outer;
+                    }
+                    // SAFETY: s < s_limit.
+                    cv = unsafe { load64(src, s) };
+                    continue;
+                }
+                if length < self.min_match && (!rep || length < self.min_rep) {
+                    // The match stays literals (min_match), and the search resumes after it.
+                    s = base + length;
+                    if s >= s_limit {
+                        break 'outer;
+                    }
+                    // SAFETY: s < s_limit.
+                    cv = unsafe { load64(src, s) };
+                    continue;
+                }
             }
             if !self.fast(src, next_emit, base, base + length, offset) {
                 if rep {

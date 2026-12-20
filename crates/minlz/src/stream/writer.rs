@@ -799,4 +799,4 @@ fn clone_io_err(e: &io::Error) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

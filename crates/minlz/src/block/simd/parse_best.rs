@@ -16,8 +16,8 @@
 //! `encode_l3.go`.
 
 use super::MAX_LEN;
-use super::encode::{BLOCK_BITS, Encoder, match_back};
-use super::opts::OP_COSTS;
+use super::encode::{BLOCK_BITS, Encoder, MAX_LONG, match_back};
+use super::opts::{BACK_REFS, OP_COSTS, too_short};
 use crate::block::Sink;
 use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
@@ -75,6 +75,15 @@ struct Scorer<'s> {
     best: Match,
     /// The index of the phrase book whose entries the block takes, if any.
     ph: Option<PhraseChains<'s>>,
+    /// Set if an option limits the matches: the limits after it are only read then. Go's
+    /// `limited`.
+    limited: bool,
+    /// The Encoder's back_ref, min_match, min_rep, min_near and max_op.
+    back_ref: usize,
+    min_match: usize,
+    min_rep: usize,
+    min_near: bool,
+    max_op: usize,
 }
 
 impl Scorer<'_> {
@@ -86,6 +95,9 @@ impl Scorer<'_> {
     unsafe fn extend(&mut self, offset: usize, s: usize, n: usize, rep: bool) {
         let src = self.src;
         debug_assert!(offset < s && s + n <= src.len());
+        if self.limited && s - offset > self.back_ref {
+            return;
+        }
         let (mut p, mut end) = (s + n, offset + n);
         // SAFETY: end < p in the loop.
         while p < src.len() {
@@ -109,12 +121,25 @@ impl Scorer<'_> {
         let back = unsafe { match_back(src, s, offset, offset.min(s - self.next_emit)) };
         let (m_offset, m_s) = (offset - back, s - back);
         let length = end - m_offset;
+        if self.limited
+            && (length < self.min_match && (!rep || length < self.min_rep)
+                || self.min_near && !rep && too_short(length, m_s - m_offset))
+        {
+            return;
+        }
 
         // Bigger score is better.
         // -lit_bits*m_s is the base cost of the literals before the match.
         let mut score = self.lit_bits * (length as isize - m_s as isize) - self.token_bits;
-        if m_s - self.next_emit > MAX_LEN {
+        // Splits (split_long) are priced as escapes: pricing their operations made blocks
+        // larger, but no faster.
+        let lits = m_s - self.next_emit;
+        if lits > MAX_LEN {
             score -= ESCAPE_BITS;
+            if self.limited && self.max_op < MAX_LONG {
+                // long_lits adds operations of max_op literals (max_length).
+                score -= self.lits_ops(lits);
+            }
         }
         if m_s > self.next_emit {
             score -= self.ll_bits;
@@ -140,6 +165,10 @@ impl Scorer<'_> {
             score -= self.token_bits * ((length - 1) / MAX_LEN) as isize;
         } else if length > MAX_LEN {
             score -= ESCAPE_BITS;
+            if self.limited && self.max_op < MAX_LONG {
+                // emit_long splits it into operations of max_op (max_length).
+                score -= (self.token_bits + ESCAPE_BITS) * ((length - 1) / self.max_op) as isize;
+            }
         }
         if !rep && score <= -self.lit_bits * m_s as isize {
             // Eliminate if no savings, we might find a better one.
@@ -196,8 +225,12 @@ impl Scorer<'_> {
         // SAFETY: by the caller.
         let cv = unsafe { load64(src, p) };
         let mut base = -self.lit_bits * p as isize - self.token_bits;
-        if p - self.next_emit > MAX_LEN {
+        let lits = p - self.next_emit;
+        if lits > MAX_LEN {
             base -= ESCAPE_BITS;
+            if self.limited && self.max_op < MAX_LONG {
+                base -= self.lits_ops(lits);
+            }
         }
         if p > self.next_emit {
             base -= self.ll_bits;
@@ -225,6 +258,12 @@ impl Scorer<'_> {
                 };
             }
         }
+    }
+
+    /// Returns the cost of the operations of max_op literals that long_lits adds before an
+    /// operation with lits literals.
+    fn lits_ops(&self, lits: usize) -> isize {
+        (self.token_bits + self.ll_bits + ESCAPE_BITS) * ((lits - 1) / self.max_op) as isize
     }
 
     /// Makes the first entry of those that cover the best match, a match at a new offset, the
@@ -364,6 +403,15 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             split_cost: self.knobs.split_cost && self.no_overlap,
             best: Match::default(),
             ph: if PH { self.chains } else { None },
+            limited: self.back_ref != BACK_REFS[0]
+                || self.min_match != 0
+                || self.min_near
+                || self.max_op != MAX_LONG,
+            back_ref: self.back_ref,
+            min_match: self.min_match,
+            min_rep: self.min_rep,
+            min_near: self.min_near,
+            max_op: self.max_op,
         };
         let (mut s, mut repeat) = (self.pos.max(1), self.rep);
         // SAFETY: the block from s has more than MIN_SAVING bytes.
