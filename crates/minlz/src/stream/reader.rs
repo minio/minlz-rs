@@ -499,7 +499,7 @@ impl<R: Read> Reader<R> {
         let (dlen, typ, hdr) = self.check_compressed(chunk_len)?;
         if (dlen as u64) > *n {
             // Need decode for the partial block.
-            self.block_start += self.decoded.len() as u64;
+            self.pass_block();
             self.decode_compressed(chunk_type, chunk_len, dlen, typ, hdr, &mut [])?;
             self.decoded_pos = *n as usize;
             *n = 0;
@@ -517,7 +517,7 @@ impl<R: Read> Reader<R> {
     /// [`skip_compressed_or_decode`](Self::skip_compressed_or_decode).
     fn skip_simd_or_decode(&mut self, chunk_len: usize, n: &mut u64) -> Result<()> {
         let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
-        self.block_start += self.decoded.len() as u64;
+        self.pass_block();
         if (dlen as u64) > *n {
             self.decode_simd_chunk(chunk_len, dlen, typ, block, &mut [])?;
             self.decoded_pos = *n as usize;
@@ -543,7 +543,7 @@ impl<R: Read> Reader<R> {
         }
         if (n2 as u64) > *n {
             // Partial — read CRC + body into `decoded` and verify.
-            self.block_start += self.decoded.len() as u64;
+            self.pass_block();
             self.ensure_buf(CHECKSUM_SIZE)?;
             read_exact_or_corrupt(&mut self.r, &mut self.buf[..CHECKSUM_SIZE])?;
             let checksum = read_u32_le(&self.buf[..CHECKSUM_SIZE]);
@@ -656,9 +656,7 @@ impl<R: Read> Reader<R> {
         if let Some(err) = &self.err {
             return Err(clone_io_err(err));
         }
-        self.block_start += self.decoded.len() as u64;
-        self.decoded.clear();
-        self.decoded_pos = 0;
+        self.pass_block();
         super::append::append_to(self, dst, max, threads).or_else(|e| self.set_io_err(e))
     }
 }
@@ -771,7 +769,7 @@ impl<R: Read> Reader<R> {
         if chunk_len < CHECKSUM_SIZE {
             return Err(Error::Corrupt.into());
         }
-        self.block_start += self.decoded.len() as u64;
+        self.pass_block();
         self.ensure_buf(chunk_len)?;
         read_exact_or_corrupt(&mut self.r, &mut self.buf[..chunk_len])?;
         let (dlen, typ, hdr) = self.check_compressed(chunk_len)?;
@@ -831,19 +829,25 @@ impl<R: Read> Reader<R> {
     /// `self.decoded` doesn't hold it, so it counts in `block_start`, and a seek into it goes
     /// through the index.
     fn block_done(&mut self, n: usize, direct: bool) -> usize {
-        self.decoded_pos = 0;
         if !direct {
             return 0;
         }
         self.block_start += n as u64;
-        self.decoded.clear();
         n
+    }
+
+    /// Counts the decoded block in `block_start` and drops it, before the next one: a failed
+    /// decode of that leaves the reader at its start, with nothing decoded.
+    fn pass_block(&mut self) {
+        self.block_start += self.decoded.len() as u64;
+        self.decoded.clear();
+        self.decoded_pos = 0;
     }
 
     /// Reads and decodes a SIMD chunk, as
     /// [`handle_compressed_chunk`](Self::handle_compressed_chunk).
     fn handle_simd_chunk(&mut self, chunk_len: usize, p: &mut [u8]) -> Result<usize> {
-        self.block_start += self.decoded.len() as u64;
+        self.pass_block();
         let (dlen, typ, block) = self.read_simd_chunk(chunk_len)?;
         self.decode_simd_chunk(chunk_len, dlen, typ, block, p)
     }
@@ -897,7 +901,7 @@ impl<R: Read> Reader<R> {
         if chunk_len < CHECKSUM_SIZE || chunk_len > self.max_buf_size() {
             return Err(Error::Corrupt.into());
         }
-        self.block_start += self.decoded.len() as u64;
+        self.pass_block();
         // Read the 4-byte checksum first into `buf` so we can stream the
         // payload directly into `decoded` (Go does the same).
         let n = chunk_len - CHECKSUM_SIZE;

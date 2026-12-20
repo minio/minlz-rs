@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -2856,6 +2856,38 @@ fn decode_concurrent_callback_panic_returns() {
         Ok(true),
         "decode_concurrent must unwind, not hang"
     );
+}
+
+/// After a block fails to decode, through the reader's buffer or straight into the caller's,
+/// `consume` and `fill_buf` don't panic, and the error stays.
+#[test]
+fn consume_after_block_error() {
+    const BS: usize = 4 << 10;
+    let data: Vec<u8> = (0..3 * BS).map(|i| (i / 5 % 11) as u8).collect();
+    for level in [block::Level::BalancedSimd, block::Level::Balanced] {
+        let mut s = write_stream(&data, WriterBuilder::new().block_size(BS).level(level));
+        // The body of the second data chunk, past its checksum and header.
+        let second = find_chunk(&s, 2, |t| matches!(t, 0x02 | 0x10));
+        let end = second + CHUNK_HEADER_SIZE + read_chunk_len(&s[second + 1..]);
+        s[end - 3] ^= 0xff;
+        for size in [100, BS] {
+            let mut r = Reader::new(&s[..]);
+            // The first block through the reader's buffer, read to its end.
+            let mut p = vec![0; BS];
+            r.read_exact(&mut p[..1]).unwrap();
+            r.read_exact(&mut p[1..]).unwrap();
+            r.read(&mut p[..size]).expect_err("damaged block");
+            r.consume(0);
+            assert!(
+                r.fill_buf().is_err(),
+                "{level:?}, read of {size}: not sticky"
+            );
+            assert!(
+                r.read(&mut p).is_err(),
+                "{level:?}, read of {size}: not sticky"
+            );
+        }
+    }
 }
 
 /// The decode buffer zero-fills only where it grows: an output overwrites the bytes of earlier
