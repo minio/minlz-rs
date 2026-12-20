@@ -256,12 +256,25 @@ fn time_runs(unit: Duration, mut f: impl FnMut() -> io::Result<()>) -> io::Resul
 /// The time of each of `n` runs, rounded to microseconds, after `n` if more than one (Go's
 /// `runsString`).
 fn runs_string(n: u32, each: Duration) -> String {
-    let each = Duration::from_micros(((each.as_nanos() + 500) / 1000) as u64);
-    if n > 1 {
-        format!("{n} x {each:?}")
-    } else {
-        format!("{each:?}")
+    let each = go_duration(Duration::from_micros(
+        ((each.as_nanos() + 500) / 1000) as u64,
+    ));
+    if n > 1 { format!("{n} x {each}") } else { each }
+}
+
+/// `d` as Go's `time.Duration.String` prints it. Below a minute, `Debug` picks the same unit and
+/// fraction; from a minute, Go adds minutes and hours.
+fn go_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if d.is_zero() {
+        return "0s".into();
+    } else if s < 60 {
+        return format!("{d:?}");
     }
+    let frac = format!(".{:09}", d.subsec_nanos());
+    let frac = frac.trim_end_matches('0').trim_end_matches('.');
+    let h = (s >= 3600).then(|| format!("{}h", s / 3600));
+    format!("{}{}m{}{frac}s", h.unwrap_or_default(), s / 60 % 60, s % 60)
 }
 
 /// Times `f` with [`time_runs`], and returns its speed on `bytes` and the step as printed: its
@@ -295,6 +308,29 @@ mod tests {
             runs_string(1, Duration::from_nanos(1_234_567_890)),
             "1.234568s"
         );
+        assert_eq!(runs_string(3, Duration::from_nanos(400)), "3 x 0s");
+    }
+
+    /// Rows of Go's `durationTests`, and more from a minute up.
+    #[test]
+    fn go_duration_as_go() {
+        const MIN: u64 = 60_000_000_000;
+        for (ns, want) in [
+            (0, "0s"),
+            (1, "1ns"),
+            (1_100, "1.1µs"),
+            (2_200_000, "2.2ms"),
+            (3_300_000_000, "3.3s"),
+            (4 * MIN + 5_000_000_000, "4m5s"),
+            (4 * MIN + 5_001_000_000, "4m5.001s"),
+            (5 * 60 * MIN + 6 * MIN + 7_001_000_000, "5h6m7.001s"),
+            (8 * MIN + 1, "8m0.000000001s"),
+            (MIN, "1m0s"),
+            (65_500_000_000, "1m5.5s"),
+            (60 * MIN, "1h0m0s"),
+        ] {
+            assert_eq!(go_duration(Duration::from_nanos(ns)), want, "{ns}");
+        }
     }
 
     #[test]
