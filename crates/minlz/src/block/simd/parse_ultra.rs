@@ -207,7 +207,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         // The literals of an operation start at lit, which a match left as literals doesn't move.
         let (mut lit, mut anchor) = (self.pos, self.pos);
         for q in seqs {
-            let (ml, off) = (q.ml as usize, q.off as usize);
+            let (ml, mut off) = (q.ml as usize, q.off as usize);
             let base = anchor + q.ll as usize;
             let lits = &src[lit..base];
             anchor = base + ml;
@@ -220,7 +220,12 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             if off < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
-            let rep = off == self.rep;
+            let mut rep = off == self.rep;
+            if self.opts.near_align {
+                // A moved match takes a new offset, so a later repeat of the parse codes its
+                // offset.
+                (off, rep) = self.align.choose(src, lit, base, off, n, rep);
+            }
             if ml < self.min_match && (!rep || ml < self.min_rep)
                 || self.min_near && !rep && too_short(ml, off)
                 || rep && lits.is_empty() && ml < 4
@@ -228,7 +233,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 // A repeat of the parse that is no longer one, or a match the parse took whole at
                 // the end of its window, is shorter than min_match allows, so it stays literals.
                 // So does a repeat without literals of under 4 bytes, which the parse doesn't
-                // take.
+                // take, but a move can make: the offset it moved to repeats.
                 continue;
             }
             if rep {
@@ -236,8 +241,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             } else {
                 self.emit_copy_lits(lits, off, n);
             }
+            if self.opts.near_align {
+                self.align.add(base, n, off);
+            }
             if n < ml {
                 self.emit_copy(rep_after(off, ml), ml - n);
+                if self.opts.near_align {
+                    self.align.add(base + n, ml - n, rep_after(off, ml));
+                }
             }
             debug_assert_eq!(self.rep, rep_after(off, ml), "ultra: repeat offset");
             lit = anchor;

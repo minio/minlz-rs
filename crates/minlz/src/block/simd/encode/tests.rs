@@ -1547,46 +1547,50 @@ fn ultra_simd_ops() {
 
 /// TestUltraStreamCounts: the statistics of a LevelUltraSIMD parse count the values that the
 /// emitters write to the operation streams, which its prices and its choice of stored streams
-/// assume.
+/// assume, also with max_length.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
-    let mut u = Parser::new();
-    parse_simd(&mut u, src, 0, 1, (None, false), None, false, &NO_OPTS);
-    let mut first = Stats::new();
-    first.init(src);
-    let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
-    let mut e = Encoder::new(&mut block[1..]);
-    e.reset(src, 0, 0);
-    e.emit_ultra(src, &u.seqs);
-    assert_eq!(e.chunks, 0, "more than one chunk");
-    let s = &e.s;
-    let streams: [(&[u8], &[u32], &[u32]); 4] = [
-        (&s.tok[..e.n_tok], &u.st.tok, &first.tok),
-        (&s.ll[..e.n_ll], &u.st.ll, &first.ll),
-        (&s.offc[..e.n_offc], &u.st.off, &first.off),
-        (&s.esc[..e.n_esc], &u.st.esc, &first.esc),
-    ];
-    for (k, (vals, cur, prev)) in streams.into_iter().enumerate() {
-        let mut h = [0; 256];
-        for &v in vals {
-            h[v as usize] += 1;
+    for max_len in [0, 3] {
+        let opts = EncodeOptions::new().max_length(max_len);
+        let mut u = Parser::new();
+        parse_simd(&mut u, src, 0, 1, (None, false), None, false, &opts);
+        let mut first = Stats::new();
+        first.init(src);
+        let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+        let mut e = Encoder::new(&mut block[1..]);
+        e.opts = opts;
+        e.reset(src, 0, 0);
+        e.emit_ultra(src, &u.seqs);
+        assert_eq!(e.chunks, 0, "max_len {max_len}: more than one chunk");
+        let s = &e.s;
+        let streams: [(&[u8], &[u32], &[u32]); 4] = [
+            (&s.tok[..e.n_tok], &u.st.tok, &first.tok),
+            (&s.ll[..e.n_ll], &u.st.ll, &first.ll),
+            (&s.offc[..e.n_offc], &u.st.off, &first.off),
+            (&s.esc[..e.n_esc], &u.st.esc, &first.esc),
+        ];
+        for (k, (vals, cur, prev)) in streams.into_iter().enumerate() {
+            let mut h = [0; 256];
+            for &v in vals {
+                h[v as usize] += 1;
+            }
+            for v in 0..cur.len() {
+                assert_eq!(
+                    cur[v] - prev[v],
+                    h[v],
+                    "max_len {max_len}, stream {k} value {v}: counted, emitted"
+                );
+            }
         }
-        for v in 0..cur.len() {
-            assert_eq!(
-                cur[v] - prev[v],
-                h[v],
-                "stream {k} value {v}: counted, emitted"
-            );
-        }
+        assert!(
+            e.n_esc > 0 && e.n_offc >= 100,
+            "max_len {max_len}: few escapes ({}) or offsets ({}) to compare",
+            e.n_esc,
+            e.n_offc
+        );
     }
-    assert!(
-        e.n_esc > 0 && e.n_offc > 0,
-        "no escapes ({}) or offsets ({}) to compare",
-        e.n_esc,
-        e.n_offc
-    );
 }
 
 /// TestUltraEmitMinMatch: emit_ultra leaves as literals a match shorter than min_match, which the

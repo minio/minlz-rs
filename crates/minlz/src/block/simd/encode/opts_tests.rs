@@ -153,12 +153,6 @@ fn opt_inputs(rng: &mut Rng) -> Vec<Vec<u8>> {
     inputs
 }
 
-/// Reports whether the parse of LevelUltraSIMD takes an option of o, which comes with its own
-/// branch: until it merges, its blocks with them are not checked. ULTRA PENDING: remove then.
-fn ultra_pending(o: &EncodeOptions) -> bool {
-    o.max_len != 0 || o.op_cost != 0 || o.near_align || o.back_ref != 0 || o.min_match != 0
-}
-
 /// Checks the options o, which set n options, with inputs and the dictionaries dicts, as Go's
 /// `TestEncodeOpt` does for each of its sets: levels they don't apply to ignore them, and SIMD
 /// blocks with them decode and have what they ask for.
@@ -177,7 +171,7 @@ fn check_opts(o: EncodeOptions, n: usize, inputs: &[Vec<u8>], dicts: &[(Dict, Re
                 Level::Ultra,
             ] {
                 let src = if l == Level::Ultra && SHORT {
-                    &src[..16 << 10]
+                    &src[..src.len().min(16 << 10)]
                 } else {
                     src
                 };
@@ -190,9 +184,6 @@ fn check_opts(o: EncodeOptions, n: usize, inputs: &[Vec<u8>], dicts: &[(Dict, Re
             }
         }
         for &l in &LEVELS {
-            if l == LEVEL_ULTRA && ultra_pending(&o) {
-                continue;
-            }
             let mut src = &src[..];
             if l == LEVEL_ULTRA {
                 // Ultra is slow, the more in debug builds.
@@ -225,9 +216,12 @@ fn check_opts(o: EncodeOptions, n: usize, inputs: &[Vec<u8>], dicts: &[(Dict, Re
                     && [LEVEL_BALANCED, LEVEL_SMALLEST, LEVEL_ULTRA].contains(&l);
                 // SuperFast and Fastest ignore min_match(1).
                 let fast = [LEVEL_SUPER_FAST, LEVEL_FASTEST].contains(&(l & !LEVEL_DELTA));
+                // Not Ultra with min_match(1): on Go's own text of 96 KiB it takes 5488 operations,
+                // 5473 without, and on this text cut to 16 KiB 1158, 1154 without, as Go does.
                 let fewer = n == 1
                     && (o.op_cost > 0 || o.min_match > 0)
                     && i == 1
+                    && !(l == LEVEL_ULTRA && o.min_match == 1)
                     && (l == LEVEL_SMALLEST
                         || l == LEVEL_ULTRA
                         || o.min_match > 1
