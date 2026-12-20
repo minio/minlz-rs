@@ -85,7 +85,8 @@ fn simd_exec() {
     let mut b = TestBuilder::default();
     // A match longer than 32 bytes has an offset below 32, without and with the no-overlap flag.
     let mut cases: Vec<(Vec<TestOp>, Vec<u8>, bool, bool)> = Vec::new();
-    // Miri: only the values on either side of MAX_LEN, and a few short random cases.
+    // Miri: only the values on either side of MAX_LEN, one escaped length that takes a loop
+    // pass, and a few short random cases.
     let pick = |v: usize, edges: &[usize]| !cfg!(miri) || edges.contains(&v);
     for d0 in (1..=40).step_by(3).filter(|&d| pick(d, &[1, 28])) {
         for off in (1..=40).filter(|&o| pick(o, &[1, 32])) {
@@ -104,7 +105,7 @@ fn simd_exec() {
     // guard page. The leading operations write output to copy from, without escapes; matches
     // at offsets below 64 overlap what they copy.
     let lead = op(MAX_LEN, 0, 1);
-    for n in (MAX_LEN + 1..=MAX_LONG).filter(|&n| pick(n, &[33, 96, 97, 288])) {
+    for n in (MAX_LEN + 1..=MAX_LONG).filter(|&n| pick(n, &[97])) {
         let mut lits = vec![0; 4 * MAX_LEN + n];
         rng.read(&mut lits);
         for off in [32, 33, 63, 64, 100] {
