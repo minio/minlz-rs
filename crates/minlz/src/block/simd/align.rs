@@ -27,6 +27,7 @@
 //! `add(base, n, off)`.
 
 use super::MAX_LEN;
+use super::opts::too_short;
 
 /// Matches remembered.
 const HIST: usize = 16;
@@ -34,16 +35,6 @@ const HIST: usize = 16;
 const HOPS: usize = 6;
 /// Offsets from here load no bytes of stores in flight.
 const FAR: usize = 64;
-
-/// The largest offset of a new match of 5 bytes with `min_match` step 1 (Go `simdNearOff`).
-pub(super) const NEAR_OFF: usize = 1023;
-
-/// Reports whether `min_match` step 1 leaves a new match of n bytes at offset off as literals
-/// (Go `simdTooShort`). The short matches that save the least go: a far offset costs more bits.
-/// Balanced already limits them by offset.
-pub(super) fn too_short(n: usize, off: usize) -> bool {
-    n < 5 || n < 6 && off > NEAR_OFF
-}
 
 /// The near-align state of a block (Go `nearAligner`).
 #[derive(Clone, Copy, Debug, Default)]

@@ -47,10 +47,6 @@ use super::format::get_uvarint;
 use crate::Error;
 use crate::dict::{SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "until the parsers align near matches")
-)]
 mod align;
 mod encode;
 pub(crate) mod opts;

@@ -24,7 +24,7 @@ use crate::stream::{
     MIN_USER_SKIPPABLE_CHUNK, MtWriter, MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, Writer,
     WriterBuilder,
 };
-use crate::{Level, try_encode, xxh3};
+use crate::{EncodeOptions, Level, try_encode, xxh3};
 
 fn round_trip(payload: &[u8]) -> Vec<u8> {
     let buf: Vec<u8> = Vec::new();
@@ -731,6 +731,62 @@ fn writer_simd_chunks() {
             assert!(types[CHUNK_TYPE_UNCOMPRESSED_DATA as usize] > 0);
             assert!(types[kind as usize] > 0, "level {}", i32::from(level));
         }
+    }
+}
+
+/// Ports `TestWriterEncodeOptions`: the SIMD chunks of a `Writer` and an `MtWriter` with encode
+/// options are the blocks of `encode_opt` with them. A step out of range fails the builders, as
+/// the block tests check.
+#[test]
+#[cfg_attr(miri, ignore = "300 KiB streams too slow for miri")]
+fn writer_encode_options() {
+    const BS: usize = 64 << 10;
+    let data = simd_test_data(300 << 10);
+    let opts = EncodeOptions::new().split_long(2).no_overlap(2);
+    let (mut block, mut want) = (Vec::new(), Vec::new());
+    for mt in [false, true] {
+        let mut stream = Vec::new();
+        if mt {
+            let b = MtWriterBuilder::new()
+                .level(Level::BalancedSimd)
+                .block_size(BS);
+            let mut w = b.encode_options(opts).build(Vec::new()).unwrap();
+            w.write_all(&data).unwrap();
+            stream = w.finish().unwrap();
+        } else {
+            let b = WriterBuilder::new()
+                .level(Level::BalancedSimd)
+                .block_size(BS);
+            let mut w = b.encode_options(opts).build(&mut stream).unwrap();
+            w.write_all(&data).unwrap();
+            w.finish().unwrap();
+        }
+        let (mut comp, mut off, mut simd) = (&stream[MAGIC_BODY_LEN + 4..], 0, 0);
+        let mut changed = false;
+        while !comp.is_empty() {
+            let l = comp[1] as usize | (comp[2] as usize) << 8 | (comp[3] as usize) << 16;
+            let src = &data[off..(off + BS).min(data.len())];
+            match comp[0] {
+                CHUNK_TYPE_MINLZ_SIMD => {
+                    crate::encode_opt(&mut block, src, Level::BalancedSimd, &opts).unwrap();
+                    crate::encode(&mut want, src, Level::BalancedSimd).unwrap();
+                    assert!(
+                        comp[4 + SIMD_HASH_SIZE..4 + l] == block[1..],
+                        "MtWriter {mt}: SIMD chunk at {off} differs from encode_opt"
+                    );
+                    changed = changed || block != want;
+                    (off, simd) = (off + src.len(), simd + 1);
+                }
+                CHUNK_TYPE_UNCOMPRESSED_DATA => off += l - CHECKSUM_SIZE,
+                _ => {}
+            }
+            comp = &comp[4 + l..];
+        }
+        assert!(
+            off == data.len() && simd > 0,
+            "MtWriter {mt}: {simd} SIMD chunks"
+        );
+        assert!(changed, "MtWriter {mt}: the options changed no chunk");
     }
 }
 

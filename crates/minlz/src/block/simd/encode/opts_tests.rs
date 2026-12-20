@@ -153,6 +153,12 @@ fn opt_inputs(rng: &mut Rng) -> Vec<Vec<u8>> {
     inputs
 }
 
+/// Reports whether the parse of LevelUltraSIMD takes an option of o, which comes with its own
+/// branch: until it merges, its blocks with them are not checked. ULTRA PENDING: remove then.
+fn ultra_pending(o: &EncodeOptions) -> bool {
+    o.max_len != 0 || o.op_cost != 0 || o.near_align || o.back_ref != 0 || o.min_match != 0
+}
+
 /// Checks the options o, which set n options, with inputs and the dictionaries dicts, as Go's
 /// `TestEncodeOpt` does for each of its sets: levels they don't apply to ignore them, and SIMD
 /// blocks with them decode and have what they ask for.
@@ -184,6 +190,9 @@ fn check_opts(o: EncodeOptions, n: usize, inputs: &[Vec<u8>], dicts: &[(Dict, Re
             }
         }
         for &l in &LEVELS {
+            if l == LEVEL_ULTRA && ultra_pending(&o) {
+                continue;
+            }
             let mut src = &src[..];
             if l == LEVEL_ULTRA {
                 // Ultra is slow, the more in debug builds.
@@ -320,7 +329,6 @@ fn check_opts(o: EncodeOptions, n: usize, inputs: &[Vec<u8>], dicts: &[(Dict, Re
 /// decode and keep to them, and the levels without SIMD ignore them. The sets run in parallel.
 #[test]
 #[cfg_attr(miri, ignore = "MiB of encodes")]
-#[ignore = "until near_align, shape_tables and the options of LevelUltraSIMD are in"]
 fn encode_opt_sets() {
     let o = EncodeOptions::new();
     let sets = [

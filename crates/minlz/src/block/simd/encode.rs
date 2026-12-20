@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+use super::align::Aligner;
 use super::opts::{
     BACK_REFS, ENTROPY_LIMIT, EntLimit, MAX_OPS, MIN_MATCH, MIN_REP_LESS, SPLIT, SPLIT_BELOW,
 };
@@ -155,6 +156,8 @@ pub(super) struct Coder {
     tmp: Box<[Table; 2]>,
     pub(super) hist: Box<[u64; 256]>,
     sample: Box<[u8; 4096]>,
+    /// Shapes new code lengths with shape_tables, made when first used.
+    shaper: Option<Box<pivco::Shaper>>,
 }
 
 /// The literal block splits: cuts, and for LevelSmallestSIMD the segment histograms and the
@@ -229,6 +232,7 @@ impl Scratch {
                 tmp: zeroed(),
                 hist: zeroed(),
                 sample: zeroed(),
+                shaper: None,
             },
         })
     }
@@ -411,6 +415,8 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     tok0: isize,
     /// Where the tokens of a chunk start: CHUNK_OPS-SMALL_CHUNK_OPS with small_chunks, else 0.
     tok_start: usize,
+    /// Moves near matches that stall the decoder, with near_align.
+    pub(super) align: Aligner,
 }
 
 /// The parsers of the levels below Smallest, which take the tables of a dictionary's setup.
@@ -578,6 +584,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             split_below: SPLIT_BELOW[0],
             tok0: 0,
             tok_start: 0,
+            align: Aligner::default(),
         }
     }
 
@@ -811,6 +818,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.parse_opts = o.back_ref != 0 || self.min_match != 0 || o.near_align;
         self.max_op = MAX_OPS[o.max_len as usize];
         self.fast_ok = delta_div == 0 && self.split_len == 0 && self.max_op == MAX_LONG;
+        self.align
+            .reset(self.back_ref, self.min_match, self.min_near);
         self.split_below = SPLIT_BELOW[o.no_overlap as usize];
         if self.no_overlap {
             self.split_below = self.split_below.max(MAX_LEN);
@@ -1080,6 +1089,28 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         Sk::copy(pos, length, offset, repeat);
     }
 
+    /// Adds the literals src[lit..base] and a match of n bytes at offset off, or the repeat
+    /// offset if rep, which self.align may move. The parsers call it out of line, so the moves
+    /// cost nothing without near_align. Go's `emitNear`.
+    #[inline(never)]
+    pub(super) fn emit_near(
+        &mut self,
+        src: &[u8],
+        lit: usize,
+        base: usize,
+        off: usize,
+        n: usize,
+        rep: bool,
+    ) {
+        let (off, rep) = self.align.choose(src, lit, base, off, n, rep);
+        if rep {
+            self.emit_repeat_lits(&src[lit..base], n);
+        } else {
+            self.emit_copy_lits(&src[lit..base], off, n);
+        }
+        self.align.add(base, n, off);
+    }
+
     /// Adds operations of only literals from lits, until the rest fits the operation of the match
     /// after them, and returns the rest.
     fn long_lits<'l>(&mut self, mut lits: &'l [u8]) -> &'l [u8] {
@@ -1313,6 +1344,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 lit_save: 0,
                 table_bits: tb,
                 ent: self.ent,
+                shape: self.opts.shape,
                 tabs: self.dict.and_then(Dict::tables),
                 tok4: self.ents > 0,
             };
@@ -1397,6 +1429,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             lit_save: self.lit_save,
             table_bits: tb,
             ent: self.ent,
+            shape: self.opts.shape,
             tabs: self.dict.and_then(Dict::tables),
             tok4: false,
         };
@@ -1636,6 +1669,28 @@ impl Coder {
         need
     }
 
+    /// Reshapes the new code lengths tmp[0] of stream k, whose values are below syms, to decode
+    /// faster (shape_tables). Its unused values that may get codes are those valid in the stream.
+    /// Go's `shape`.
+    fn shape(&mut self, k: usize, syms: usize) {
+        let (lo, hi) = match k {
+            TOK => (0, 2 * CODE_BYTES[TOK]),
+            LL | OFFC => (1, syms),
+            _ => (0, syms),
+        };
+        // The counts above syms are those of earlier streams.
+        let mut h = *self.hist;
+        h[syms..].fill(0);
+        let t = &mut self.tmp[0];
+        if self
+            .shaper
+            .get_or_insert_default()
+            .shape(&h, &mut t.lens, lo, hi)
+        {
+            t.n = pack_nibbles(&mut t.b, &t.lens[..syms]);
+        }
+    }
+
     /// put appends the values v of stream k to out, and their entry to recs. k is DELTA for delta
     /// literals. It takes the smallest of storing v, the current table, the dictionary tables and
     /// new tables for v, which cost table_bits on top of their size.
@@ -1658,6 +1713,7 @@ impl Coder {
             lit_save,
             table_bits,
             ent,
+            shape,
             tabs,
             tok4,
         } = pc;
@@ -1739,6 +1795,9 @@ impl Coder {
         }
         let room = out.room();
         if let Some(pick) = best {
+            if shape && matches!(pick, Pick::Tmp(0)) {
+                self.shape(k, syms);
+            }
             // Dictionary tables have no table bytes: they are built and shared, and never become
             // current.
             let (t, mode, n) = match pick {
@@ -1794,14 +1853,16 @@ impl Coder {
 }
 
 /// What put codes a stream with, besides the values: Encoder's fast_code, lit_save, what a new
-/// table costs on top of its size, the limits of entropy_limit, the dictionary tables, if any,
-/// and whether tokens have the range of a block with entries.
+/// table costs on top of its size, the limits of entropy_limit, whether new code lengths are
+/// shaped (shape_tables), the dictionary tables, if any, and whether tokens have the range of a
+/// block with entries.
 #[derive(Clone, Copy)]
 struct PutCfg<'a> {
     fast_code: usize,
     lit_save: u32,
     table_bits: usize,
     ent: EntLimit,
+    shape: bool,
     tabs: Option<&'a DictTables>,
     tok4: bool,
 }

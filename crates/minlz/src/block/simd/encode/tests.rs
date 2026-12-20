@@ -1746,6 +1746,7 @@ fn put_takes_dict_tables() {
         lit_save: 0,
         table_bits: TABLE_BITS,
         ent: ENTROPY_LIMIT[0],
+        shape: false,
         tabs: d.tables(),
         tok4: false,
     };

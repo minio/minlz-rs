@@ -902,7 +902,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         continue;
                     }
                 }
-                if !self.fast(src, next_emit, base, base + length, offset) {
+                if self.parse_opts && self.opts.near_align {
+                    self.emit_near(src, next_emit, base, offset, length, rep);
+                } else if !self.fast(src, next_emit, base, base + length, offset) {
                     if rep {
                         self.emit_repeat_lits(&src[next_emit..base], length);
                     } else {

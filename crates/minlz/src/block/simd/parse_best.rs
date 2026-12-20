@@ -543,18 +543,28 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             if offset < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
+            let (near, mut rep) = (self.opts.near_align, best.rep);
+            if near && best.ent == 0 {
+                (offset, rep) = self.align.choose(src, m.next_emit, base, offset, n, rep);
+            }
             if PH && best.ent > 0 {
                 self.emit_entry_lits(&src[m.next_emit..base], best.ent - 1, n);
-            } else if best.rep {
+            } else if rep {
                 self.emit_repeat_lits(&src[m.next_emit..base], n);
             } else {
                 self.emit_copy_lits(&src[m.next_emit..base], offset, n);
+            }
+            if near && best.ent == 0 {
+                self.align.add(base, n, offset);
             }
             if n < best.length {
                 // Matches over 32 bytes need an offset of at least 32. A multiple of a shorter
                 // period is one, so the rest takes operations of up to 288 bytes instead of 32.
                 offset *= MAX_LEN.div_ceil(offset);
                 self.emit_copy(offset, best.length - n);
+                if near {
+                    self.align.add(base + n, best.length - n, offset);
+                }
             }
             repeat = self.rep;
 

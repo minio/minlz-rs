@@ -20,7 +20,7 @@
 
 use std::fmt::Debug;
 
-use minlz::cpu;
+use minlz::{EncodeOptions, cpu};
 
 /// Reports whether `b` has a SIMD block header: a zero byte, then a size varint of at least
 /// 1 << 24, as the decoder tells them apart.
@@ -75,6 +75,26 @@ pub fn dict_block(b: &[u8]) -> Option<(u8, usize)> {
     let (v, _) = uvarint(b.strip_prefix(&[0])?)?;
     (v >> 24 >= 2 && v <= u64::from(u32::MAX))
         .then_some(((v >> 24) as u8, (v & 0xff_ffff) as usize))
+}
+
+/// Returns an option of every kind, at the steps that h picks, so an input picks its options
+/// (Go's `fuzzEncodeOpts`).
+pub fn encode_opts(h: u32) -> EncodeOptions {
+    let o = EncodeOptions::new()
+        .split_long(((h >> 1) % 3) as u8)
+        .entropy_limit(((h >> 3) % 7) as u8)
+        .op_cost(((h >> 6) % 5) as u8)
+        .limit_back_ref((h >> 9 & 3) as u8)
+        .min_match(((h >> 11) % 6) as u8)
+        .delta(h >> 14 & 1 == 0)
+        .big_chunks(h >> 15 & 1 != 0)
+        .max_length((h >> 18 & 3) as u8)
+        .no_overlap((h & 1 | h >> 22 & 2) as u8)
+        .small_chunks(h >> 24 & 1 != 0)
+        .near_align(h >> 16 & 1 != 0)
+        .shape_tables(h >> 17 & 1 != 0);
+    // Rarely, as it leaves the other options with nothing to do.
+    o.literals_only(h >> 20 & 7 == 0)
 }
 
 /// Fills `dst` with `fill` to its capacity, so output must not depend on what dst held, as Go's

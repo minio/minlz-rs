@@ -35,10 +35,6 @@ pub mod kernel;
 mod decode;
 mod encode;
 mod huffman;
-#[cfg_attr(
-    not(any(test, feature = "unstable-internals")),
-    expect(dead_code, reason = "until the SIMD encoder shapes tables")
-)]
 mod joint;
 mod table;
 
@@ -52,10 +48,6 @@ pub use decode::Decoder;
 pub(crate) use decode::RAN;
 pub use encode::Encoder;
 pub use huffman::build_lengths;
-#[cfg_attr(
-    not(any(test, feature = "unstable-internals")),
-    expect(unused_imports, reason = "until the SIMD encoder shapes tables")
-)]
 pub use joint::Shaper;
 pub use table::Table;
 

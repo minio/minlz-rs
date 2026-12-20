@@ -30,7 +30,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::block::simd::{MIN_SAVING, simd_header};
-use crate::block::{Level, MAX_BLOCK_SIZE, encode};
+use crate::block::{EncodeOptions, Level, MAX_BLOCK_SIZE, encode, encode_opt};
 use crate::stream::WriterBuilder;
 use crate::unzip::{simd_fixtures, unzip};
 
@@ -194,6 +194,11 @@ fn write_fuzz_seeds() {
             .into_iter()
             .filter_map(|b| simd_seed(b)),
         );
+        // Literals only: blocks without operations, whose literals decode to the output.
+        let mut lits = Vec::new();
+        let o = EncodeOptions::new().literals_only(true);
+        encode_opt(&mut lits, b, Level::BalancedSimd, &o).unwrap();
+        simd.extend(simd_seed(&lits));
         // As Go's FuzzDecodeSIMD, the slow LevelUltraSIMD only of inputs up to 64 KiB.
         if b.len() <= 64 << 10 {
             simd.extend(simd_seed(&enc(Level::UltraSimd)));
@@ -214,12 +219,20 @@ fn write_fuzz_seeds() {
     save("decode_arbitrary", dec);
     save("simd_decode", simd);
     save("stream_decode_arbitrary", sdec);
-    // Go's four stream encoders as (mode, level index), one per input, with its write method.
-    const ENCODERS: [(u8, u8); 4] = [(0x04, 10), (0x44, 4), (0xc5, 9), (0x05, 3)];
+    // Go's stream encoders as (mode, level index), one per input, with its write method; the
+    // last two take the encode options the input picks (bit 7 of the level).
+    const ENCODERS: [(u8, u8); 6] = [
+        (0x04, 10),
+        (0x44, 4),
+        (0xc5, 9),
+        (0x05, 3),
+        (0x01, 0x80 | 5),
+        (0x00, 0x80 | 6),
+    ];
     save(
         "stream_roundtrip",
         inputs.iter().enumerate().map(|(i, b)| {
-            let (mode, level) = ENCODERS[i % 4];
+            let (mode, level) = ENCODERS[i % ENCODERS.len()];
             let method = ((b.len() + i) % 4) as u8;
             [&[mode | method << 4, level][..], b].concat()
         }),
