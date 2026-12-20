@@ -196,3 +196,38 @@ fn simd_stream_decode_allocs() {
     assert_eq!(n, 0, "{n} allocs in 20 stream decodes");
     assert!(out == data);
 }
+
+/// Go's `TestReaderDecodedBufferReuse` (minio/minlz#122, #124): a reader reset to concatenated
+/// streams of 0x02 chunks reads them without allocating, also through its buffer, as reads
+/// smaller than a block take them.
+#[test]
+fn stream_reset_concat_allocs() {
+    let small = b"reused decoded buffer ".repeat(400);
+    let mut w = WriterBuilder::new()
+        .block_size(64 << 10)
+        .build(Vec::new())
+        .unwrap();
+    w.write_all(&small).unwrap();
+    let stream = w.finish().unwrap();
+    assert_eq!(stream[10], 0x02, "the block is in a 0x02 chunk");
+    let (concat, want) = ([&stream[..], &stream].concat(), small.repeat(2));
+    let mut dst = vec![0; want.len()];
+    let mut r = Reader::new(Cursor::new(&concat[..]));
+    for piece in [want.len(), 1000] {
+        let mut run = |n: usize| {
+            r.reset(Cursor::new(&concat[..concat.len() * n / want.len()]));
+            for p in dst[..n].chunks_mut(piece) {
+                r.read_exact(p).unwrap();
+            }
+            assert_eq!(r.read(&mut dst[..1]).unwrap(), 0);
+        };
+        run(small.len()); // warm up, with one stream
+        let before = ALLOCS.with(Cell::get);
+        for _ in 0..5 {
+            run(want.len());
+        }
+        let n = ALLOCS.with(Cell::get) - before;
+        assert_eq!(n, 0, "reads of {piece} bytes: {n} allocs in 5 runs");
+        assert!(dst == want, "reads of {piece} bytes");
+    }
+}

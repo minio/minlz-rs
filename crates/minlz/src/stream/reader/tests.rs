@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Error as BlockError;
@@ -27,7 +28,7 @@ use crate::stream::format::{
 };
 use crate::stream::{
     Error, MIN_USER_NON_SKIPPABLE_CHUNK, MIN_USER_SKIPPABLE_CHUNK, MtWriterBuilder, ReadSeeker,
-    Reader, ReaderBuilder, WriterBuilder,
+    Reader, ReaderBuilder, WriterBuilder, append_decompressed,
 };
 
 // -------------------- builders --------------------
@@ -441,6 +442,63 @@ fn user_chunk_callback_error_aborts_decode() {
     let mut buf = Vec::new();
     let err = { reader }.read_to_end(&mut buf).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
+/// Ports `TestUserChunkCBTruncated` (Go 32eb41f, minio/minlz#112): a user chunk cut short after
+/// an EOF chunk, where no missing EOF chunk catches it, is corrupt in every reader, with a
+/// callback for it or without. Unlike Go's, Rust callbacks get the whole chunk, so the callback
+/// of a chunk cut short isn't called.
+#[test]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn user_chunk_cb_truncated() {
+    let mut w = WriterBuilder::new().build(Vec::new()).unwrap();
+    w.write_all(b"some data").unwrap();
+    let stream = w.finish().unwrap();
+    let chunk = [&[MIN_USER_SKIPPABLE_CHUNK, 100, 0, 0][..], &[b'm'; 100]].concat();
+    let called = Arc::new(AtomicBool::new(false));
+    let builder = |cb: bool| {
+        let b = ReaderBuilder::new();
+        if !cb {
+            return b;
+        }
+        let called = called.clone();
+        b.user_chunk_callback(MIN_USER_SKIPPABLE_CHUNK, move |_, _| {
+            called.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+    };
+    for cut in [50, 5] {
+        let s = [&stream[..], &chunk[..4 + cut]].concat();
+        for cb in [false, true] {
+            let r = || builder(cb).build(&s[..]).unwrap();
+            for (op, res) in [
+                ("read", r().read_to_end(&mut Vec::new()).map(drop)),
+                ("skip", r().skip(10)),
+                (
+                    "decode_concurrent",
+                    r().decode_concurrent(io::sink(), 2).map(drop),
+                ),
+                ("append_to", r().append_to(&mut Vec::new(), None, 2)),
+                (
+                    "append_decompressed",
+                    append_decompressed(&mut Vec::new(), &s, None, 2, builder(cb)),
+                ),
+            ] {
+                let e = res.expect_err(op);
+                assert!(is_corrupt(&e), "{op} (cut {cut}, callback {cb}): {e}");
+                assert!(!called.load(Ordering::Relaxed), "{op} (cut {cut}): called");
+            }
+        }
+    }
+    // With the chunk complete, reading continues into the next stream.
+    let s = [&stream[..], &chunk, &stream].concat();
+    let mut got = Vec::new();
+    builder(true)
+        .build(&s[..])
+        .unwrap()
+        .read_to_end(&mut got)
+        .unwrap();
+    assert!(got == b"some datasome data" && called.load(Ordering::Relaxed));
 }
 
 /// Readers stop at a non-skippable user chunk outside a stream, also with a callback, while they
@@ -2189,6 +2247,7 @@ fn reader_read_whole_blocks() {
 /// buffer, and fails while that holds unread bytes.
 #[test]
 #[cfg_attr(miri, ignore = "80 KB stream too slow for miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
 fn decode_concurrent_after_read() {
     const BS: usize = 16 << 10;
     let input: Vec<u8> = (0..5 * BS).map(|i| (i / 97 % 13) as u8).collect();
@@ -2215,6 +2274,64 @@ fn decode_concurrent_after_read() {
         let res = r.decode_concurrent(&mut got, 2);
         assert_eq!(res.is_err(), fails, "{name}");
         assert!(fails || got == input, "{name}: {} bytes", got.len());
+    }
+}
+
+/// Ports `TestReadSeekerJumpDropsBlock` (`seek_simd_test.go`, Go ede3d8e, minio/minlz#114): an
+/// index jump drops the decoded block, so a read just before the jump target isn't served from it.
+#[test]
+#[cfg_attr(miri, ignore = "3 MiB stream too slow for miri")]
+fn read_seeker_jump_drops_block() {
+    let data = seek_test_data(3 << 20, 1);
+    let stream = seek_test_stream(block::Level::Balanced, &data);
+    let idx = crate::index::index_stream(&stream[..]).unwrap();
+    let mut got = [0; 100];
+    // Decode a block before the jump target, or after it. Seeking exactly to an entry doesn't
+    // decode.
+    for first in [0, data.len() - 1000] {
+        let mut rs = ReadSeeker::with_index(Reader::new(Cursor::new(&stream)), &idx).unwrap();
+        let u = rs.index().find(data.len() as u64 / 2).uncompressed as usize;
+        rs.read_exact_at(&mut got, first as u64).unwrap();
+        rs.seek(SeekFrom::Start(u as u64)).unwrap();
+        let off = u - got.len();
+        rs.read_exact_at(&mut got, off as u64).unwrap();
+        assert!(
+            got == data[off..off + got.len()],
+            "read_at({off}) after reading at {first} and seek({u})"
+        );
+    }
+}
+
+/// Ports `TestDecodeConcurrentAfterWholeBlock` (Go e94cac2, minio/minlz#137): after `read` has
+/// returned all of a block from the reader's buffer and `decode_concurrent` or `append_to` the
+/// rest, the reader is at the end of the output.
+#[test]
+#[cfg_attr(miri, ignore = "256 KiB stream too slow for miri")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn decode_concurrent_after_whole_block() {
+    const BS: usize = 64 << 10;
+    let data = seek_test_data(4 * BS, 1);
+    let stream = write_stream(&data, WriterBuilder::new().block_size(BS).append_index());
+    for op in ["decode_concurrent", "append_to"] {
+        let mut rs = ReadSeeker::new(Reader::new(Cursor::new(&stream))).unwrap();
+        // One byte first, so the block goes through the reader's buffer.
+        let mut p = vec![0; BS];
+        rs.read_exact(&mut p[..1]).unwrap();
+        rs.read_exact(&mut p[1..]).unwrap();
+        let n = match op {
+            "decode_concurrent" => {
+                let d = rs.reader.decode_concurrent(io::sink(), 2).unwrap();
+                d.bytes_written as usize
+            }
+            _ => {
+                let mut b = Vec::new();
+                rs.reader.append_to(&mut b, None, 2).unwrap();
+                b.len()
+            }
+        };
+        assert_eq!(n, data.len() - BS, "{op}");
+        let pos = rs.stream_position().unwrap();
+        assert_eq!(pos, data.len() as u64, "{op}: position");
     }
 }
 
