@@ -356,10 +356,21 @@ impl Decoder {
         if cx.base == 0 {
             dst[0] = 0;
         }
-        let mut st = [cx.base, 0, cx.rep, 0];
-        if lz > 0 {
-            self.ops(dst, body, lz, limit, size, &mut st, &mut lr, hash, cx)?;
+        if lz == 0 {
+            // Without operations the literals are the output, so they decode to it directly.
+            // It has size > 0 bytes, so a block without a dictionary has literals, as it must.
+            let out = &mut dst[cx.base - o..];
+            self.lits.direct(&mut self.t, &mut lr, out)?;
+            if lr.pos != lr.end {
+                return None;
+            }
+            if hash {
+                self.h.write(out);
+            }
+            return Some(());
         }
+        let mut st = [cx.base, 0, cx.rep, 0];
+        self.ops(dst, body, lz, limit, size, &mut st, &mut lr, hash, cx)?;
         if !lr.recs.is_empty() {
             self.lits.fill(&mut self.t, &mut lr, 0, usize::MAX, size)?;
         }
@@ -575,6 +586,24 @@ impl Lits {
         // The loops read up to SLACK bytes past the literals of a chunk.
         self.buf[self.n..self.n + PAD].fill(0);
         Some(())
+    }
+
+    /// Decodes the literal blocks of r to out, the output of a block without operations.
+    fn direct(&mut self, t: &mut Tables, r: &mut Reader, out: &mut [u8]) -> Option<()> {
+        let mut n = 0;
+        while !r.recs.is_empty() {
+            if self.blocks == MAX_LIT_BLOCKS {
+                return None;
+            }
+            self.blocks += 1;
+            let hi = pivco::MAX_BLOCK_SIZE.min(out.len() - n);
+            let (nv, v) = t.stream(r, LITS, 1, hi, &mut out[n..])?;
+            if let Some(v) = v {
+                out[n..n + nv].copy_from_slice(&v[..nv]);
+            }
+            n += nv;
+        }
+        (n == out.len()).then_some(())
     }
 
     /// Returns the literals for a chunk that reads literals a to b, and the position of their
