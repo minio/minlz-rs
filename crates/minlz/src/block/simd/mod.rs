@@ -102,8 +102,8 @@ pub(crate) const ENT_TOKS: usize = 200;
 /// entries (`SPEC_DICT.md` 2.4).
 pub(crate) const ENT_CODE: usize = MAX_LEN + 2;
 /// How far the fast loops write past the end of an operation: the AVX-512 loops for chunks with
-/// many escapes copy 64 bytes at a time, and the other x86-64 loops and the NEON loops copy
-/// escaped lengths in steps of 64 bytes.
+/// many escapes copy 64 bytes at a time, and the other x86-64, NEON and wasm loops copy escaped
+/// lengths in steps of 64 bytes.
 pub(crate) const SLACK: usize = 64;
 /// The number of readable bytes after decoded streams and literals.
 pub(crate) const PAD: usize = 64;

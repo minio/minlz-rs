@@ -275,6 +275,26 @@ unsafe fn copy_tail32(mut dst: *mut u8, mut src: *const u8, rem: usize) {
     }
 }
 
+/// Copies the bytes of an escaped length n after the first 32 from src to dst, as the AVX2 and
+/// NEON loops do: lengths up to 96 take one 64-byte copy and no loop, as the number of passes
+/// of one is hard to predict; longer ones go on in steps of 64 bytes.
+#[cold]
+#[inline(never)]
+unsafe fn long_rest(dst: *mut u8, src: *const u8, n: usize) {
+    // SAFETY: each 64 bytes start below n, so they end at most 63 bytes past it, which rules 1, 2
+    // and 4 cover; copy32 loads each 32 bytes after the previous store, as offsets from 32 need.
+    unsafe {
+        copy32(dst.add(32), src.add(32));
+        copy32(dst.add(64), src.add(64));
+        let mut i = 96;
+        while i < n {
+            copy32(dst.add(i), src.add(i));
+            copy32(dst.add(i + 32), src.add(i + 32));
+            i += 64;
+        }
+    }
+}
+
 /// Fixes up an overlapping short match (`r < ml <= 32`) AFTER `copy32(dst, dst - r)` has run:
 /// for `1 <= r < 16`, bytes `< dst` were untouched so `PERM0`/`PERM1` swizzles produce all 32
 /// bytes; for `16 <= r < 32`, `[dst..dst+16]` already holds the exact first 16 bytes so only
@@ -351,7 +371,7 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool>(
             let e = **escp as usize;
             *escp = escp.add(1);
             ll = (MAX_LEN + 1) + e;
-            copy_tail32(cur_dp.add(32), cur_lp.add(32), e + 1);
+            long_rest(cur_dp, cur_lp, ll);
         }
         let m_dp = cur_dp.add(ll);
         *litp = cur_lp.add(ll);
@@ -368,7 +388,7 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool>(
                 let e = **escp as usize;
                 *escp = escp.add(1);
                 ml = (MAX_LEN + 1) + e;
-                copy_tail32(m_dp.add(32), sp.add(32), e + 1);
+                long_rest(m_dp, sp, ml);
             }
         } else {
             let r = (*last).min(nd);
@@ -385,7 +405,8 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool>(
                     *err = 1;
                     copy_overlap_bytes(m_dp, r, ml);
                 } else {
-                    copy_tail32(m_dp, m_dp.sub(r), ml);
+                    copy32(m_dp, m_dp.sub(r));
+                    long_rest(m_dp, m_dp.sub(r), ml);
                 }
             }
         }
