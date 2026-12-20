@@ -29,7 +29,7 @@ use crate::block::{
 use crate::reference::{SimdWalker, decode_simd_block_strict, walk_simd_block};
 
 /// Go's simdLevels.
-const LEVELS: [i32; 8] = [
+pub(super) const LEVELS: [i32; 8] = [
     LEVEL_SUPER_FAST,
     LEVEL_FASTEST,
     LEVEL_BALANCED,
@@ -41,7 +41,7 @@ const LEVELS: [i32; 8] = [
 ];
 
 /// SplitMix64.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -52,7 +52,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn intn(&mut self, n: usize) -> usize {
+    pub(super) fn intn(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
@@ -65,12 +65,12 @@ impl Rng {
     }
 
     /// Returns n random bytes (Go's `genEncRandom`).
-    fn random(&mut self, n: usize) -> Vec<u8> {
+    pub(super) fn random(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| self.next() as u8).collect()
     }
 
     /// Returns size bytes of random words (Go's `genEncText`).
-    fn text(&mut self, size: usize) -> Vec<u8> {
+    pub(super) fn text(&mut self, size: usize) -> Vec<u8> {
         const WORDS: [&str; 15] = [
             "lorem",
             "ipsum",
@@ -98,7 +98,7 @@ impl Rng {
     }
 
     /// Alternates incompressible and compressible runs (Go's `genEncMixed`).
-    fn mixed(&mut self, size: usize) -> Vec<u8> {
+    pub(super) fn mixed(&mut self, size: usize) -> Vec<u8> {
         const RUN: usize = 4 << 10;
         let pattern = b"the quick brown fox jumps over the lazy dog. ";
         let mut out = Vec::new();
@@ -133,7 +133,7 @@ fn testdata(name: &str) -> Vec<u8> {
     std::fs::read(p.join(name)).unwrap()
 }
 
-fn twain() -> Vec<u8> {
+pub(super) fn twain() -> Vec<u8> {
     testdata("Mark.Twain-Tom.Sawyer.txt")
 }
 
@@ -153,7 +153,7 @@ fn bench_files() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn level(l: i32) -> Level {
+pub(super) fn level(l: i32) -> Level {
     Level::try_from(l).unwrap()
 }
 
@@ -172,7 +172,7 @@ fn encode_level(src: &[u8], l: i32) -> Vec<u8> {
     dst
 }
 
-fn is_simd(b: &[u8]) -> bool {
+pub(super) fn is_simd(b: &[u8]) -> bool {
     b.len() > 1 && get_uvarint(&b[1..]).is_some_and(|(v, _)| v >> 24 == BLOCK_TYPE)
 }
 
@@ -206,13 +206,13 @@ fn encode_knobs(src: &[u8], l: i32, k: Knobs) -> Vec<u8> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(out: &'a mut [u8]) -> Self {
+    pub(super) fn new(out: &'a mut [u8]) -> Self {
         Self::with_scratch(out, Scratch::new())
     }
 }
 
 /// Calls f with the flags of each chunk of block b.
-fn chunk_flags(b: &[u8], f: impl FnMut(u8)) {
+pub(super) fn chunk_flags(b: &[u8], f: impl FnMut(u8)) {
     struct W<F>(F);
     impl<F: FnMut(u8)> SimdWalker for W<F> {
         fn chunk(&mut self, flags: u8, _: usize) {
@@ -693,7 +693,7 @@ fn simd_encode_split_chunk_end() {
     let mut out = vec![0; 2 * src.len() + (1 << 16)];
     let mut e = Encoder::new(&mut out[1..]);
     e.reset(&src, 0, 0);
-    (e.out.limit, e.no_overlap) = (isize::MAX / 2, true);
+    (e.out.limit, e.no_overlap, e.split_below) = (isize::MAX / 2, true, MAX_LEN);
     e.emit_copy_lits(&src[..1], 1, 1);
     for _ in 0..CHUNK_OPS - 3 {
         e.emit_repeat_lits(&[], 1);
@@ -835,6 +835,7 @@ fn simd_encode_split_budget_chunk() {
     let mut e = Encoder::new(&mut out);
     e.reset(&src, 0, 0);
     (e.out.limit, e.no_overlap, e.budget) = (isize::MAX / 2, true, true);
+    e.split_below = MAX_LEN;
     let mut stopped = false;
     while e.pos + 9 <= src.len() && e.chunks == 0 {
         e.emit_copy_lits(&src[e.pos..e.pos + 1], 1, 8);
@@ -1770,6 +1771,7 @@ fn put_takes_dict_tables() {
         lit_save: 0,
         table_bits: TABLE_BITS,
         ent: ENTROPY_LIMIT[0],
+        shape: false,
         tabs: d.tables(),
         tok4: false,
     };

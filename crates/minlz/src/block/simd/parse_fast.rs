@@ -97,6 +97,16 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         s += 8;
                         candidate += 8;
                     }
+                    if s - base < self.min_rep {
+                        // The match stays literals (min_match), and the search resumes after it.
+                        repeat = self.rep;
+                        if s >= s_limit {
+                            break 'outer;
+                        }
+                        // SAFETY: s < s_limit.
+                        cv = unsafe { load64(src, s) };
+                        continue;
+                    }
                     if self.fast(src, next_emit, base, s, repeat) {
                         self.put_lits(src, next_emit, base - next_emit);
                         let t = 1 | self.put_ll(base - next_emit);
@@ -139,6 +149,17 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 s = next_s;
             }
 
+            if s - candidate > self.back_ref {
+                // The search has put s up to 2 positions on in the table, which would match
+                // themselves.
+                s += 3;
+                if s >= s_limit {
+                    break 'outer;
+                }
+                // SAFETY: s < s_limit.
+                cv = unsafe { load64(src, s) };
+                continue;
+            }
             let mut base = s;
             repeat = base - candidate;
             s += 8;
@@ -152,6 +173,16 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 }
                 s += 8;
                 candidate += 8;
+            }
+            if s - base < self.min_match {
+                // The match stays literals (min_match), and the search resumes after it.
+                repeat = self.rep;
+                if s >= s_limit {
+                    break 'outer;
+                }
+                // SAFETY: s < s_limit.
+                cv = unsafe { load64(src, s) };
+                continue;
             }
             if self.fast(src, next_emit, base, s, repeat) {
                 let b = self.put_offset(repeat);
@@ -178,7 +209,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 candidate = table[curr_hash].get();
                 table[m2_hash] = E::new(s - 2);
                 table[curr_hash] = E::new(s);
-                if x != unsafe { load64(src, candidate) } {
+                if x != unsafe { load64(src, candidate) } || s - candidate > self.back_ref {
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
@@ -196,6 +227,16 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     }
                     s += 8;
                     candidate += 8;
+                }
+                if s - base < self.min_match {
+                    // The match stays literals (min_match), and the search resumes after it.
+                    repeat = self.rep;
+                    if s >= s_limit {
+                        break 'outer;
+                    }
+                    // SAFETY: s < s_limit.
+                    cv = unsafe { load64(src, s) };
+                    break;
                 }
                 if self.one_op(repeat, s - base) {
                     let b = self.put_offset(repeat);

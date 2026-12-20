@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! Go's `FuzzEncodingBlocks`: encode arbitrary bytes (up to `MAX_BLOCK_SIZE`) at every level,
-//! classic and SIMD, the slow ultra levels up to [`ULTRA_MAX`], and decode them back. A SIMD
+//! classic and SIMD, then at the SIMD levels again with the encode options the input picks, the
+//! slow ultra levels up to [`ULTRA_MAX`], and decode them back. A SIMD
 //! block must decode on every exec tier and with the strict reference decoder, and no block may
 //! exceed `max_encoded_len`. As in Go, decode outputs are filled with garbage first; `encode`
 //! zeroes its own, and `encode_chunk_body_reuses_dirty_buffer` covers the encoders on dirty
@@ -29,7 +30,7 @@ mod common;
 
 use libfuzzer_sys::fuzz_target;
 use minlz::reference::decode_simd_block_strict;
-use minlz::{Level, encode, max_encoded_len};
+use minlz::{EncodeOptions, Level, encode_opt, max_encoded_len, xxh3};
 
 const LEVELS: [Level; 13] = [
     Level::SuperFast,
@@ -60,28 +61,28 @@ fuzz_target!(|data: &[u8]| {
     let mut enc = Vec::new();
     // Both decoders write exactly the output, so this never grows.
     let mut dec = Vec::with_capacity(data.len());
-    for level in LEVELS {
+    let opts = common::encode_opts(xxh3::hash(data) as u32);
+    let none = EncodeOptions::new();
+    let simd = LEVELS.iter().filter(|l| l.is_simd());
+    for (level, o) in LEVELS.iter().map(|l| (l, &none)).chain(simd.map(|l| (l, &opts))) {
         if matches!(level, Level::Ultra | Level::UltraSimd) && data.len() > ULTRA_MAX {
             continue;
         }
-        encode(&mut enc, data, level).expect("encode");
+        let ctx = (level, o);
+        encode_opt(&mut enc, data, *level, o).expect("encode");
         assert!(
             enc.len() <= mel,
-            "{level:?}: {} bytes, max_encoded_len {mel}",
+            "{ctx:?}: {} bytes, max_encoded_len {mel}",
             enc.len()
         );
         if common::is_simd(&enc) {
-            common::decode_tiers(&level, &enc, Ok(data), &mut dec, 0xfe);
+            common::decode_tiers(&ctx, &enc, Ok(data), &mut dec, 0xfe);
             let r = decode_simd_block_strict(&enc);
-            assert!(
-                r.as_deref() == Ok(data),
-                "{level:?}: reference {:?}",
-                r.err()
-            );
+            assert!(r.as_deref() == Ok(data), "{ctx:?}: reference {:?}", r.err());
         } else {
             common::garbage(&mut dec, 0xfe);
             minlz::decode(&mut dec, &enc).expect("decode");
-            assert!(dec == data, "{level:?}: mismatch");
+            assert!(dec == data, "{ctx:?}: mismatch");
         }
     }
 });

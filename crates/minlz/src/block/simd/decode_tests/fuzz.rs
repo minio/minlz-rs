@@ -15,7 +15,7 @@
 //! Go's `FuzzDecodeSIMD` (`fuzz_test.go`) over seeds and seeded mutations of them; the cargo-fuzz
 //! target `simd_decode` runs the same check on fuzzer input through the public API.
 
-use super::block::go_fixtures;
+use super::block::{go_fixtures, lits_only_block};
 use super::*;
 use crate::block::simd::exec::simd_tiers;
 use crate::guard::Buffer;
@@ -99,6 +99,14 @@ fn max_chunk_block() -> Vec<u8> {
     e.bytes()
 }
 
+/// A block without operations, which decodes its literal blocks straight to the output. Go's
+/// seeds get such blocks from its encoder with `EncoderLiteralsOnly`.
+fn lits_only_seed_block() -> Vec<u8> {
+    let lits = b"literals only, ".repeat(200);
+    let mode = |i: usize| [CODE_LENS, STORED, CURRENT][i % 3];
+    lits_only_block(&mut TestBuilder::default(), &lits, &[1000], mode).bytes()
+}
+
 /// Go's seeds are blocks of its encoder; the SIMD fixtures of the Go encoder stand in for them.
 /// Go also adds [`max_chunk_block`].
 #[test]
@@ -107,7 +115,7 @@ fn fuzz_decode_simd_seeded() {
     let mut rng = Rng(0x5eed);
     let mutants = 30;
     let blocks = go_fixtures(MAX_N).into_iter().map(|(_, b)| b);
-    for block in blocks.chain([max_chunk_block()]) {
+    for block in blocks.chain([max_chunk_block(), lits_only_seed_block()]) {
         let (size, body) = simd_header(&block[1..]).unwrap();
         let extra = (size - body.len() - 4 - MIN_SAVING) as u32;
         fuzz_decode_simd(extra, body);
@@ -121,10 +129,12 @@ fn fuzz_decode_simd_seeded() {
     }
 }
 
-/// Adds the seed Go's `FuzzDecodeSIMD` builds in code, see [`crate::fuzz_seeds`].
+/// Adds the seed Go's `FuzzDecodeSIMD` builds in code, and [`lits_only_seed_block`], see
+/// [`crate::fuzz_seeds`].
 #[test]
 #[ignore = "writes fuzz/corpus, see fuzz/RUNBOOK.md §1"]
 fn write_fuzz_seeds() {
-    let seed = crate::fuzz_seeds::simd_seed(&max_chunk_block()).unwrap();
-    crate::fuzz_seeds::save("simd_decode", [seed]);
+    let seeds = [max_chunk_block(), lits_only_seed_block()]
+        .map(|b| crate::fuzz_seeds::simd_seed(&b).unwrap());
+    crate::fuzz_seeds::save("simd_decode", seeds);
 }

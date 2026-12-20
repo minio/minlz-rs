@@ -22,4 +22,5 @@ mod corrupt;
 mod fuzz;
 mod golden;
 mod huffman;
+mod joint;
 mod table;
