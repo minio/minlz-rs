@@ -157,6 +157,7 @@ mod tests {
     /// align_blocked against the byte by byte model: each byte of the 32 byte load comes from its
     /// youngest store, and the load waits if that store doesn't start a multiple of 8 before it.
     #[test]
+    #[cfg_attr(miri, ignore = "safe arithmetic, over 7 minutes")]
     fn align_blocked_model() {
         let model = |src: usize, s1: usize, s0: Option<usize>| {
             let off8 = |s: usize| src.wrapping_sub(s) & 7 != 0;
