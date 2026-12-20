@@ -2059,6 +2059,59 @@ fn read_seeker_concat_offsets() {
     }
 }
 
+/// A source that counts its seeks (Go `countSeeks`).
+struct CountSeeks<'a> {
+    c: Cursor<&'a [u8]>,
+    n: usize,
+}
+
+impl Read for CountSeeks<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.c.read(b)
+    }
+}
+
+impl Seek for CountSeeks<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.n += 1;
+        self.c.seek(pos)
+    }
+}
+
+/// Ports `TestReadSeekerSeekBlockEnd` (`seek_simd_test.go`): a seek to the end of the decoded
+/// block, or to the position after an index jump, doesn't seek the source, which is already
+/// there. Back-to-back `read_at` calls would otherwise read again from the index entry before each.
+#[test]
+#[cfg_attr(miri, ignore = "1 MiB stream too slow for miri")]
+fn read_seeker_seek_block_end() {
+    const BS: usize = 64 << 10;
+    let data = seek_test_data(1 << 20, 2);
+    let stream = seek_test_stream(block::Level::Balanced, &data);
+    let idx = crate::index::index_stream(&stream[..]).unwrap();
+    let src = CountSeeks {
+        c: Cursor::new(&stream),
+        n: 0,
+    };
+    let mut rs = ReadSeeker::with_index(Reader::new(src), &idx).unwrap();
+    let mut got = vec![0; BS];
+    for off in (0..data.len()).step_by(BS) {
+        if off == BS {
+            // The first read_at seeks to its index entry.
+            rs.get_mut().n = 0;
+        }
+        rs.read_exact_at(&mut got, off as u64).unwrap();
+        assert!(got == data[off..off + BS], "read_at({off})");
+    }
+    assert_eq!(rs.get_ref().n, 0, "read_at at block ends sought the source");
+
+    let u = rs.index().find(data.len() as u64 / 2).uncompressed as usize;
+    rs.seek(SeekFrom::Start(u as u64)).unwrap();
+    rs.get_mut().n = 0;
+    rs.read_exact_at(&mut got, u as u64).unwrap();
+    assert!(got == data[u..u + BS], "read_at({u}) after seek({u})");
+    assert_eq!(rs.get_ref().n, 0, "read_at({u}) after seek({u}) sought");
+}
+
 /// Two concatenated 400 and 300 KiB streams, their decoded bytes and index.
 fn seek_test_concat() -> (Vec<u8>, Vec<u8>, usize, Vec<u8>) {
     let (a, b) = (seek_test_data(400 << 10, 1), seek_test_data(300 << 10, 2));
