@@ -48,6 +48,7 @@ use crate::Error;
 use crate::dict::{SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
 
 mod encode;
+pub(crate) mod opts;
 mod parse_best;
 mod parse_better;
 mod parse_block;

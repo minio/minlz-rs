@@ -416,7 +416,7 @@ fn simd_phrase_chunks() {
         ] {
             let buf = [&content[..], &src].concat();
             let mut dst = vec![7; 3];
-            let n = encode_simd_chunk(&d, &mut dst, 3, &buf, level).unwrap();
+            let n = encode_simd_chunk(&d, &mut dst, 3, &buf, level, &EncodeOptions::new()).unwrap();
             let b = encode(&d, &src, level);
             let name = format!("{level:?}, {} bytes", src.len());
             assert_eq!(dst[..3], [7; 3], "{name}");

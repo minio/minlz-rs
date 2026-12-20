@@ -486,8 +486,8 @@ fn simd_encode_room() {
                 .map(|_| (rng.exp_f64() / p).min(255.0) as u8)
                 .collect();
             for l in LEVELS {
-                let n = encode_block_simd(&mut tight, &src, l);
-                let m = encode_block_simd(&mut big, &src, l);
+                let n = encode_block_simd(&mut tight, &src, l, &EncodeOptions::new());
+                let m = encode_block_simd(&mut big, &src, l, &EncodeOptions::new());
                 assert!(
                     m == n && big[..m] == tight[..n],
                     "size {size} p {p:.3} level {l}: {m} bytes with spare room, {n} without"
@@ -1655,7 +1655,7 @@ fn ultra_short_matches() {
         v += rng.intn(33) as i32 - 16;
         s.copy_from_slice(&(v as u16).to_le_bytes());
     }
-    let (_, short) = sample_short(Scratch::new(), &src);
+    let (_, short) = sample_short(Scratch::new(), &src, &EncodeOptions::new());
     assert!(short, "the samples did not take short matches");
     let enc = encode_level(&src, LEVEL_ULTRA);
     assert!(decode_block(&enc) == Ok(src), "roundtrip mismatch");
@@ -1744,6 +1744,7 @@ fn put_takes_dict_tables() {
         fast_code: 0,
         lit_save: 0,
         table_bits: TABLE_BITS,
+        ent: ENTROPY_LIMIT[0],
         tabs: d.tables(),
         tok4: false,
     };

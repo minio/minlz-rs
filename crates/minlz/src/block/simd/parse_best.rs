@@ -17,6 +17,7 @@
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Encoder, match_back};
+use super::opts::OP_COSTS;
 use crate::block::Sink;
 use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
@@ -342,6 +343,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         if block.len() <= 2 << 10 {
             (token_bits, symbol_bits, ll_bits) = (7 * 16, 8 * 16, 6 * 16);
         }
+        token_bits += 16 * OP_COSTS[self.opts.op_cost as usize] as isize;
         // Literals cost the mean code length of the block, which fits the data better than a
         // fixed cost.
         let mut lit_bits = 8 * 16;

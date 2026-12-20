@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::block;
+use crate::block::{self, EncodeOptions};
 use crate::dict::Dict;
 use crate::index::Index;
 
@@ -93,6 +93,7 @@ struct BlockJob {
     uncompressed: Vec<u8>,
     dict: Option<Dict>,
     level: block::Level,
+    opts: EncodeOptions,
     uncompressed_mode: bool,
     /// Single-slot channel the worker writes its result into.
     result_tx: SyncSender<io::Result<Encoded>>,
@@ -269,6 +270,7 @@ pub struct MtWriterBuilder {
     generate_index: bool,
     append_index: bool,
     dict: Option<StreamDict>,
+    opts: EncodeOptions,
 }
 
 impl Default for MtWriterBuilder {
@@ -282,6 +284,7 @@ impl Default for MtWriterBuilder {
             generate_index: true,
             append_index: false,
             dict: None,
+            opts: EncodeOptions::new(),
         }
     }
 }
@@ -327,6 +330,13 @@ impl MtWriterBuilder {
     pub fn level(mut self, level: block::Level) -> Self {
         self.level = level;
         self.uncompressed = false;
+        self
+    }
+
+    /// Encode the blocks of the SIMD levels with the options `opts`. They replace the options of
+    /// an earlier call. Matches [`WriterBuilder::encode_options`](super::WriterBuilder::encode_options).
+    pub fn encode_options(mut self, opts: EncodeOptions) -> Self {
+        self.opts = opts;
         self
     }
 
@@ -378,7 +388,12 @@ impl MtWriterBuilder {
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`](super::Error::Config) as
     /// [`WriterBuilder::build`](super::WriterBuilder::build).
     pub fn build<W: Write + Send + 'static>(self, w: W) -> io::Result<MtWriter<W>> {
-        check_config(self.block_size, self.padding, self.dict.as_ref())?;
+        check_config(
+            self.block_size,
+            self.padding,
+            self.dict.as_ref(),
+            &self.opts,
+        )?;
         let concurrency = super::worker_count(self.concurrency);
         Ok(MtWriter::with_builder(w, self, concurrency))
     }
@@ -426,6 +441,7 @@ pub struct MtWriter<W: Write + Send + 'static> {
     /// buffer, so blocks are encoded after it where they are.
     dict_pool: Option<Arc<BufferPool>>,
     level: block::Level,
+    opts: EncodeOptions,
     uncompressed: bool,
     ibuf: Vec<u8>,
     /// Round-robin cursor for the engine's `submit_txs`.
@@ -509,6 +525,7 @@ impl<W: Write + Send + 'static> MtWriter<W> {
             cl,
             dict_pool,
             level: b.level,
+            opts: b.opts,
             uncompressed: b.uncompressed,
             ibuf: Vec::new(),
             next_worker: 0,
@@ -707,6 +724,7 @@ impl<W: Write + Send + 'static> MtWriter<W> {
             uncompressed: input,
             dict: self.dict.as_ref().map(|sd| sd.dict.clone()),
             level: self.level,
+            opts: self.opts,
             uncompressed_mode: self.uncompressed,
             result_tx,
             obuf_pool: self.engine().obuf_pool.clone(),
@@ -875,6 +893,7 @@ fn worker_loop(submit_rx: Receiver<BlockJob>) {
             uncompressed,
             dict,
             level,
+            opts,
             uncompressed_mode,
             result_tx,
             obuf_pool,
@@ -883,7 +902,7 @@ fn worker_loop(submit_rx: Receiver<BlockJob>) {
         let n = if uncompressed_mode {
             0
         } else {
-            match encode_block(&mut obuf, &uncompressed, level, dict.as_ref()) {
+            match encode_block(&mut obuf, &uncompressed, level, dict.as_ref(), &opts) {
                 Ok(n) => n,
                 Err(e) => {
                     obuf_pool.release(obuf);
