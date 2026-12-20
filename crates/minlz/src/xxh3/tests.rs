@@ -194,6 +194,34 @@ fn tiers_agree_on_unaligned_input() {
     }
 }
 
+/// Lengths at block edges, where the NEON kernel's unrolled blocks end, the data sums it swaps
+/// once per block meet the scramble, and the stripes of the last block follow, at every alignment
+/// of a 16-byte load, one-shot and streaming.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has only the scalar tier")]
+fn tiers_agree_at_block_edges() {
+    let src = gen_input(4 * BLOCK);
+    let mut buf = vec![0u8; src.len() + 16];
+    let s = STRIPE;
+    for k in 1..4 {
+        for r in [0, 1, s - 1, s, s + 1, BLOCK - s, BLOCK - 1] {
+            let n = k * BLOCK + r;
+            let want = hash_tier(Tier::Scalar, &src[..n]);
+            for off in 0..16 {
+                buf[off..off + n].copy_from_slice(&src[..n]);
+                let b = &buf[off..off + n];
+                for t in tiers() {
+                    assert_eq!(hash_tier(t, b), want, "{t:?} len {n} off {off}");
+                    let mut h = Hasher::with_tier(t);
+                    h.write(&b[..off + 1]);
+                    h.write(&b[off + 1..]);
+                    assert_eq!(h.sum64(), want, "{t:?} streaming len {n} off {off}");
+                }
+            }
+        }
+    }
+}
+
 /// XXH3_64bits of the C reference on bytes (i+1)%251, from zeebo/xxh3's compat_test.go.
 #[test]
 fn c_reference() {
