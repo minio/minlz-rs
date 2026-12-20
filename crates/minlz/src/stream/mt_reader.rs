@@ -178,9 +178,11 @@ fn dispatch_loop<R: Read>(
         if !reader.header_read {
             if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                 reader.header_read = true;
-            } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
+            } else if chunk_type != CHUNK_TYPE_EOF && (!reader.started || non_skippable(chunk_type))
+            {
                 return Err(io::Error::from(Error::Corrupt));
             }
+            reader.started = true;
         }
         reader.dict_chunk(chunk_type)?;
 

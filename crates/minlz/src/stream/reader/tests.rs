@@ -444,8 +444,9 @@ fn user_chunk_callback_error_aborts_decode() {
 }
 
 /// Readers stop at a non-skippable user chunk outside a stream, also with a callback, while they
-/// read a skippable chunk there, and a non-skippable user chunk with a callback in a stream.
-/// `index_stream` has no callbacks, so it stops at a non-skippable user chunk anywhere (Go
+/// read a skippable chunk after an EOF chunk, and a non-skippable user chunk with a callback in a
+/// stream. `index_stream` has no callbacks, so it stops at a non-skippable user chunk anywhere.
+/// Before the first stream identifier, every decoder stops at any chunk but an EOF chunk (Go
 /// `TestNonSkippableUserChunk`).
 #[test]
 #[cfg_attr(miri, ignore = "16 MiB index_stream buffers are slow under miri")]
@@ -490,6 +491,18 @@ fn non_skippable_user_chunk() {
         (
             "non-skippable first",
             [&chunk(non_skippable)[..], &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+        (
+            "skippable first",
+            [&chunk(skippable)[..], &a].concat(),
+            false,
+            Some(InvalidData),
+        ),
+        (
+            "padding first",
+            [&chunk(CHUNK_TYPE_PADDING)[..], &a].concat(),
             false,
             Some(InvalidData),
         ),

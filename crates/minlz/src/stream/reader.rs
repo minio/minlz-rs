@@ -135,7 +135,8 @@ impl ReaderBuilder {
     /// An `Err` aborts decoding and is surfaced via the next read.
     /// An `id` outside `0x80..=0xfd` makes [`build`](Self::build) fail.
     /// Non-skippable chunks (`0xc0..=0xfd`) are corrupt outside a stream, before its identifier
-    /// or after its EOF chunk, also with a callback (`SPEC.md` 4.6).
+    /// or after its EOF chunk, also with a callback (`SPEC.md` 4.6). Before the first stream
+    /// identifier of the input, any chunk but an EOF chunk is corrupt, also skippable ones.
     ///
     /// # Example
     ///
@@ -268,6 +269,8 @@ pub struct Reader<R> {
     /// Negotiated ceiling — `min(max_block_user, indicator-derived value)`.
     pub(super) max_block: usize,
     pub(super) header_read: bool,
+    /// The first chunk of the input was read, or the reader started past it.
+    pub(super) started: bool,
     /// The stream identifier allows SIMD chunks.
     pub(super) simd: bool,
     pub(super) expect_eof: bool,
@@ -322,6 +325,7 @@ impl<R: Read> Reader<R> {
             max_block_user: b.max_block_size,
             max_block: b.max_block_size,
             header_read: b.ignore_stream_id,
+            started: b.ignore_stream_id,
             simd: b.ignore_stream_id,
             expect_eof: false,
             stream_start: 0..=0,
@@ -356,6 +360,7 @@ impl<R: Read> Reader<R> {
         self.block_start = 0;
         self.max_block = self.max_block_user;
         self.header_read = self.ignore_stream_id;
+        self.started = self.ignore_stream_id;
         self.simd = self.ignore_stream_id;
         self.expect_eof = false;
         self.stream_start = 0..=0;
@@ -438,9 +443,12 @@ impl<R: Read> Reader<R> {
             if !self.header_read {
                 if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                     self.header_read = true;
-                } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
+                } else if chunk_type != CHUNK_TYPE_EOF
+                    && (!self.started || non_skippable(chunk_type))
+                {
                     return self.set_err::<()>(Error::Corrupt);
                 }
+                self.started = true;
             }
 
             let res: Result<()> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {
@@ -628,9 +636,12 @@ impl<R: Read> Reader<R> {
             if !self.header_read {
                 if chunk_type == CHUNK_TYPE_STREAM_IDENTIFIER {
                     self.header_read = true;
-                } else if chunk_type != CHUNK_TYPE_EOF && non_skippable(chunk_type) {
+                } else if chunk_type != CHUNK_TYPE_EOF
+                    && (!self.started || non_skippable(chunk_type))
+                {
                     return self.set_err::<()>(Error::Corrupt).map(|_| false);
                 }
+                self.started = true;
             }
 
             let res: Result<()> = self.dict_chunk(chunk_type).and_then(|()| match chunk_type {

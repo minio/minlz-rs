@@ -142,7 +142,7 @@ impl<R: Read + Seek> Reader<R> {
         self.r.seek(SeekFrom::Start(c))?;
         (self.dict, self.want_dict) = (d, false);
         (self.max_block, self.simd) = (s.max_block_size(), s.simd());
-        (self.header_read, self.expect_eof, self.jumped) = (true, true, !exact);
+        (self.header_read, self.started, self.expect_eof, self.jumped) = (true, true, true, !exact);
         self.stream_start = if exact { u..=u } else { 0..=u };
         self.start_at(u);
         Ok(())
@@ -159,7 +159,7 @@ impl<R: Read + Seek> Reader<R> {
         self.simd = true;
         self.max_block = self.max_block_user;
         self.stream_start = 0..=u;
-        (self.header_read, self.expect_eof, self.jumped) = (true, true, true);
+        (self.header_read, self.started, self.expect_eof, self.jumped) = (true, true, true, true);
         // Until the next identifier there is no dictionary, so blocks that use one are corrupt
         // (`SPEC_DICT.md` 3.4: entries of a 0x40 index).
         (self.dict, self.want_dict) = (None, false);
