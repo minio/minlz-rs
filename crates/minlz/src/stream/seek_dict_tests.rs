@@ -982,6 +982,14 @@ fn eof_before_identifier() {
     let mut got = Vec::new();
     reader(&s, &[]).read_to_end(&mut got).unwrap();
     assert!(got == [&a[..], &a, &b].concat());
+    for threads in [1, 2, 4] {
+        let mut app = Vec::new();
+        super::append_decompressed(&mut app, &s, None, threads, ReaderBuilder::new()).unwrap();
+        assert!(app == got, "append_decompressed({threads})");
+        let mut app = Vec::new();
+        reader(&s, &[]).append_to(&mut app, None, threads).unwrap();
+        assert!(app == got, "append_to({threads})");
+    }
 
     // Started at an index entry in a block of the stream, which skipped its identifier, and at
     // the identifier.

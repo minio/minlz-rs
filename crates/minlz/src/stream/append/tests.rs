@@ -57,9 +57,9 @@ fn chunk_starts(s: &[u8]) -> Vec<usize> {
 }
 
 /// Ports `TestAppendDecompressed`, without the S2 streams and the check of Go's pooled state,
-/// with Go's `-short` damage positions and thread counts: `append_decompressed` and `append_to` fail or succeed as `read` does on
-/// valid, concatenated and damaged streams, and on an error `dst` holds what `read` returned
-/// before its error.
+/// with Go's `-short` damage positions and thread counts: `append_decompressed` and `append_to`
+/// fail or succeed as `read` does on valid, concatenated and damaged streams, and on an error
+/// `dst` holds what `read` returned before its error.
 #[test]
 #[cfg_attr(miri, ignore = "decodes 1 MB streams at many damage positions")]
 #[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
@@ -104,7 +104,8 @@ fn append_matches_read() {
             let res = append_decompressed(&mut got, stream, None, threads, builder());
             assert!(
                 res.is_ok() == read.is_ok() && got == want,
-                "{name}: append_decompressed({threads}): {} bytes, {res:?}; read {} bytes, {read:?}",
+                "{name}: append_decompressed({threads}): {} bytes, {res:?}; read {} bytes, \
+                 {read:?}",
                 got.len(),
                 want.len()
             );
@@ -238,6 +239,103 @@ fn append_callback_panic_returns() {
         let panicked = rx.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(panicked, Ok(true), "append_to {to}: must unwind, not hang");
     }
+}
+
+/// The first block that fails decides the error and where `dst` ends, also when a later block
+/// fails after it: a small damaged block early, and a large damaged one last, which decodes
+/// longer, end as `read` does, on several threads, run after run.
+#[test]
+#[cfg_attr(miri, ignore = "decodes 1 MiB blocks")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn earliest_failure_wins() {
+    const BS: usize = 64 << 10;
+    let small = encode(&records(1, 3 * BS), WriterBuilder::new().block_size(BS));
+    let large = encode(
+        &records(2, 1 << 20),
+        WriterBuilder::new().block_size(1 << 20),
+    );
+    let mut s = [&small[..], &large].concat();
+    // The checksums of the second block of the first stream and of the block of the second.
+    let (c, l) = (chunk_starts(&small), chunk_starts(&large));
+    s[c[2] + CHUNK_HEADER_SIZE] ^= 1;
+    s[small.len() + l[1] + CHUNK_HEADER_SIZE] ^= 1;
+    let mut want = Vec::new();
+    let e = Reader::new(&s[..]).read_to_end(&mut want).unwrap_err();
+    assert!(
+        matches!(stream_err(&e), Some(Error::Crc)) && want.len() == BS,
+        "{e}"
+    );
+    for threads in [2, 4, 8] {
+        for run in 0..10 {
+            let mut got = Vec::new();
+            let e = append_decompressed(&mut got, &s, None, threads, ReaderBuilder::new());
+            let tag = format!("{threads} threads, run {run}");
+            assert!(
+                e.is_err() && got == want,
+                "append_decompressed, {tag}: {} bytes",
+                got.len()
+            );
+            // Room for all, so the blocks decode in one batch.
+            let mut got = Vec::with_capacity(2 << 20);
+            let e = Reader::new(&s[..]).append_to(&mut got, None, threads);
+            assert!(
+                e.is_err() && got == want,
+                "append_to, {tag}: {} bytes",
+                got.len()
+            );
+        }
+    }
+}
+
+/// `append_decompressed` on one thread decodes without spawning one, so it runs on
+/// wasm32-wasip1: valid and damaged streams of MinLZ and SIMD blocks, as `read` does.
+#[test]
+fn append_decompressed_one_thread() {
+    let data = [
+        records(1, 20 << 10),
+        random(1, 4 << 10),
+        records(2, 8 << 10),
+    ]
+    .concat();
+    for level in [Level::Balanced, Level::BalancedSimd] {
+        let stream = encode(&data, WriterBuilder::new().block_size(4 << 10).level(level));
+        let mut got = b"x".to_vec();
+        append_decompressed(&mut got, &stream, None, 1, ReaderBuilder::new()).unwrap();
+        assert!(got[1..] == *data, "{level:?}");
+        let mut bad = stream.clone();
+        bad[chunk_starts(&stream)[4] - 2] ^= 1;
+        let mut want = Vec::new();
+        assert!(Reader::new(&bad[..]).read_to_end(&mut want).is_err());
+        let mut got = Vec::new();
+        assert!(append_decompressed(&mut got, &bad, None, 1, ReaderBuilder::new()).is_err());
+        assert!(
+            got == want,
+            "{level:?} damaged: {} bytes, read {}",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
+/// `append_to` fails with `InvalidInput` while the reader holds decoded bytes that `read` hasn't
+/// returned, and once they are read, appends the rest.
+#[test]
+#[cfg_attr(miri, ignore = "decodes 100 KB")]
+#[cfg_attr(target_arch = "wasm32", ignore = "wasm32-wasip1 has no threads")]
+fn append_to_after_read() {
+    const BS: usize = 16 << 10;
+    let data = records(1, 100 << 10);
+    let s = encode(&data, WriterBuilder::new().block_size(BS));
+    let mut r = Reader::new(&s[..]);
+    let mut got = vec![0; BS];
+    r.read_exact(&mut got[..100]).unwrap();
+    let e = r.append_to(&mut Vec::new(), None, 2).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    r.read_exact(&mut got[100..]).unwrap();
+    r.append_to(&mut got, None, 2).unwrap();
+    assert!(got == data);
+    assert_eq!(r.current_offset(), data.len() as u64);
+    assert_eq!(r.read(&mut [0; 1]).unwrap(), 0);
 }
 
 /// Ports `TestAppendToEarlyErrors`, without the S2 stream: errors that `append_decompressed` and
