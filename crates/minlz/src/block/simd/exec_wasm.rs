@@ -260,7 +260,7 @@ unsafe fn store_delta_short(dst: *mut u8, r: usize, a: v128, b: v128) {
     }
 }
 
-/// Copies `rem` bytes (`rem > 0`) in 32-byte SIMD steps (escaped literal/match tails past 32 B).
+/// Copies `rem` bytes (`rem > 0`) in 32-byte SIMD steps (escaped literal tails past 32 B).
 #[cold]
 #[inline(never)]
 unsafe fn copy_tail32(mut dst: *mut u8, mut src: *const u8, rem: usize) {
