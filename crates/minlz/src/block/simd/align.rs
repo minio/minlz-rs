@@ -184,6 +184,16 @@ mod tests {
         }
     }
 
+    /// 32 literals are one store at lit, after the last store of the match that ends at lit, if
+    /// the newest match does.
+    #[test]
+    fn stores_after_match() {
+        let mut a = Aligner::default();
+        a.add(250, 50, 90);
+        assert_eq!(a.stores(300, 332), (300, Some(282)));
+        assert_eq!(a.stores(301, 333), (301, None));
+    }
+
     /// Moves keep limit_back_ref, and leave repeats shorter than min_match, which a move would
     /// make new offsets, and with min_match step 1 matches of 4 bytes.
     #[test]
@@ -198,6 +208,7 @@ mod tests {
             (usize::MAX, 0, 8, false, false, 100),
             (usize::MAX, 0, 8, false, true, 100),
             (99, 0, 8, false, false, 10),
+            (100, 0, 8, false, false, 100),
             (usize::MAX, 10, 8, false, true, 10),
             (usize::MAX, 0, 4, false, false, 100),
             (usize::MAX, 0, 4, true, true, 10),
