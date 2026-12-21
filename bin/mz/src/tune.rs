@@ -609,7 +609,7 @@ struct Tuner {
 struct Step {
     p: Point,
     score: f64,
-    /// The decode speed and size against beam[from], which it was timed against unless it
+    /// The decode speed and size against `beam[from]`, which it was timed against unless it
     /// changes nothing.
     gain: f64,
     cost: f64,
