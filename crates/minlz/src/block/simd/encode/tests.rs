@@ -1616,7 +1616,8 @@ fn ultra_emit_min_match() {
 }
 
 /// A match that no_overlap splits keeps the multiple of its offset as the repeat offset when its
-/// last piece ends a chunk, which can't start with an operation of no bytes to set it back.
+/// last piece ends in a chunk with no more bytes than operations, which can't take an operation of
+/// no bytes to set it back.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn ultra_split_ends_chunk() {
@@ -1633,16 +1634,38 @@ fn ultra_split_ends_chunk() {
             ml: 200,
         })
         .collect();
+    ultra_split_chunks(&src, &seqs);
+    // Each match at offset 1 takes 4 operations: 1 byte, 2 at offset 2, 1, and none at 1. Two at
+    // offset 100 take one each, so the second piece of the next ends the first chunk, and its last
+    // piece is the only operation and byte of the second so far.
+    let mut seqs: Vec<_> = (0..8200)
+        .map(|i| Seq {
+            ll: (i == 0) as u32,
+            off: 1,
+            ml: 4,
+        })
+        .collect();
+    let far = Seq {
+        ll: 0,
+        off: 100,
+        ml: 4,
+    };
+    seqs.splice(8191..8191, [far; 2]);
+    ultra_split_chunks(&[b'a'; 40000], &seqs);
+}
+
+/// Encodes src as seqs with no_overlap(3), in 2 chunks, and checks that it decodes strictly.
+fn ultra_split_chunks(src: &[u8], seqs: &[Seq]) {
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
     let mut e = Encoder::new(&mut block[1..]);
     e.opts = EncodeOptions::new().no_overlap(3);
-    e.reset(&src, 0, 0);
-    e.emit_ultra(&src, &seqs);
+    e.reset(src, 0, 0);
+    e.emit_ultra(src, seqs);
     e.end_chunk();
     let (size, chunks) = (e.finish(), e.chunks);
     let got = decode_simd_block_strict(&block[..size + 1]);
     assert!(
-        chunks == 2 && got.as_ref() == Ok(&src),
+        chunks == 2 && got.as_deref() == Ok(src),
         "block in {chunks} chunks: {:?}",
         got.err()
     );

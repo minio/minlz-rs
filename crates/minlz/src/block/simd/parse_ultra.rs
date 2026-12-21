@@ -250,10 +250,11 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     self.align.add(base + n, ml - n, rep_after(off, ml));
                 }
             }
-            // A split match whose last piece ends a chunk keeps the multiple of its offset: the new
-            // chunk can't start with an operation of no bytes to set it back.
+            // A split match keeps the multiple of its offset when its last piece ends in a chunk
+            // with no more bytes than operations: it can't take an operation of no bytes to set it
+            // back.
             debug_assert!(
-                self.rep == rep_after(off, ml) || self.pos == self.chunk_pos,
+                self.rep == rep_after(off, ml) || self.pos - self.chunk_pos <= self.chunk_ops(),
                 "ultra: repeat offset {}, parsed {}",
                 self.rep,
                 rep_after(off, ml)

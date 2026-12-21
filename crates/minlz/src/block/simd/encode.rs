@@ -1402,7 +1402,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     }
 
     /// The operations of the current chunk.
-    fn chunk_ops(&self) -> usize {
+    pub(super) fn chunk_ops(&self) -> usize {
         (self.n_tok as isize - self.tok0) as usize
     }
 
