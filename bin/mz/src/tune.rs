@@ -1633,7 +1633,7 @@ fn expand_files(args: &[String]) -> io::Result<Vec<String>> {
         let dir = p[..wild].rfind(is_sep).map_or(0, |i| i + 1);
         let elems: Vec<&str> = p[dir..].split(is_sep).collect();
         let n = files.len();
-        glob(&p[..dir], &elems, &mut files);
+        glob(&p[..dir], &elems, &mut files)?;
         if files.len() == n {
             return Err(io::Error::other(format!("no files matched {p}")));
         }
@@ -1645,34 +1645,34 @@ fn is_sep(c: char) -> bool {
     c == '/' || cfg!(windows) && c == '\\'
 }
 
-/// Appends to out the paths under dir, empty or ending in a separator, that match elems.
-fn glob(dir: &str, elems: &[&str], out: &mut Vec<String>) {
+/// Appends to out the paths under dir, empty or ending in a separator, that match elems. A
+/// directory it can't read is an error, as in Go's `**`: tuning on part of the input would
+/// mislead.
+fn glob(dir: &str, elems: &[&str], out: &mut Vec<String>) -> io::Result<()> {
     let Some((&e, rest)) = elems.split_first() else {
-        return;
+        return Ok(());
     };
-    let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else {
-        return;
-    };
+    let path = if dir.is_empty() { "." } else { dir };
+    let err = |e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}"));
     // Each name, whether it is a directory, and whether it is one but not a link to one.
-    let mut names: Vec<(String, bool, bool)> = entries
-        .filter_map(Result::ok)
-        .map(|d| {
-            let real = d.file_type().is_ok_and(|t| t.is_dir());
-            (
-                d.file_name().to_string_lossy().into_owned(),
-                d.path().is_dir(),
-                real,
-            )
-        })
-        .collect();
+    let mut names = Vec::new();
+    for d in std::fs::read_dir(path).map_err(err)? {
+        let d = d.map_err(err)?;
+        let real = d.file_type().map_err(err)?.is_dir();
+        names.push((
+            d.file_name().to_string_lossy().into_owned(),
+            d.path().is_dir(),
+            real,
+        ));
+    }
     names.sort();
     if e == "**" {
-        glob(dir, rest, out);
+        glob(dir, rest, out)?;
         // Not into links, as Go's filepath.Walk: a link to a directory above would never end.
         for (name, ..) in names.iter().filter(|n| n.2) {
-            glob(&format!("{dir}{name}/"), elems, out);
+            glob(&format!("{dir}{name}/"), elems, out)?;
         }
-        return;
+        return Ok(());
     }
     for (name, is_dir, _) in names {
         if !matches(e, &name) {
@@ -1681,9 +1681,10 @@ fn glob(dir: &str, elems: &[&str], out: &mut Vec<String>) {
         if rest.is_empty() {
             out.push(format!("{dir}{name}"));
         } else if is_dir {
-            glob(&format!("{dir}{name}/"), rest, out);
+            glob(&format!("{dir}{name}/"), rest, out)?;
         }
     }
+    Ok(())
 }
 
 /// Reports whether name matches pattern as Go's `filepath.Match` matches a path element: `*`
@@ -2112,6 +2113,17 @@ mod tests {
                 std::fs::remove_file(&up).unwrap();
             }
             Err(e) => eprintln!("link skipped: {e}"),
+        }
+        // A directory it can't read is an error, not a part of the input left out. Root reads it
+        // anyway.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let deep = dir.join("sub/deep");
+            std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let (res, root) = (got("**/*.txt"), std::fs::read_dir(&deep).is_ok());
+            std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(root || res.is_err_and(|e| e.to_string().contains("deep")));
         }
         for f in files {
             std::fs::remove_file(dir.join(f)).unwrap();
