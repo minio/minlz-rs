@@ -75,6 +75,20 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// tables. With AT, a block after the content of a dictionary starts at self.pos with
     /// repeat offset self.rep, and the tables hold the content. Without, it starts at 0 with
     /// repeat offset 1, as every block without content does.
+    pub(super) fn parse_better<E: Entry, const L: usize, const S: usize, const AT: bool>(
+        &mut self,
+        src: &'a [u8],
+        l_table: &mut [E; L],
+        s_table: &mut [E; S],
+    ) {
+        if self.parse_opts {
+            self.parse_better_with::<E, L, S, AT, true>(src, l_table, s_table);
+        } else {
+            self.parse_better_with::<E, L, S, AT, false>(src, l_table, s_table);
+        }
+    }
+
+    /// parse_better, with the checks of the options (parse_opts) if O.
     ///
     /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
     /// s and the entries of the tables stay at most s_limit, and the candidates read from the
@@ -83,7 +97,13 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     // Not inlined, see parse_fast. The start is a constant without AT: LevelBalancedSIMD parses
     // 2-3% faster for it.
     #[inline(never)]
-    pub(super) fn parse_better<E: Entry, const L: usize, const S: usize, const AT: bool>(
+    fn parse_better_with<
+        E: Entry,
+        const L: usize,
+        const S: usize,
+        const AT: bool,
+        const O: bool,
+    >(
         &mut self,
         src: &'a [u8],
         l_table: &mut [E; L],
@@ -180,8 +200,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             if length == MAX_LEN + 1 {
                 length -= 1;
             }
-            // One branch for the options, which cost about 1% each where checked one by one.
-            if self.parse_opts {
+            if O {
                 if offset > self.back_ref {
                     s = next_s + 1;
                     if s >= s_limit {
@@ -202,9 +221,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     continue;
                 }
             }
-            if self.parse_opts && self.opts.near_align {
+            if O && self.opts.near_align {
                 self.emit_near(src, next_emit, base, offset, length, rep);
-            } else if !self.fast(src, next_emit, base, base + length, offset) {
+            } else if !self.fast::<O>(src, next_emit, base, base + length, offset) {
                 if rep {
                     self.emit_repeat_lits(&src[next_emit..base], length);
                 } else {
@@ -276,11 +295,28 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// The tables of size class c hold positions of the block, and dt and dts those of the
     /// content, hashed on 8 and 4 bytes: dt is probed where the long table has no match, dts
     /// where neither has. Go's `encodeBlockBetterGoB`.
+    pub(super) fn parse_better_b(
+        &mut self,
+        src: &'a [u8],
+        l_table: &mut [u32],
+        s_table: &mut [u32],
+        dt: &[u32],
+        dts: &[u32],
+        c: &BClass,
+    ) {
+        if self.parse_opts {
+            self.parse_better_b_with::<true>(src, l_table, s_table, dt, dts, c);
+        } else {
+            self.parse_better_b_with::<false>(src, l_table, s_table, dt, dts, c);
+        }
+    }
+
+    /// parse_better_b, with the checks of the options (parse_opts) if O.
     ///
     /// Its loads are unchecked as parse_better's. dt and dts hold positions with 8 and 4 bytes
     /// of content.
     #[inline(never)]
-    pub(super) fn parse_better_b(
+    fn parse_better_b_with<const O: bool>(
         &mut self,
         src: &'a [u8],
         l_table: &mut [u32],
@@ -388,8 +424,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             if length == MAX_LEN + 1 {
                 length -= 1;
             }
-            // One branch for the options, which cost about 1% each where checked one by one.
-            if self.parse_opts {
+            if O {
                 if offset > self.back_ref {
                     s = next_s + 1;
                     if s >= s_limit {
@@ -410,9 +445,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     continue;
                 }
             }
-            if self.parse_opts && self.opts.near_align {
+            if O && self.opts.near_align {
                 self.emit_near(src, next_emit, base, offset, length, rep);
-            } else if !self.fast(src, next_emit, base, base + length, offset) {
+            } else if !self.fast::<O>(src, next_emit, base, base + length, offset) {
                 if rep {
                     self.emit_repeat_lits(&src[next_emit..base], length);
                 } else {

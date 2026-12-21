@@ -17,7 +17,7 @@
 
 use super::MAX_LEN;
 use super::encode::{BLOCK_BITS, Encoder, MAX_LONG, match_back};
-use super::opts::{BACK_REFS, OP_COSTS, too_short};
+use super::opts::{OP_COSTS, too_short};
 use crate::block::Sink;
 use crate::block::encode_l3;
 use crate::block::hash::{hash4, hash8};
@@ -60,8 +60,9 @@ fn bit_len(x: usize) -> isize {
     (usize::BITS - x.leading_zeros()) as isize
 }
 
-/// What Go's closures of encodeBlockBest capture: the costs, and the best match so far.
-struct Scorer<'s> {
+/// What Go's closures of encodeBlockBest capture: the costs, and the best match so far. The
+/// limits of the options are only read with O (Go's `limited`).
+struct Scorer<'s, const O: bool> {
     src: &'s [u8],
     s_limit: usize,
     next_emit: usize,
@@ -75,9 +76,6 @@ struct Scorer<'s> {
     best: Match,
     /// The index of the phrase book whose entries the block takes, if any.
     ph: Option<PhraseChains<'s>>,
-    /// Set if an option limits the matches: the limits after it are only read then. Go's
-    /// `limited`.
-    limited: bool,
     /// The Encoder's back_ref, min_match, min_rep, min_near and max_op.
     back_ref: usize,
     min_match: usize,
@@ -86,7 +84,7 @@ struct Scorer<'s> {
     max_op: usize,
 }
 
-impl Scorer<'_> {
+impl<const O: bool> Scorer<'_, O> {
     /// extend updates best with the match at offset, whose first n bytes the caller has checked.
     /// The checks are left to the inlined callers, since they reject most candidates.
     ///
@@ -95,7 +93,7 @@ impl Scorer<'_> {
     unsafe fn extend(&mut self, offset: usize, s: usize, n: usize, rep: bool) {
         let src = self.src;
         debug_assert!(offset < s && s + n <= src.len());
-        if self.limited && s - offset > self.back_ref {
+        if O && s - offset > self.back_ref {
             return;
         }
         let (mut p, mut end) = (s + n, offset + n);
@@ -121,9 +119,8 @@ impl Scorer<'_> {
         let back = unsafe { match_back(src, s, offset, offset.min(s - self.next_emit)) };
         let (m_offset, m_s) = (offset - back, s - back);
         let length = end - m_offset;
-        if self.limited
-            && (length < self.min_match && (!rep || length < self.min_rep)
-                || self.min_near && !rep && too_short(length, m_s - m_offset))
+        if O && (length < self.min_match && (!rep || length < self.min_rep)
+            || self.min_near && !rep && too_short(length, m_s - m_offset))
         {
             return;
         }
@@ -136,7 +133,7 @@ impl Scorer<'_> {
         let lits = m_s - self.next_emit;
         if lits > MAX_LEN {
             score -= ESCAPE_BITS;
-            if self.limited && self.max_op < MAX_LONG {
+            if O && self.max_op < MAX_LONG {
                 // long_lits adds operations of max_op literals (max_length).
                 score -= self.lits_ops(lits);
             }
@@ -165,7 +162,7 @@ impl Scorer<'_> {
             score -= self.token_bits * ((length - 1) / MAX_LEN) as isize;
         } else if length > MAX_LEN {
             score -= ESCAPE_BITS;
-            if self.limited && self.max_op < MAX_LONG {
+            if O && self.max_op < MAX_LONG {
                 // emit_long splits it into operations of max_op (max_length).
                 score -= (self.token_bits + ESCAPE_BITS) * ((length - 1) / self.max_op) as isize;
             }
@@ -228,7 +225,7 @@ impl Scorer<'_> {
         let lits = p - self.next_emit;
         if lits > MAX_LEN {
             base -= ESCAPE_BITS;
-            if self.limited && self.max_op < MAX_LONG {
+            if O && self.max_op < MAX_LONG {
                 base -= self.lits_ops(lits);
             }
         }
@@ -353,15 +350,18 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         s_table: &mut [u64; 1 << S_TABLE_BITS],
     ) {
         // Blocks without a phrase book parse without the checks for entries, which cost
-        // LevelSmallestSIMD 2-3% on small blocks.
-        if self.chains.is_some() {
-            self.parse_best_with::<true>(src, l_table, s_table);
-        } else {
-            self.parse_best_with::<false>(src, l_table, s_table);
+        // LevelSmallestSIMD 2-3% on small blocks, and without options without their checks,
+        // which cost it 2%.
+        match (self.chains.is_some(), self.parse_opts) {
+            (false, false) => self.parse_best_with::<false, false>(src, l_table, s_table),
+            (false, true) => self.parse_best_with::<false, true>(src, l_table, s_table),
+            (true, false) => self.parse_best_with::<true, false>(src, l_table, s_table),
+            (true, true) => self.parse_best_with::<true, true>(src, l_table, s_table),
         }
     }
 
-    /// parse_best, with the entries of self.chains if PH.
+    /// parse_best, with the entries of self.chains if PH, and the checks of the options
+    /// (parse_opts) if O.
     ///
     /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
     /// s stays below s_limit, the tables hold 0, positions of the content or positions below s,
@@ -369,7 +369,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// they match.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    fn parse_best_with<const PH: bool>(
+    fn parse_best_with<const PH: bool, const O: bool>(
         &mut self,
         src: &'a [u8],
         l_table: &mut [u64; 1 << L_TABLE_BITS],
@@ -392,7 +392,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         }
 
         let s_limit = src.len() - INPUT_MARGIN;
-        let mut m = Scorer {
+        let mut m = Scorer::<O> {
             src,
             s_limit,
             next_emit: self.pos,
@@ -403,10 +403,6 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             split_cost: self.knobs.split_cost && self.no_overlap,
             best: Match::default(),
             ph: if PH { self.chains } else { None },
-            limited: self.back_ref != BACK_REFS[0]
-                || self.min_match != 0
-                || self.min_near
-                || self.max_op != MAX_LONG,
             back_ref: self.back_ref,
             min_match: self.min_match,
             min_rep: self.min_rep,
@@ -543,7 +539,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             if offset < MAX_LEN && n > 2 * MAX_LEN {
                 n = MAX_LEN;
             }
-            let (near, mut rep) = (self.opts.near_align, best.rep);
+            let (near, mut rep) = (O && self.opts.near_align, best.rep);
             if near && best.ent == 0 {
                 (offset, rep) = self.align.choose(src, m.next_emit, base, offset, n, rep);
             }

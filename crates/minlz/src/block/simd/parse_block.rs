@@ -69,13 +69,26 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// The body of encode_block and encode_block_64k, which differ only in their tables. A block
     /// after the content of a dictionary starts at self.pos, and table holds the content.
+    pub(super) fn parse_block<E: Entry, const N: usize>(
+        &mut self,
+        src: &'a [u8],
+        table: &mut [E; N],
+    ) {
+        if self.parse_opts {
+            self.parse_block_with::<E, N, true>(src, table);
+        } else {
+            self.parse_block_with::<E, N, false>(src, table);
+        }
+    }
+
+    /// parse_block, with the checks of the options (parse_opts) if O.
     ///
     /// Its loads are unchecked, as Go's: the block from self.pos has more than MIN_SAVING bytes,
     /// s and the entries of the table stay at most s_limit, and candidates and repeat sources are
     /// below s: the table holds 0, positions of the content or positions it stored.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    pub(super) fn parse_block<E: Entry, const N: usize>(
+    fn parse_block_with<E: Entry, const N: usize, const O: bool>(
         &mut self,
         src: &'a [u8],
         table: &mut [E; N],
@@ -122,7 +135,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         s += 8;
                         candidate += 8;
                     }
-                    if s - base < self.min_rep {
+                    if O && s - base < self.min_rep {
                         // The match stays literals (min_match), and the search resumes after it.
                         repeat = self.rep;
                         if s >= s_limit {
@@ -132,7 +145,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         cv = unsafe { load64(src, s) };
                         continue;
                     }
-                    if self.fast(src, next_emit, base, s, repeat) {
+                    if self.fast::<O>(src, next_emit, base, s, repeat) {
                         self.put_lits(src, next_emit, base - next_emit);
                         let t = 1 | self.put_ll(base - next_emit);
                         if self.put_match(t, repeat, s - base) {
@@ -174,7 +187,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 s = next_s;
             }
 
-            if s - candidate > self.back_ref {
+            if O && s - candidate > self.back_ref {
                 // The search has put s up to 2 positions on in the table, which would match
                 // themselves.
                 s += 3;
@@ -202,7 +215,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 s += 8;
                 candidate += 8;
             }
-            if s - base < self.min_match {
+            if O && s - base < self.min_match {
                 // The match stays literals (min_match), and the search resumes after it.
                 repeat = self.rep;
                 if s >= s_limit {
@@ -212,7 +225,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 cv = unsafe { load64(src, s) };
                 continue;
             }
-            if self.fast(src, next_emit, base, s, repeat) {
+            if self.fast::<O>(src, next_emit, base, s, repeat) {
                 let b = self.put_offset(repeat);
                 self.put_bits(b);
                 self.put_lits(src, next_emit, base - next_emit);
@@ -238,7 +251,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 candidate = table[curr_hash].get();
                 table[m2_hash] = E::new(s - 2);
                 table[curr_hash] = E::new(s);
-                if x as u32 != unsafe { load32(src, candidate) } || s - candidate > self.back_ref {
+                if x as u32 != unsafe { load32(src, candidate) }
+                    || O && s - candidate > self.back_ref
+                {
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
@@ -257,7 +272,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     s += 8;
                     candidate += 8;
                 }
-                if s - base < self.min_match {
+                if O && s - base < self.min_match {
                     // The match stays literals (min_match), and the search resumes after it.
                     repeat = self.rep;
                     if s >= s_limit {
@@ -267,7 +282,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     cv = unsafe { load64(src, s) };
                     break;
                 }
-                if self.one_op(repeat, s - base) {
+                if self.one_op::<O>(repeat, s - base) {
                     let b = self.put_offset(repeat);
                     self.put_bits(b);
                     if self.put_match(0, repeat, s - base) {
@@ -289,11 +304,26 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     /// table holds the positions of the block, as size class c says, and dt those of the
     /// content, probed where table has no match: at s and s+1 in the search, and after an
     /// operation. Go's `encodeBlockGoB`.
+    pub(super) fn parse_block_b(
+        &mut self,
+        src: &'a [u8],
+        table: &mut [u32],
+        dt: &[u32],
+        c: &BClass,
+    ) {
+        if self.parse_opts {
+            self.parse_block_b_with::<true>(src, table, dt, c);
+        } else {
+            self.parse_block_b_with::<false>(src, table, dt, c);
+        }
+    }
+
+    /// parse_block_b, with the checks of the options (parse_opts) if O.
     ///
     /// Its loads are unchecked as parse_block's. dt holds positions with 8 bytes of content, and
     /// the search steps by at least c.inc >= 1, so the load at s + 1 is in src.
     #[inline(never)]
-    pub(super) fn parse_block_b(
+    fn parse_block_b_with<const O: bool>(
         &mut self,
         src: &'a [u8],
         table: &mut [u32],
@@ -342,7 +372,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         s += 8;
                         candidate += 8;
                     }
-                    if s - base < self.min_rep {
+                    if O && s - base < self.min_rep {
                         // The match stays literals (min_match), and the search resumes after it.
                         repeat = self.rep;
                         if s >= s_limit {
@@ -352,7 +382,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                         cv = unsafe { load64(src, s) };
                         continue;
                     }
-                    if self.fast(src, next_emit, base, s, repeat) {
+                    if self.fast::<O>(src, next_emit, base, s, repeat) {
                         self.put_lits(src, next_emit, base - next_emit);
                         let t = 1 | self.put_ll(base - next_emit);
                         if self.put_match(t, repeat, s - base) {
@@ -407,7 +437,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 s = next_s;
             }
 
-            if s - candidate > self.back_ref {
+            if O && s - candidate > self.back_ref {
                 // The search has put s up to 2 positions on in the table, which would match
                 // themselves.
                 s += 3;
@@ -435,7 +465,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 s += 8;
                 candidate += 8;
             }
-            if s - base < self.min_match {
+            if O && s - base < self.min_match {
                 // The match stays literals (min_match), and the search resumes after it.
                 repeat = self.rep;
                 if s >= s_limit {
@@ -445,7 +475,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 cv = unsafe { load64(src, s) };
                 continue;
             }
-            if self.fast(src, next_emit, base, s, repeat) {
+            if self.fast::<O>(src, next_emit, base, s, repeat) {
                 let b = self.put_offset(repeat);
                 self.put_bits(b);
                 self.put_lits(src, next_emit, base - next_emit);
@@ -472,12 +502,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 table[m2_hash] = (s - 2) as u32;
                 table[curr_hash] = s as u32;
                 // SAFETY: as above.
-                if x as u32 != unsafe { load32(src, candidate) } || s - candidate > self.back_ref {
+                if x as u32 != unsafe { load32(src, candidate) }
+                    || O && s - candidate > self.back_ref
+                {
                     // SAFETY: s < s_limit; dt holds positions of the content, as above.
                     candidate = dt[ch.hash(unsafe { load64(src, s) })] as usize;
                     // SAFETY: as above.
                     if x as u32 != unsafe { load32(src, candidate) }
-                        || s - candidate > self.back_ref
+                        || O && s - candidate > self.back_ref
                     {
                         // SAFETY: s < s_limit, so s + 1 + 8 <= src.len().
                         cv = unsafe { load64(src, s + 1) };
@@ -499,7 +531,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     s += 8;
                     candidate += 8;
                 }
-                if s - base < self.min_match {
+                if O && s - base < self.min_match {
                     // The match stays literals (min_match), and the search resumes after it.
                     repeat = self.rep;
                     if s >= s_limit {
@@ -509,7 +541,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     cv = unsafe { load64(src, s) };
                     break;
                 }
-                if self.one_op(repeat, s - base) {
+                if self.one_op::<O>(repeat, s - base) {
                     let b = self.put_offset(repeat);
                     self.put_bits(b);
                     if self.put_match(0, repeat, s - base) {

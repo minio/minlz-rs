@@ -420,6 +420,41 @@ fn encode_opt_small() {
     }
 }
 
+/// The parsers' instances with the checks of the options (parse_opts) encode as those without
+/// where the options change nothing: limit_back_ref(1) allows every offset of these inputs. With
+/// both dictionaries of encode_opt_sets, for the parsers of dictionaries and phrase books.
+#[test]
+#[cfg_attr(miri, ignore = "MiB of encodes")]
+fn encode_opt_checks_agree() {
+    let inputs = opt_inputs(&mut Rng(3));
+    let content = &inputs[0][..8 << 10];
+    let entries: Vec<Vec<u8>> = (0..64)
+        .map(|j| inputs[1][10000 + 997 * j..][..16].to_vec())
+        .collect();
+    let dicts = [
+        Dict::from_content(content, Some(1)).unwrap(),
+        test_simd_dict(content, None, None, Some(&entries)).0,
+    ];
+    let o = EncodeOptions::new().limit_back_ref(1);
+    let (mut plain, mut enc) = (Vec::new(), Vec::new());
+    for (i, src) in inputs.iter().enumerate() {
+        assert!(
+            content.len() + src.len() < 1 << 20,
+            "input {i} reaches the limit"
+        );
+        for &l in LEVELS.iter().filter(|&&l| l != LEVEL_ULTRA) {
+            encode(&mut plain, src, level(l)).unwrap();
+            encode_opt(&mut enc, src, level(l), &o).unwrap();
+            assert!(enc == plain, "input {i} level {l}");
+            for (j, d) in dicts.iter().enumerate() {
+                d.encode(&mut plain, src, level(l), None).unwrap();
+                d.encode(&mut enc, src, level(l), Some(&o)).unwrap();
+                assert!(enc == plain, "input {i} level {l} dictionary {j}");
+            }
+        }
+    }
+}
+
 /// limit_back_ref allows a match at the limit, and none one byte past it. SuperFast and Fastest
 /// search few positions of such data, so they may miss the match. Go's
 /// `TestEncodeBackRefBoundary`.

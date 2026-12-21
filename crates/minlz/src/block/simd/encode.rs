@@ -405,7 +405,9 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     pub(super) min_rep: usize,
     /// Set with min_match(1): see too_short.
     pub(super) min_near: bool,
-    /// Set if back_ref, min_match or near_align apply: Balanced checks them behind it.
+    /// Set if an option the parsers check applies: back_ref, min_match, near_align, no_overlap,
+    /// split_long or max_length. The parsers then take their instances with the checks, as the
+    /// checks cost the others 2-3% even behind one flag.
     pub(super) parse_opts: bool,
     /// The offset below which matches that overlap their output are split (no_overlap).
     /// no_overlap is set when it is at least 32.
@@ -815,7 +817,12 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.min_match = MIN_MATCH[o.min_match as usize];
         self.min_rep = self.min_match.saturating_sub(MIN_REP_LESS);
         self.min_near = o.min_match == 1;
-        self.parse_opts = o.back_ref != 0 || self.min_match != 0 || o.near_align;
+        self.parse_opts = o.back_ref != 0
+            || o.min_match != 0
+            || o.near_align
+            || o.split_long != 0
+            || o.max_len != 0
+            || o.no_overlap != 0;
         self.max_op = MAX_OPS[o.max_len as usize];
         self.fast_ok = delta_div == 0 && self.split_len == 0 && self.max_op == MAX_LONG;
         self.align
@@ -852,9 +859,9 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// fast reports whether the plain literals src[from..base], and a match at offset that ends
     /// at s, fit put_lits and put_match. Delta literals and splits are rare, so they are left to
-    /// the emitters.
+    /// the emitters. O is as one_op's.
     #[inline(always)]
-    pub(super) fn fast(
+    pub(super) fn fast<const O: bool>(
         &self,
         src: &[u8],
         from: usize,
@@ -865,23 +872,30 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.fast_ok
             && base - from <= MAX_LONG
             && src.len() - from >= MAX_LEN
-            && self.one_op(offset, s - base)
+            && self.one_op::<O>(offset, s - base)
     }
 
     /// Reports whether put_match can add a match of length bytes at offset. None can for a sink
-    /// that takes copies, which the emitters report (Go's `copies`).
+    /// that takes copies, which the emitters report (Go's `copies`). Without O, the caller knows
+    /// that parse_opts is not set: split_below is 0 or 32, and operations are of up to MAX_LONG
+    /// bytes.
     #[inline(always)]
-    pub(super) fn one_op(&self, offset: usize, length: usize) -> bool {
+    pub(super) fn one_op<const O: bool>(&self, offset: usize, length: usize) -> bool {
+        let no_split = offset >= length || offset >= self.split_below;
         !(Sk::ON && Sk::copies())
-            && (offset >= length || offset >= self.split_below)
-            && (length <= MAX_LEN || self.one_len(length) && offset >= MAX_LEN)
+            && if O {
+                no_split && (length <= MAX_LEN || self.one_len(length) && offset >= MAX_LEN)
+            } else {
+                length <= MAX_LEN && no_split || length <= MAX_LONG && offset >= MAX_LEN
+            }
     }
 
     /// Reports whether a literal run or match of n bytes fits one operation: at most max_op
     /// bytes, and no split.
     #[inline(always)]
     fn one_len(&self, n: usize) -> bool {
-        n <= self.max_op && n.wrapping_sub(MAX_LEN + 1) >= self.split_len
+        // Most are short, and fit without loading the limits: max_op is at least 64.
+        n <= MAX_LEN || n <= self.max_op && n - (MAX_LEN + 1) >= self.split_len
     }
 
     /// Adds the symbol of a match offset, and returns its raw bits and their count for put_bits.
@@ -1113,6 +1127,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// Adds operations of only literals from lits, until the rest fits the operation of the match
     /// after them, and returns the rest.
+    // Not inlined: the emitters that call it then save fewer registers.
+    #[inline(never)]
     fn long_lits<'l>(&mut self, mut lits: &'l [u8]) -> &'l [u8] {
         while !self.one_len(lits.len()) {
             let mut n = self.max_op;
@@ -1155,9 +1171,12 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         }
         let mut cost = -(length.div_ceil(MAX_LEN) as isize);
         loop {
-            let mut n = length.min(step).min(self.max_op);
-            if n.wrapping_sub(MAX_LEN + 1) < self.split_len {
-                n = n.min(MAX_LEN);
+            let mut n = length.min(step);
+            if !self.one_len(n) {
+                n = n.min(self.max_op);
+                if n - (MAX_LEN + 1) < self.split_len {
+                    n = MAX_LEN;
+                }
             }
             if n > MAX_LEN {
                 self.s.esc[self.n_esc] = (n - MAX_LEN - 1) as u8;
