@@ -45,6 +45,8 @@ func fixtureNames() (names []string) {
 	return names
 }
 
+// simd.zip is written by this helper built against a clean git archive of Go 511a7b2 (older commits lack its encoder
+// options) with Go 1.26: Go 1.27 deflates the same files to other bytes.
 const manifestHeader = `# SIMD block fixtures of the Go encoder (github.com/minio/minlz), written by _helpers/simdgo:
 #   cd _helpers/simdgo && go run . fixtures -text ../../testdata/Mark.Twain-Tom.Sawyer.txt ../../crates/minlz/tests/fixtures/simd.zip
 # Inputs are regenerated from their names, see crates/minlz/tests/simd_fixtures.rs.
@@ -145,6 +147,8 @@ func input(name string, text []byte) ([]byte, error) {
 		return r.sawyer(text, size), nil
 	case kind == "mixed":
 		return r.mixed(text, size), nil
+	case kind == "dna":
+		return r.dna(size), nil
 	}
 	return nil, fmt.Errorf("input %q: unknown kind", name)
 }
@@ -200,6 +204,22 @@ func (r *rng) textLike(size int) []byte {
 		}
 		for range 1 + r.intn(8) {
 			b = append(b, p...)
+		}
+	}
+	return b[:size]
+}
+
+// dna returns random bases, and after the first 1000 one time in 50 a copy of 20 to 399 earlier ones instead: long
+// literal runs between matches, whose lengths Smallest prices with EncoderMaxLength.
+func (r *rng) dna(size int) []byte {
+	var b []byte
+	for len(b) < size {
+		if len(b) > 1000 && r.intn(50) == 0 {
+			n := 20 + r.intn(380)
+			s := r.intn(len(b) - n)
+			b = append(b, b[s:s+n]...)
+		} else {
+			b = append(b, "ACGT"[r.intn(4)])
 		}
 	}
 	return b[:size]

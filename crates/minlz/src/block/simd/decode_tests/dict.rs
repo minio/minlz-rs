@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use super::block::recode;
+use super::block::{lits_only_block, recode};
 use super::fuzz::mutate;
 use super::*;
 use crate::block::dict_tests::reference_decode;
@@ -1286,6 +1286,55 @@ fn dict_decode_simd() {
     simd_tiers(|tier, pv| {
         for (name, d, block, want) in &blocks {
             test_dict_decode(&format!("{name} {tier:?} {pv:?}"), d, block, want);
+        }
+    });
+}
+
+/// Blocks with a dictionary but without operations decode their literal blocks straight to the
+/// output (Go `direct`), in place and after the content, with the tables of the dictionary too.
+/// They need literal blocks, as they have output, and must read all of them.
+#[test]
+#[cfg_attr(miri, ignore = "builds 20 pivco tables per dictionary")]
+fn dict_lits_only() {
+    let mut rng = Rng(16);
+    let content = test_dict_content(&mut rng, 300);
+    let (full, ftd) = test_simd_dict(&content, Some(100), Some(&full_tables()), None);
+    let (empty, etd) = test_simd_dict(&[], None, Some(&full_tables()), None);
+    let entries = test_dict_entries(&mut rng, 20);
+    let (book, btd) = test_simd_dict(&content, None, None, Some(&entries));
+    let lits: Vec<u8> = (0..20000).map(|_| b"abcdefgh"[rng.intn(8)]).collect();
+    // Literal modes above DELTA_LENS select a table of the dictionary. Those and stored and
+    // class lengths take short blocks, so the block saves 64 bytes.
+    let modes = [
+        STORED, CODE_LENS, 5, CURRENT, 6, CURRENT, 7, CURRENT, CLASS_LENS, CURRENT,
+    ];
+    let mut b = TestBuilder::default();
+    let mut blocks = Vec::new();
+    for (name, d, td, typ) in [
+        ("tables", &full, &ftd, SIMD_DICT_BLOCK_TYPE),
+        ("empty", &empty, &etd, SIMD_DICT_BLOCK_TYPE),
+        ("phrases", &book, &btd, SIMD_PHRASE_BLOCK_TYPE),
+    ] {
+        b.dict = Some(td.clone());
+        let mut e = lits_only_block(&mut b, &lits, &[77, 3000], |i| modes[i % modes.len()]);
+        e.typ = typ as u64;
+        blocks.push((name.to_string(), d, e.bytes(), true));
+        let mut x = e.clone();
+        x.lits.clear();
+        blocks.push((format!("{name}, no literal blocks"), d, x.bytes(), false));
+        x = e.clone();
+        x.lit_extra = vec![0];
+        blocks.push((format!("{name}, literal data left"), d, x.bytes(), false));
+    }
+    simd_tiers(|tier, pv| {
+        for (name, d, block, ok) in &blocks {
+            let what = format!("{name} ({tier:?}, pivco {pv:?})");
+            if *ok {
+                test_dict_decode(&what, d, block, &lits);
+            } else {
+                test_dict_reference(d, block, None);
+                test_dict_corrupt(&what, d, block);
+            }
         }
     });
 }

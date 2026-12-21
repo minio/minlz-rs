@@ -57,7 +57,8 @@ fn push_uncompressed_block(out: &mut Vec<u8>, payload: &[u8]) {
 
 fn push_minlz_block(out: &mut Vec<u8>, payload: &[u8]) {
     let mut chunk_body = Vec::new();
-    let n = block::encode_chunk_body(&mut chunk_body, 0, payload, block::Level::Balanced)
+    let opts = block::EncodeOptions::new();
+    let n = block::encode_chunk_body(&mut chunk_body, 0, payload, block::Level::Balanced, &opts)
         .expect("encode");
     assert!(n > 0, "test payload should compress");
     chunk_body.truncate(n);
@@ -908,7 +909,8 @@ fn comp_crc_chunk_round_trip() {
     // 0x03 = "compressed CRC" — CRC over compressed bytes after the varint.
     let payload = b"the quick brown fox the quick brown fox the quick brown fox";
     let mut chunk_body = Vec::new();
-    let n = block::encode_chunk_body(&mut chunk_body, 0, payload, block::Level::Balanced)
+    let opts = block::EncodeOptions::new();
+    let n = block::encode_chunk_body(&mut chunk_body, 0, payload, block::Level::Balanced, &opts)
         .expect("encode");
     chunk_body.truncate(n);
     // Strip the leading varint(dlen) from chunk_body to get the raw
@@ -2577,7 +2579,8 @@ fn dec_buf_overwrites() {
     let src = b"bytes of an earlier block, which a later one overwrites; ".repeat(20);
     let half = &src[..src.len() / 2];
     let mut body = Vec::new();
-    let n = block::encode_chunk_body(&mut body, 0, half, block::Level::Balanced).unwrap();
+    let opts = block::EncodeOptions::new();
+    let n = block::encode_chunk_body(&mut body, 0, half, block::Level::Balanced, &opts).unwrap();
     let check = |b: &mut DecBuf, what: &str| {
         b.room(src.len(), None, 1 << 20);
         assert!(b.out_mut(src.len()) == src, "{what}: zero-filled");

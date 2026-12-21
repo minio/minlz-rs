@@ -14,7 +14,8 @@
 
 //! Go's `FuzzDictEncodeContent` and `FuzzDictEncodePhrases`: the input encodes with a dictionary
 //! at every level to a block of at most `max_encoded_len` bytes, which `Dict::decode` and the
-//! reference decoder decode back to the input. The ultra levels encode up to [`ULTRA_MAX`].
+//! reference decoder decode back to the input, then at the SIMD levels again with the encode
+//! options the input picks. The ultra levels encode up to [`ULTRA_MAX`].
 //!
 //! The input is a selector byte, then:
 //! - below 0x80: the data, with dictionary `selector % n` of the `n` of `tests/fixtures/dict.zip`,
@@ -36,7 +37,7 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use minlz::reference::{RefDict, decode_block_dict, parse_dict};
-use minlz::{Dict, Error, Level, MAX_DICT_CONTENT_SIZE, max_encoded_len};
+use minlz::{Dict, Error, Level, MAX_DICT_CONTENT_SIZE, max_encoded_len, xxh3};
 
 const LEVELS: [Level; 13] = [
     Level::SuperFast,
@@ -97,27 +98,30 @@ fuzz_target!(|data: &[u8]| {
     };
     let mel = max_encoded_len(src.len()).unwrap();
     let (mut enc, mut out) = (Vec::new(), Vec::new());
-    for level in LEVELS {
+    let opts = common::encode_opts(xxh3::hash(src) as u32);
+    let simd = LEVELS.iter().filter(|l| l.is_simd());
+    for (&level, o) in LEVELS.iter().map(|l| (l, None)).chain(simd.map(|l| (l, Some(&opts)))) {
         if matches!(level, Level::Ultra | Level::UltraSimd) && src.len() > ULTRA_MAX {
             continue;
         }
-        match d.encode(&mut enc, src, level, None) {
+        let ctx = (level, o);
+        match d.encode(&mut enc, src, level, o) {
             Ok(()) => {}
             Err(Error::TooLarge) if src.len() > minlz::MAX_BLOCK_SIZE - d.content_size() => {
                 return;
             }
-            Err(e) => panic!("{level:?}: {e}"),
+            Err(e) => panic!("{ctx:?}: {e}"),
         }
         assert!(
             enc.len() <= mel,
-            "{level:?}: {} bytes, max {mel}",
+            "{ctx:?}: {} bytes, max {mel}",
             enc.len()
         );
         common::garbage(&mut out, 0xa5);
         d.decode(&mut out, &enc)
-            .unwrap_or_else(|e| panic!("{level:?}: {e}"));
-        assert!(out == src, "{level:?}: output mismatch");
-        let r = decode_block_dict(&enc, Some(rd)).unwrap_or_else(|e| panic!("{level:?}: {e}"));
-        assert!(r == src, "{level:?}: reference output mismatch");
+            .unwrap_or_else(|e| panic!("{ctx:?}: {e}"));
+        assert!(out == src, "{ctx:?}: output mismatch");
+        let r = decode_block_dict(&enc, Some(rd)).unwrap_or_else(|e| panic!("{ctx:?}: {e}"));
+        assert!(r == src, "{ctx:?}: reference output mismatch");
     }
 });

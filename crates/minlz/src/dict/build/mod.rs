@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use super::{Dict, FLAG_PHRASES, ID_SIZE};
-use crate::block::{self, Level, MAX_BLOCK_SIZE, Sink};
+use crate::block::{self, EncodeOptions, Level, MAX_BLOCK_SIZE, Sink};
 use crate::{Error, xxh3};
 
 mod cover;
@@ -1132,7 +1132,7 @@ fn encode_rec(
     dst.clear();
     RECORD.with_borrow_mut(|r| std::mem::swap(r, rec));
     let res = if level.is_simd() {
-        super::encode::encode_simd_sink::<Recorder>(d, dst, src, level)
+        super::encode::encode_simd_sink::<Recorder>(d, dst, src, level, &EncodeOptions::new())
     } else {
         super::encode::encode_minlz_sink::<Recorder>(d, dst, src, level)
     };

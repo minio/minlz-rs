@@ -21,7 +21,7 @@ use super::super::parse_better::better_max_off;
 use super::super::parse_ultra::{parse_simd, sample_short, try_fallback};
 use super::super::{STORED, rvarint, simd_header};
 use super::*;
-use crate::block::encode_ultra::{MAX_PRICE, Match, Opt, Parser, Stats, rep_after};
+use crate::block::encode_ultra::{MAX_PRICE, Match, Opt, Parser, Seq, Stats, rep_after};
 use crate::block::format::get_uvarint;
 use crate::block::{
     Level, append_encoded, decode, decoded_len, encode, max_encoded_len, try_encode,
@@ -29,7 +29,7 @@ use crate::block::{
 use crate::reference::{SimdWalker, decode_simd_block_strict, walk_simd_block};
 
 /// Go's simdLevels.
-const LEVELS: [i32; 8] = [
+pub(super) const LEVELS: [i32; 8] = [
     LEVEL_SUPER_FAST,
     LEVEL_FASTEST,
     LEVEL_BALANCED,
@@ -41,7 +41,7 @@ const LEVELS: [i32; 8] = [
 ];
 
 /// SplitMix64.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -52,7 +52,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn intn(&mut self, n: usize) -> usize {
+    pub(super) fn intn(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 
@@ -65,12 +65,12 @@ impl Rng {
     }
 
     /// Returns n random bytes (Go's `genEncRandom`).
-    fn random(&mut self, n: usize) -> Vec<u8> {
+    pub(super) fn random(&mut self, n: usize) -> Vec<u8> {
         (0..n).map(|_| self.next() as u8).collect()
     }
 
     /// Returns size bytes of random words (Go's `genEncText`).
-    fn text(&mut self, size: usize) -> Vec<u8> {
+    pub(super) fn text(&mut self, size: usize) -> Vec<u8> {
         const WORDS: [&str; 15] = [
             "lorem",
             "ipsum",
@@ -98,7 +98,7 @@ impl Rng {
     }
 
     /// Alternates incompressible and compressible runs (Go's `genEncMixed`).
-    fn mixed(&mut self, size: usize) -> Vec<u8> {
+    pub(super) fn mixed(&mut self, size: usize) -> Vec<u8> {
         const RUN: usize = 4 << 10;
         let pattern = b"the quick brown fox jumps over the lazy dog. ";
         let mut out = Vec::new();
@@ -133,7 +133,7 @@ fn testdata(name: &str) -> Vec<u8> {
     std::fs::read(p.join(name)).unwrap()
 }
 
-fn twain() -> Vec<u8> {
+pub(super) fn twain() -> Vec<u8> {
     testdata("Mark.Twain-Tom.Sawyer.txt")
 }
 
@@ -153,7 +153,7 @@ fn bench_files() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn level(l: i32) -> Level {
+pub(super) fn level(l: i32) -> Level {
     Level::try_from(l).unwrap()
 }
 
@@ -172,7 +172,7 @@ fn encode_level(src: &[u8], l: i32) -> Vec<u8> {
     dst
 }
 
-fn is_simd(b: &[u8]) -> bool {
+pub(super) fn is_simd(b: &[u8]) -> bool {
     b.len() > 1 && get_uvarint(&b[1..]).is_some_and(|(v, _)| v >> 24 == BLOCK_TYPE)
 }
 
@@ -206,13 +206,13 @@ fn encode_knobs(src: &[u8], l: i32, k: Knobs) -> Vec<u8> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(out: &'a mut [u8]) -> Self {
+    pub(super) fn new(out: &'a mut [u8]) -> Self {
         Self::with_scratch(out, Scratch::new())
     }
 }
 
 /// Calls f with the flags of each chunk of block b.
-fn chunk_flags(b: &[u8], f: impl FnMut(u8)) {
+pub(super) fn chunk_flags(b: &[u8], f: impl FnMut(u8)) {
     struct W<F>(F);
     impl<F: FnMut(u8)> SimdWalker for W<F> {
         fn chunk(&mut self, flags: u8, _: usize) {
@@ -486,8 +486,8 @@ fn simd_encode_room() {
                 .map(|_| (rng.exp_f64() / p).min(255.0) as u8)
                 .collect();
             for l in LEVELS {
-                let n = encode_block_simd(&mut tight, &src, l);
-                let m = encode_block_simd(&mut big, &src, l);
+                let n = encode_block_simd(&mut tight, &src, l, &EncodeOptions::new());
+                let m = encode_block_simd(&mut big, &src, l, &EncodeOptions::new());
                 assert!(
                     m == n && big[..m] == tight[..n],
                     "size {size} p {p:.3} level {l}: {m} bytes with spare room, {n} without"
@@ -693,7 +693,7 @@ fn simd_encode_split_chunk_end() {
     let mut out = vec![0; 2 * src.len() + (1 << 16)];
     let mut e = Encoder::new(&mut out[1..]);
     e.reset(&src, 0, 0);
-    (e.out.limit, e.no_overlap) = (isize::MAX / 2, true);
+    (e.out.limit, e.no_overlap, e.split_below) = (isize::MAX / 2, true, MAX_LEN);
     e.emit_copy_lits(&src[..1], 1, 1);
     for _ in 0..CHUNK_OPS - 3 {
         e.emit_repeat_lits(&[], 1);
@@ -835,6 +835,7 @@ fn simd_encode_split_budget_chunk() {
     let mut e = Encoder::new(&mut out);
     e.reset(&src, 0, 0);
     (e.out.limit, e.no_overlap, e.budget) = (isize::MAX / 2, true, true);
+    e.split_below = MAX_LEN;
     let mut stopped = false;
     while e.pos + 9 <= src.len() && e.chunks == 0 {
         e.emit_copy_lits(&src[e.pos..e.pos + 1], 1, 8);
@@ -1477,6 +1478,9 @@ fn simd_encode_literals_stored() {
     }
 }
 
+/// The options of the parses of the ultra tests.
+const NO_OPTS: EncodeOptions = EncodeOptions::new();
+
 /// TestUltraSIMDOps: LevelUltraSIMD fits an 8 MiB block of an operation every 3 bytes in the chunks
 /// of a block, without the fallback to LevelSmallestSIMD, and never parses a repeat of less than 4
 /// bytes without literals: a block has room for operations of 3 bytes on average. Debug builds
@@ -1505,7 +1509,7 @@ fn ultra_simd_ops() {
     for b in split.chunks(64 << 10) {
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, b, 0, 1, (None, false), None, short);
+            parse_simd(&mut u, b, 0, 1, (None, false), None, short, &NO_OPTS);
             let mut rep = 1;
             for q in &u.seqs {
                 let (off, ml) = (q.off as usize, q.ml as usize);
@@ -1543,45 +1547,127 @@ fn ultra_simd_ops() {
 
 /// TestUltraStreamCounts: the statistics of a LevelUltraSIMD parse count the values that the
 /// emitters write to the operation streams, which its prices and its choice of stored streams
-/// assume.
+/// assume, also with max_length.
 #[test]
 #[cfg_attr(miri, ignore)]
 fn ultra_stream_counts() {
     let src = &test_parse_input(&mut Rng(1))[..64 << 10];
-    let mut u = Parser::new();
-    parse_simd(&mut u, src, 0, 1, (None, false), None, false);
-    let mut first = Stats::new();
-    first.init(src);
+    for max_len in [0, 3] {
+        let opts = EncodeOptions::new().max_length(max_len);
+        let mut u = Parser::new();
+        parse_simd(&mut u, src, 0, 1, (None, false), None, false, &opts);
+        let mut first = Stats::new();
+        first.init(src);
+        let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+        let mut e = Encoder::new(&mut block[1..]);
+        e.opts = opts;
+        e.reset(src, 0, 0);
+        e.emit_ultra(src, &u.seqs);
+        assert_eq!(e.chunks, 0, "max_len {max_len}: more than one chunk");
+        let s = &e.s;
+        let streams: [(&[u8], &[u32], &[u32]); 4] = [
+            (&s.tok[..e.n_tok], &u.st.tok, &first.tok),
+            (&s.ll[..e.n_ll], &u.st.ll, &first.ll),
+            (&s.offc[..e.n_offc], &u.st.off, &first.off),
+            (&s.esc[..e.n_esc], &u.st.esc, &first.esc),
+        ];
+        for (k, (vals, cur, prev)) in streams.into_iter().enumerate() {
+            let mut h = [0; 256];
+            for &v in vals {
+                h[v as usize] += 1;
+            }
+            for v in 0..cur.len() {
+                assert_eq!(
+                    cur[v] - prev[v],
+                    h[v],
+                    "max_len {max_len}, stream {k} value {v}: counted, emitted"
+                );
+            }
+        }
+        assert!(
+            e.n_esc > 0 && e.n_offc >= 100,
+            "max_len {max_len}: few escapes ({}) or offsets ({}) to compare",
+            e.n_esc,
+            e.n_offc
+        );
+    }
+}
+
+/// TestUltraEmitMinMatch: emit_ultra leaves as literals a match shorter than min_match, which the
+/// parse takes whole at the end of its window and a near-align move can make of a later repeat,
+/// and a repeat without literals of under 4 bytes, which a move can make of a new offset.
+#[test]
+fn ultra_emit_min_match() {
+    let mut src = Rng(1).random(4096);
+    src.copy_within(50..58, 100);
+    src.copy_within(158..168, 208);
+    let seq = |ll, off, ml| Seq { ll, off, ml };
+    for (min_match, seqs) in [
+        (2, [seq(100, 50, 5), seq(103, 50, 10)]),
+        (0, [seq(100, 50, 5), seq(0, 50, 3)]),
+    ] {
+        let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+        let mut e = Encoder::new(&mut block[1..]);
+        e.opts = EncodeOptions::new().min_match(min_match);
+        e.reset(&src, 0, 0);
+        e.emit_ultra(&src, &seqs);
+        assert_eq!(e.n_tok, 1, "min_match {min_match}: operations");
+    }
+}
+
+/// A match that no_overlap splits keeps the multiple of its offset as the repeat offset when its
+/// last piece ends in a chunk with no more bytes than operations, which can't take an operation of
+/// no bytes to set it back.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_split_ends_chunk() {
+    // Each match takes 3 operations: 40 bytes, 160 at offset 80, and none at 40. The 32768th,
+    // which ends the first chunk, is a piece of 160 bytes.
+    let mut src = Rng(1).random(40);
+    for i in 40..40 + 11000 * 200 {
+        src.push(src[i - 40]);
+    }
+    let seqs: Vec<_> = (0..11000)
+        .map(|i| Seq {
+            ll: if i == 0 { 40 } else { 0 },
+            off: 40,
+            ml: 200,
+        })
+        .collect();
+    ultra_split_chunks(&src, &seqs);
+    // Each match at offset 1 takes 4 operations: 1 byte, 2 at offset 2, 1, and none at 1. Two at
+    // offset 100 take one each, so the second piece of the next ends the first chunk, and its last
+    // piece is the only operation and byte of the second so far.
+    let mut seqs: Vec<_> = (0..8200)
+        .map(|i| Seq {
+            ll: (i == 0) as u32,
+            off: 1,
+            ml: 4,
+        })
+        .collect();
+    let far = Seq {
+        ll: 0,
+        off: 100,
+        ml: 4,
+    };
+    seqs.splice(8191..8191, [far; 2]);
+    ultra_split_chunks(&[b'a'; 40000], &seqs);
+}
+
+/// Encodes src as seqs with no_overlap(3), in 2 chunks, and checks that it decodes strictly.
+fn ultra_split_chunks(src: &[u8], seqs: &[Seq]) {
     let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
     let mut e = Encoder::new(&mut block[1..]);
+    e.opts = EncodeOptions::new().no_overlap(3);
     e.reset(src, 0, 0);
-    e.emit_ultra(src, &u.seqs);
-    assert_eq!(e.chunks, 0, "more than one chunk");
-    let s = &e.s;
-    let streams: [(&[u8], &[u32], &[u32]); 4] = [
-        (&s.tok[..e.n_tok], &u.st.tok, &first.tok),
-        (&s.ll[..e.n_ll], &u.st.ll, &first.ll),
-        (&s.offc[..e.n_offc], &u.st.off, &first.off),
-        (&s.esc[..e.n_esc], &u.st.esc, &first.esc),
-    ];
-    for (k, (vals, cur, prev)) in streams.into_iter().enumerate() {
-        let mut h = [0; 256];
-        for &v in vals {
-            h[v as usize] += 1;
-        }
-        for v in 0..cur.len() {
-            assert_eq!(
-                cur[v] - prev[v],
-                h[v],
-                "stream {k} value {v}: counted, emitted"
-            );
-        }
-    }
+    e.emit_ultra(src, seqs);
+    e.end_chunk();
+    let (size, chunks) = (e.finish(), e.chunks);
+    let got = decode_simd_block_strict(&block[..size + 1]);
     assert!(
-        e.n_esc > 0 && e.n_offc > 0,
-        "no escapes ({}) or offsets ({}) to compare",
-        e.n_esc,
-        e.n_offc
+        chunks == 2 && got.as_deref() == Ok(src),
+        "block in {chunks} chunks: {:?}",
+        got.err()
     );
 }
 
@@ -1603,7 +1689,7 @@ fn ultra_match_to_end() {
         src[n - run..].fill(0);
         for short in [false, true] {
             let mut u = Parser::new();
-            parse_simd(&mut u, &src, 0, 1, (None, false), None, short);
+            parse_simd(&mut u, &src, 0, 1, (None, false), None, short, &NO_OPTS);
             let covered: usize = u.seqs.iter().map(|q| (q.ll + q.ml) as usize).sum();
             assert!(
                 covered <= n,
@@ -1620,7 +1706,7 @@ fn ultra_match_to_end() {
 fn ultra_short_repeats() {
     let src = Rng(1).random(4096);
     let mut u = Parser::new();
-    parse_simd(&mut u, &src, 0, 1, (None, false), None, true);
+    parse_simd(&mut u, &src, 0, 1, (None, false), None, true, &NO_OPTS);
     const REP: usize = 100;
     u.opt[0] = Opt {
         rep: REP as u32,
@@ -1635,7 +1721,7 @@ fn ultra_short_repeats() {
     }
     u.ms = vec![Match { off: REP, len: 3 }];
     let r0 = u.rep_for(REP, 0);
-    u.relax::<false>(0, 3, r0);
+    u.relax_simd(0, 3, r0);
     assert_eq!(
         u.opt[3].mlen, 0,
         "priced a repeat of {} bytes without literals",
@@ -1655,7 +1741,7 @@ fn ultra_short_matches() {
         v += rng.intn(33) as i32 - 16;
         s.copy_from_slice(&(v as u16).to_le_bytes());
     }
-    let (_, short) = sample_short(Scratch::new(), &src);
+    let (_, short) = sample_short(Scratch::new(), &src, &EncodeOptions::new());
     assert!(short, "the samples did not take short matches");
     let enc = encode_level(&src, LEVEL_ULTRA);
     assert!(decode_block(&enc) == Ok(src), "roundtrip mismatch");
@@ -1744,6 +1830,8 @@ fn put_takes_dict_tables() {
         fast_code: 0,
         lit_save: 0,
         table_bits: TABLE_BITS,
+        ent: ENTROPY_LIMIT[0],
+        shape: false,
         tabs: d.tables(),
         tok4: false,
     };

@@ -33,7 +33,7 @@ use super::{Dict, MAX_DICT_CONTENT_SIZE, MINLZ_DICT_BLOCK_TYPE, MINLZ_PHRASE_BLO
 use crate::Error;
 use crate::block::format::{MIN_NON_LITERAL_BLOCK_SIZE, put_uvarint_at};
 use crate::block::simd::{self, MIN_SAVING};
-use crate::block::{self, ENCODE_SLACK, Level, MAX_BLOCK_SIZE, Sink, UltraSnap};
+use crate::block::{self, ENCODE_SLACK, EncodeOptions, Level, MAX_BLOCK_SIZE, Sink, UltraSnap};
 
 /// Reports whether a block of n bytes fits in [`MAX_BLOCK_SIZE`] after content bytes of content.
 fn block_fits(content: usize, n: usize) -> bool {
@@ -892,14 +892,15 @@ fn encode_minlz_block<S: Sink>(d: &Dict, dst: &mut [u8], buf: &[u8], level: Leve
 /// Encodes src as a block with the dictionary d at a SIMD level, appending to dst: of type 4 if it
 /// copies entries of the phrase book of d, which every SIMD level looks for, else of type 2, also
 /// without content, as the block may select dictionary tables, or stored as type 0 when that isn't
-/// smaller. Go's `(d *Dict) encodeSIMD`.
+/// smaller. opts are the options of the block, which must be in range. Go's `(d *Dict) encodeSIMD`.
 pub(crate) fn encode_simd(
     d: &Dict,
     dst: &mut Vec<u8>,
     src: &[u8],
     level: Level,
+    opts: &EncodeOptions,
 ) -> Result<(), Error> {
-    encode_simd_sink::<()>(d, dst, src, level)
+    encode_simd_sink::<()>(d, dst, src, level, opts)
 }
 
 /// [`encode_simd`], which gives S what the encoder does (see [`Sink`]). Go's `encodeSIMDSink`.
@@ -908,6 +909,7 @@ pub(crate) fn encode_simd_sink<S: Sink>(
     dst: &mut Vec<u8>,
     src: &[u8],
     level: Level,
+    opts: &EncodeOptions,
 ) -> Result<(), Error> {
     let (n, s0) = (src.len(), d.content_size());
     if !block_fits(s0, n) {
@@ -930,7 +932,8 @@ pub(crate) fn encode_simd_sink<S: Sink>(
     let start = dst.len();
     block::reserve_room(dst, max);
     dst.resize(start + max, 0);
-    let m = simd::encode_block_simd_dict::<S>(&mut dst[start + 1..], buf, level.into(), Some(d));
+    let m =
+        simd::encode_block_simd_dict::<S>(&mut dst[start + 1..], buf, level.into(), Some(d), opts);
     if m == 0 {
         dst.truncate(start);
         block::encode_uncompressed(dst, src);
@@ -944,13 +947,15 @@ pub(crate) fn encode_simd_sink<S: Sink>(
 /// Encodes the block after the content of d in buf at a SIMD level as the body of a stream chunk
 /// at `dst[start..]`, a block of type 2 or 4, as stream writers keep the content in front of their
 /// blocks. It returns the size, or 0 if the block doesn't compress. `dst` grows as needed and
-/// keeps its length. The SIMD part of Go's `(w *Writer) encodeBlock` with a dictionary.
+/// keeps its length. opts are the options of the block, which must be in range. The SIMD part of
+/// Go's `(w *Writer) encodeBlock` with a dictionary.
 pub(crate) fn encode_simd_chunk(
     d: &Dict,
     dst: &mut Vec<u8>,
     start: usize,
     buf: &[u8],
     level: Level,
+    opts: &EncodeOptions,
 ) -> Result<usize, Error> {
     let n = buf.len() - d.content_size();
     // No SIMD block is this small.
@@ -961,7 +966,8 @@ pub(crate) fn encode_simd_chunk(
     if dst.len() < end {
         dst.resize(end, 0);
     }
-    let m = simd::encode_block_simd_dict::<()>(&mut dst[start..end], buf, level.into(), Some(d));
+    let m =
+        simd::encode_block_simd_dict::<()>(&mut dst[start..end], buf, level.into(), Some(d), opts);
     Ok(if m < n { m } else { 0 })
 }
 

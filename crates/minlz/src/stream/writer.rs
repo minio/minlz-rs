@@ -21,7 +21,7 @@
 
 use std::io::{self, Write};
 
-use crate::block::{self, ChunkBlock};
+use crate::block::{self, ChunkBlock, EncodeOptions};
 use crate::dict::Dict;
 use crate::index::{Index, StreamInfo};
 use crate::xxh3;
@@ -57,6 +57,7 @@ pub struct WriterBuilder {
     generate_index: bool,
     append_index: bool,
     dict: Option<StreamDict>,
+    opts: EncodeOptions,
 }
 
 /// The dictionary that a writer encodes blocks with, and whether its streams name it by its ID
@@ -78,6 +79,7 @@ impl Default for WriterBuilder {
             generate_index: true,
             append_index: false,
             dict: None,
+            opts: EncodeOptions::new(),
         }
     }
 }
@@ -133,6 +135,15 @@ impl WriterBuilder {
         self
     }
 
+    /// Encode the blocks of the SIMD levels with the options `opts`, which trade a larger output
+    /// for faster decompression. They replace the options of an earlier call, unlike Go's
+    /// `WriterEncodeOptions`, which adds to them. A step out of range fails
+    /// [`build`](Self::build).
+    pub fn encode_options(mut self, opts: EncodeOptions) -> Self {
+        self.opts = opts;
+        self
+    }
+
     /// Disable compression entirely; all blocks are emitted as 0x01
     /// uncompressed-data chunks.  Mirrors Go's `WriterUncompressed`.
     pub fn uncompressed(mut self) -> Self {
@@ -179,10 +190,15 @@ impl WriterBuilder {
     ///
     /// # Errors
     /// [`io::ErrorKind::InvalidInput`] carrying an [`Error::Config`] if `block_size` is outside
-    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or not larger than the content of the dictionary, or
-    /// `padding` exceeds `MAX_BLOCK_SIZE`.
+    /// `[MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]` or not larger than the content of the dictionary,
+    /// `padding` exceeds `MAX_BLOCK_SIZE`, or a step of the encode options is out of range.
     pub fn build<W: Write>(self, w: W) -> io::Result<Writer<W>> {
-        check_config(self.block_size, self.padding, self.dict.as_ref())?;
+        check_config(
+            self.block_size,
+            self.padding,
+            self.dict.as_ref(),
+            &self.opts,
+        )?;
         Ok(Writer::with_builder(w, self))
     }
 }
@@ -208,6 +224,7 @@ pub struct Writer<W> {
     /// The size of the content in front of `ibuf`, 0 without a dictionary.
     cl: usize,
     level: block::Level,
+    opts: EncodeOptions,
     uncompressed: bool,
     padding: u32,
     flush_on_write: bool,
@@ -253,6 +270,7 @@ impl<W: Write> Writer<W> {
             dict: b.dict,
             cl,
             level: b.level,
+            opts: b.opts,
             uncompressed: b.uncompressed,
             padding: b.padding,
             flush_on_write: b.flush_on_write,
@@ -457,7 +475,7 @@ impl<W: Write> Writer<W> {
             0
         } else {
             let d = self.dict.as_ref().map(|sd| &sd.dict);
-            encode_block(&mut self.obuf, src, self.level, d)?
+            encode_block(&mut self.obuf, src, self.level, d, &self.opts)?
         };
         if n > 0 {
             // Borrow obuf separately so write_all_tracked can use self.w.
@@ -560,12 +578,14 @@ pub(super) fn simd_stream(level: block::Level, uncompressed: bool) -> bool {
     !uncompressed && level.is_simd()
 }
 
-/// Checks the options that both writers take (`block_size`, `padding`, `dict`).
+/// Checks the options that both writers take (`block_size`, `padding`, `dict`, `opts`).
 pub(super) fn check_config(
     block_size: usize,
     padding: u32,
     dict: Option<&StreamDict>,
+    opts: &EncodeOptions,
 ) -> io::Result<()> {
+    opts.check().map_err(Error::Config)?;
     if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
         return Err(Error::Config("block_size must be in [MIN_BLOCK_SIZE, MAX_BLOCK_SIZE]").into());
     }
@@ -703,19 +723,20 @@ pub(super) fn stream_start(max_block: usize, simd: bool, dict: Option<&StreamDic
 /// Writes the block `src[cl..]` as a compressed chunk to the start of `dst` and returns the chunk
 /// size, or 0 if it doesn't compress (Go `Writer.encodeBlock`). With `dict`, `src` starts with its
 /// content, of `cl` bytes, else `cl` is 0. `dst` keeps its length, which only grows, so
-/// [`block::encode_chunk_body`] reuses its bytes.
+/// [`block::encode_chunk_body`] reuses its bytes. SIMD blocks take the options `opts`.
 pub(super) fn encode_block(
     dst: &mut Vec<u8>,
     src: &[u8],
     level: block::Level,
     dict: Option<&Dict>,
+    opts: &EncodeOptions,
 ) -> io::Result<usize> {
     let simd = simd_stream(level, false);
     let check = if simd { SIMD_HASH_SIZE } else { CHECKSUM_SIZE };
     let at = CHUNK_HEADER_SIZE + check;
     let (n, chunk) = match dict {
         None => {
-            let n = block::encode_chunk_body(dst, at, src, level).map_err(Error::Block)?;
+            let n = block::encode_chunk_body(dst, at, src, level, opts).map_err(Error::Block)?;
             (
                 n,
                 if simd {
@@ -725,7 +746,9 @@ pub(super) fn encode_block(
                 },
             )
         }
-        Some(d) => block::encode_chunk_body_dict(dst, at, src, d, level).map_err(Error::Block)?,
+        Some(d) => {
+            block::encode_chunk_body_dict(dst, at, src, d, level, opts).map_err(Error::Block)?
+        }
     };
     if n == 0 {
         return Ok(0);
@@ -776,4 +799,4 @@ fn clone_io_err(e: &io::Error) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

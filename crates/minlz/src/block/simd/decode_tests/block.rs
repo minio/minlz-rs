@@ -2293,6 +2293,149 @@ fn simd_lit_fill() {
     assert_eq!(r.pos, r.end, "literal data left");
 }
 
+/// Returns a block without operations of lits in literal blocks of sizes, cycled, the i-th in
+/// mode(i).
+pub(super) fn lits_only_block(
+    b: &mut TestBuilder,
+    lits: &[u8],
+    sizes: &[usize],
+    mode: impl Fn(usize) -> usize,
+) -> TestEnc {
+    let mut e = TestEnc {
+        typ: BLOCK_TYPE,
+        size: lits.len(),
+        no_lz: true,
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < lits.len() {
+        let k = e.lits.len();
+        let v = &lits[i..(i + sizes[k % sizes.len()]).min(lits.len())];
+        e.lits.push(b.stream(LITS, mode(k), v));
+        i += v.len();
+    }
+    e
+}
+
+/// Blocks without operations decode their literal blocks straight to the output (Go `direct`):
+/// in every mode, at the limits of their size and number, and changed to fail. They decode on
+/// every tier as the reference does, from a block and to an output against guard pages.
+#[test]
+fn simd_lits_only() {
+    let mut rng = Rng(15);
+    let mut b = TestBuilder::default();
+    // Miri: fewer and shorter literal blocks.
+    let n = if cfg!(miri) { 3000 } else { 150_000 };
+    let lits: Vec<u8> = (0..n).map(|_| b"aaaabbcd"[rng.intn(8)]).collect();
+    // Enough coded literals that the block saves 64 bytes.
+    let modes = [
+        STORED, CODE_LENS, CURRENT, STORED, CURRENT, CLASS_LENS, CURRENT, DELTA_LENS, CURRENT,
+    ];
+    let sizes: Vec<usize> = (0..60).map(|_| 1 + rng.intn(n / 10)).collect();
+    let e = lits_only_block(&mut b, &lits, &sizes, |i| modes[i % modes.len()]);
+    let change = |f: &dyn Fn(&mut TestEnc)| {
+        let mut e = e.clone();
+        f(&mut e);
+        e
+    };
+    let mut cases: Vec<(&str, TestEnc, Option<Vec<u8>>)> = vec![
+        ("modes", e.clone(), Some(lits.clone())),
+        ("literals above size", change(&|e| e.size -= 1), None),
+        ("literals below size", change(&|e| e.size += 1), None),
+        ("no literal blocks", change(&|e| e.lits.clear()), None),
+        (
+            "literal block empty",
+            change(&|e| e.lits.insert(1, TestStream::default())),
+            None,
+        ),
+        (
+            "literal data left",
+            change(&|e| e.lit_extra = vec![0]),
+            None,
+        ),
+        (
+            "coded block cut",
+            change(&|e| _ = e.lits[1].data.pop()),
+            None,
+        ),
+        (
+            "current without a table",
+            change(&|e| e.lits[0].mode = CURRENT),
+            None,
+        ),
+    ];
+    if !cfg!(miri) {
+        // A stored literal block of k zeros at the end.
+        let zeros = |k: usize| {
+            change(&|e| {
+                e.size += k;
+                e.lits.push(TestStream {
+                    data: vec![0; k],
+                    ..Default::default()
+                });
+            })
+        };
+        let mut want = lits.clone();
+        want.resize(n + pivco::MAX_BLOCK_SIZE, 0);
+        cases.push((
+            "literal block of 65535",
+            zeros(pivco::MAX_BLOCK_SIZE),
+            Some(want),
+        ));
+        cases.push(("literal block of 65536", zeros(65536), None));
+        let big = lits_only_block(&mut b, &lits, &[pivco::MAX_BLOCK_SIZE], |i| {
+            [STORED, CODE_LENS][i % 2]
+        });
+        cases.push(("literal blocks of 65535", big, Some(lits.clone())));
+        // Literal blocks of 8 values of 1 bit each still save 64 bytes.
+        for (name, k) in [
+            ("1024 literal blocks", MAX_LIT_BLOCKS),
+            ("1025 literal blocks", MAX_LIT_BLOCKS + 1),
+        ] {
+            let ab = b"ab".repeat(4 * k);
+            let mode = |i| if i == 0 { CODE_LENS } else { CURRENT };
+            let e = lits_only_block(&mut b, &ab, &[8], mode);
+            cases.push((name, e, (k == MAX_LIT_BLOCKS).then_some(ab)));
+        }
+    }
+    for (name, e, want) in &cases {
+        let block = e.bytes();
+        let rf = decode_simd_block(&block);
+        assert!(
+            rf.as_ref().ok() == want.as_ref(),
+            "{name}: reference {:?}",
+            rf.err()
+        );
+        let mut g = Buffer::new(block.len()).unwrap();
+        let blk = g.slice(block.len(), true);
+        blk.copy_from_slice(&block);
+        let blk = &*blk;
+        let (size, body) = simd_header(&blk[1..]).unwrap();
+        let mut dg = Buffer::new(size).unwrap();
+        let dst = dg.slice(size, true);
+        simd_tiers(|tier, pv| {
+            let what = format!("{name} ({tier:?}, pivco {pv:?})");
+            let got = decode_simd(dst, body);
+            assert_eq!(got.is_ok(), want.is_some(), "{what}: {got:?}");
+            let got = test_lit_decode(tier, blk);
+            assert!(
+                got.as_ref().ok() == want.as_ref(),
+                "{what}: {:?}",
+                got.err()
+            );
+            if let Some(w) = want {
+                assert!(dst == &w[..], "{what}: output");
+                test_decode(blk, w);
+            } else {
+                assert!(
+                    crate::decode(&mut Vec::new(), blk).is_err(),
+                    "{what}: block API"
+                );
+            }
+        });
+    }
+}
+
 /// Reserved block types, and SIMD headers out of range, through the block API (Go
 /// `isMinLZ`).
 #[test]

@@ -27,20 +27,23 @@
 //!   - bit 6:    block size — 4 KiB (small) or 2 MiB (default)
 //!   - bit 7:    1 KiB padding and an appended index
 //!
-//! The second byte picks the compression level from [`LEVELS`], the classic
-//! and the SIMD levels.  The slow ultra levels only take payloads of up to
-//! [`ULTRA_MAX`].
+//! Bits 0-6 of the second byte pick the compression level from [`LEVELS`],
+//! the classic and the SIMD levels; with bit 7 set the writers also take the
+//! encode options the payload picks.  The slow ultra levels only take payloads
+//! of up to [`ULTRA_MAX`].
 //!
 //! Cap is 9 MiB so the payload crosses ≥ 1 block boundary at
 //! `MAX_BLOCK_SIZE` (8 MiB), exercising the multi-block path.
 
 #![no_main]
 
+mod common;
+
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 
 use libfuzzer_sys::fuzz_target;
-use minlz::Level;
+use minlz::{EncodeOptions, Level, xxh3};
 use minlz::stream::{ConcurrentDecode, MtWriterBuilder, Reader, WriterBuilder};
 
 // The levels added later are last, so seeds whose level byte is below 11 keep their level.
@@ -104,8 +107,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let mode = data[0];
-    let level = LEVELS[data[1] as usize % LEVELS.len()];
+    let level = LEVELS[(data[1] & 0x7f) as usize % LEVELS.len()];
     let payload = &data[2..];
+    let opts = match data[1] & 0x80 {
+        0 => EncodeOptions::new(),
+        _ => common::encode_opts(xxh3::hash(payload) as u32),
+    };
     if matches!(level, Level::Ultra | Level::UltraSimd) && payload.len() > ULTRA_MAX {
         return;
     }
@@ -133,6 +140,7 @@ fuzz_target!(|data: &[u8]| {
     {
         let mut b = WriterBuilder::new()
             .level(level)
+            .encode_options(opts)
             .block_size(block_size)
             .padding(padding);
         if index {
@@ -161,6 +169,7 @@ fuzz_target!(|data: &[u8]| {
     {
         let mut b = MtWriterBuilder::new()
             .level(level)
+            .encode_options(opts)
             .block_size(block_size)
             .padding(padding)
             .concurrency(enc_conc);

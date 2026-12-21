@@ -5,9 +5,9 @@ description = "Fast MinLZ block and stream compression, with SIMD blocks and dic
 readme = "../../README.md"
 keywords = ["minlz", "compression", "lz77", "simd", "decompression"]
 categories = ["compression"]
-# The SIMD and dictionary fixtures, the integration tests that read them, and the reference decoder's
-# Go vectors stay in the repository. Some unit tests read the fixtures and `testdata/` too, so the
-# unit tests run only in the repository.
+# The SIMD and dictionary fixtures, the integration tests that read them, the reference decoder's
+# Go vectors and pivco's shaping goldens stay in the repository. Some unit tests read the fixtures
+# and `testdata/` too, so the unit tests run only in the repository.
 exclude = [
     "tests/fixtures",
     "tests/simd_fixtures.rs",
@@ -17,6 +17,7 @@ exclude = [
     "tests/dict_index.rs",
     "tests/dict_phrase_allocs.rs",
     "src/reference/testdata/dict_vectors.zip",
+    "src/pivco/testdata/joint.txt.gz",
 ]
 edition.workspace = true
 rust-version.workspace = true

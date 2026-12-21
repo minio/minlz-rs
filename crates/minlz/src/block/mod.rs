@@ -208,11 +208,242 @@ impl From<Level> for i32 {
     }
 }
 
-/// Options of how blocks are encoded, beyond their [`Level`]. None exist yet: the functions that
-/// take them take `None`. Equivalent to Go's `EncodeOption`.
-#[derive(Debug, Clone)]
+/// Options of how SIMD blocks are encoded, beyond their [`Level`], which trade a larger output for
+/// faster decompression. Equivalent to Go's `EncodeOption`s.
+///
+/// The options are hints: levels they don't apply to ignore them, and the classic levels ignore
+/// all. The output stays a regular SIMD block that every decoder of the format reads.
+/// [`encode_opt`] takes them for a block, [`Dict::encode`] for a block with a dictionary, and
+/// [`WriterBuilder::encode_options`](crate::stream::WriterBuilder::encode_options) for a stream.
+///
+/// [`EncodeOptions::new`], the default, is the encoding without options. A step above the range
+/// of its option fails the encode that takes it with [`Error::InvalidInput`].
+///
+/// How much each option gains depends on the data and the CPU, and options don't add up: two
+/// together can gain less than each alone. The README of the Go implementation has measurements
+/// (`Tuning Decompression Speed`).
+///
+/// ```
+/// use minlz::{EncodeOptions, Level, decode, encode_opt};
+///
+/// let src = b"Options trade size for decode speed. ".repeat(4000);
+/// let opts = EncodeOptions::new().shape_tables(true).split_long(1);
+/// let (mut block, mut out) = (Vec::new(), Vec::new());
+/// encode_opt(&mut block, &src, Level::BalancedSimd, &opts)?;
+/// decode(&mut out, &block)?;
+/// assert_eq!(out, src);
+/// # Ok::<(), minlz::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub struct EncodeOptions {}
+pub struct EncodeOptions {
+    no_overlap: u8,
+    split_long: u8,
+    max_len: u8,
+    entropy: u8,
+    op_cost: u8,
+    back_ref: u8,
+    min_match: u8,
+    near_align: bool,
+    shape: bool,
+    no_delta: bool,
+    big_chunks: bool,
+    small_chunks: bool,
+    lit_only: bool,
+}
+
+impl EncodeOptions {
+    /// The encoding without options.
+    pub const fn new() -> Self {
+        EncodeOptions {
+            no_overlap: 0,
+            split_long: 0,
+            max_len: 0,
+            entropy: 0,
+            op_cost: 0,
+            back_ref: 0,
+            min_match: 0,
+            near_align: false,
+            shape: false,
+            no_delta: false,
+            big_chunks: false,
+            small_chunks: false,
+            lit_only: false,
+        }
+    }
+
+    /// Splits the matches that overlap their own output at offsets below 16 (step 1), 32 (2) or
+    /// 64 (3) into operations that don't, so decoders that copy 16, 32 or 64 bytes at a time, as
+    /// NEON, AVX2 and AVX-512 do, copy each whole. That decodes faster on some platforms, for
+    /// larger blocks of short repeats. With 0, [`Level::SuperFastSimd`] splits them below 32
+    /// where that costs few operations, except with delta literals. Go's `EncoderNoOverlap`.
+    pub const fn no_overlap(self, step: u8) -> Self {
+        Self {
+            no_overlap: step,
+            ..self
+        }
+    }
+
+    /// Codes literal runs and matches of 33 bytes or more as operations of 32 bytes, which
+    /// decoders that leave their main loop for longer ones run faster, for a larger size: step 1
+    /// those of 33 to 63 bytes, 2 every length over 32. See [`max_length`](Self::max_length) for
+    /// longer ones. Go's `EncoderSplitLong`.
+    pub const fn split_long(self, step: u8) -> Self {
+        Self {
+            split_long: step,
+            ..self
+        }
+    }
+
+    /// Limits the literal runs and matches of an operation, which can be 288 bytes, to 128 (step
+    /// 1), 96 (2) or 64 bytes (3), in parts of that length. Decoders copy the bytes over 32 or 64
+    /// of an operation in a loop, which then takes one or a few passes. Blocks get larger. With
+    /// [`split_long(1)`](Self::split_long), operations are then of up to 32 bytes or of this
+    /// length. Go's `EncoderMaxLength`.
+    pub const fn max_length(self, step: u8) -> Self {
+        Self {
+            max_len: step,
+            ..self
+        }
+    }
+
+    /// Leaves data uncompressed where compression saves few bytes, or few bits per byte, and
+    /// keeps Huffman tables unless new ones save more. Both decode faster, for a larger size.
+    /// Steps 0 (as the level does) to 6 (no compression beyond matches); step 1 only leaves data
+    /// that compresses by less than 1/16 uncompressed. Go's `EncoderEntropyLimit`.
+    pub const fn entropy_limit(self, step: u8) -> Self {
+        Self {
+            entropy: step,
+            ..self
+        }
+    }
+
+    /// Makes [`Level::SmallestSimd`] and [`Level::UltraSimd`] take fewer, longer matches, which
+    /// decode faster, for a larger size. Steps 0 (as the level does) to 4 (the fewest). Go's
+    /// `EncoderOpCost`.
+    pub const fn op_cost(self, step: u8) -> Self {
+        Self {
+            op_cost: step,
+            ..self
+        }
+    }
+
+    /// Limits how far back matches copy from, so they read memory closer to what they write:
+    /// 1 MiB (step 1), 256 KiB (2) or 64 KiB (3). Blocks get larger. Go's `EncoderLimitBackRef`.
+    pub const fn limit_back_ref(self, step: u8) -> Self {
+        Self {
+            back_ref: step,
+            ..self
+        }
+    }
+
+    /// Leaves shorter matches as literals, so blocks take fewer, longer matches, which decode
+    /// faster, for a larger size: matches of 5 bytes, and 6 from 1 KiB back (step 1), or of 6
+    /// (2), 8 (3), 10 (4) or 12 bytes (5). From step 2, matches at the repeat offset may be 2 bytes
+    /// shorter, as they code no offset. [`Level::SuperFastSimd`] and [`Level::FastestSimd`]
+    /// ignore step 1, as they take few matches that short. Go's `EncoderMinMatch`.
+    pub const fn min_match(self, step: u8) -> Self {
+        Self {
+            min_match: step,
+            ..self
+        }
+    }
+
+    /// Sets whether [`Level::BalancedSimd`], [`Level::SmallestSimd`] and [`Level::UltraSimd`]
+    /// copy some short matches from farther back, where the decoder doesn't wait for the bytes it
+    /// has just written. That decodes faster on some platforms, such as Neoverse V2 and V3 and
+    /// Zen 3, for a slightly larger size. Balanced then encodes slower. Off by default. Go's
+    /// `EncoderNearAlign`.
+    pub const fn near_align(self, on: bool) -> Self {
+        Self {
+            near_align: on,
+            ..self
+        }
+    }
+
+    /// Sets whether SIMD blocks shape their Huffman tables to decode faster, for slightly larger
+    /// blocks and slower encoding. Off by default. Go's `EncoderShapeTables`.
+    pub const fn shape_tables(self, on: bool) -> Self {
+        Self { shape: on, ..self }
+    }
+
+    /// Sets whether [`Level::SmallestSimd`] and [`Level::UltraSimd`] may store the literals of a
+    /// chunk as deltas where that makes it smaller, as they do by default. Delta literals decode
+    /// slower. The `*SimdDelta` levels ask for them at the other levels. Go's `EncoderDelta`.
+    pub const fn delta(self, on: bool) -> Self {
+        Self {
+            no_delta: !on,
+            ..self
+        }
+    }
+
+    /// Sets whether SIMD blocks have chunks of up to 65535 operations instead of 32768. Fewer
+    /// chunks decode faster where a decoder's cache holds the larger streams of a chunk. Off by
+    /// default. Of `big_chunks(true)` and [`small_chunks(true)`](Self::small_chunks), the last
+    /// one applies. Go's `EncoderBigChunks`.
+    pub const fn big_chunks(self, on: bool) -> Self {
+        Self {
+            big_chunks: on,
+            small_chunks: self.small_chunks && !on,
+            ..self
+        }
+    }
+
+    /// Sets whether SIMD blocks have chunks of up to 16384 operations instead of 32768. Smaller
+    /// chunks can decode faster where a decoder's cache holds only their smaller streams. Off by
+    /// default. Of [`big_chunks(true)`](Self::big_chunks) and `small_chunks(true)`, the last one
+    /// applies. Go's `EncoderSmallChunks`.
+    pub const fn small_chunks(self, on: bool) -> Self {
+        Self {
+            small_chunks: on,
+            big_chunks: self.big_chunks && !on,
+            ..self
+        }
+    }
+
+    /// Sets whether SIMD blocks code every byte as a literal, with no matches: only Huffman codes
+    /// compress them. Compressing is then very fast and decompressing needs no matches, for a
+    /// larger size on most data. The options for matches have no effect with it. Off by default.
+    /// Go's `EncoderLiteralsOnly`.
+    pub const fn literals_only(self, on: bool) -> Self {
+        Self {
+            lit_only: on,
+            ..self
+        }
+    }
+
+    /// Checks that the steps are in range, and returns why one isn't.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        use simd::opts::{
+            BACK_REFS, ENTROPY_LIMIT, MAX_OPS, MIN_MATCH, OP_COSTS, SPLIT, SPLIT_BELOW,
+        };
+        let steps = [
+            (
+                self.no_overlap,
+                SPLIT_BELOW.len(),
+                "no_overlap step above 3",
+            ),
+            (self.split_long, SPLIT.len(), "split_long step above 2"),
+            (self.max_len, MAX_OPS.len(), "max_length step above 3"),
+            (
+                self.entropy,
+                ENTROPY_LIMIT.len(),
+                "entropy_limit step above 6",
+            ),
+            (self.op_cost, OP_COSTS.len(), "op_cost step above 4"),
+            (
+                self.back_ref,
+                BACK_REFS.len(),
+                "limit_back_ref step above 3",
+            ),
+            (self.min_match, MIN_MATCH.len(), "min_match step above 5"),
+        ];
+        match steps.iter().find(|s| s.0 as usize >= s.1) {
+            Some(s) => Err(s.2),
+            None => Ok(()),
+        }
+    }
+}
 
 /// Encode `src` as a MinLZ block, *replacing* the contents of `dst`.
 ///
@@ -227,6 +458,37 @@ pub fn encode(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> 
 ///
 /// Equivalent to Go's `AppendEncoded(dst, src, level)`.
 pub fn append_encoded(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(), Error> {
+    append_encoded_opt(dst, src, level, &EncodeOptions::new())
+}
+
+/// [`encode`] with the options `opts`, *replacing* the contents of `dst`.
+///
+/// Equivalent to Go's `EncodeOpt(dst, src, level, opts...)`.
+///
+/// # Errors
+/// [`Error::InvalidInput`] if a step of `opts` is out of range, also at the levels the options
+/// don't apply to, and [`Error::TooLarge`] as [`encode`] gives it.
+pub fn encode_opt(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+    opts: &EncodeOptions,
+) -> Result<(), Error> {
+    dst.clear();
+    append_encoded_opt(dst, src, level, opts)
+}
+
+/// [`append_encoded`] with the options `opts`.
+///
+/// # Errors
+/// As [`encode_opt`].
+pub fn append_encoded_opt(
+    dst: &mut Vec<u8>,
+    src: &[u8],
+    level: Level,
+    opts: &EncodeOptions,
+) -> Result<(), Error> {
+    opts.check().map_err(Error::InvalidInput)?;
     let max = max_encoded_len(src.len()).ok_or(Error::TooLarge)?;
     reserve_room(dst, max);
     let start = dst.len();
@@ -241,7 +503,7 @@ pub fn append_encoded(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<(),
     // Reserve worst-case body length so the encoder can write via index.
     dst.resize(start + max + ENCODE_SLACK, 0);
 
-    let n = encode_body(&mut dst[start + 1..], src, level);
+    let n = encode_body(&mut dst[start + 1..], src, level, opts);
     if n > 0 {
         dst.truncate(start + 1 + n);
         Ok(())
@@ -319,7 +581,7 @@ pub fn try_encode(dst: &mut Vec<u8>, src: &[u8], level: Level) -> Result<bool, E
     dst.push(0);
     dst.resize(start + max + ENCODE_SLACK, 0);
 
-    let n = encode_body(&mut dst[start + 1..], src, level);
+    let n = encode_body(&mut dst[start + 1..], src, level, &EncodeOptions::new());
     // Go's TryEncode also rejects "compressed >= src.len()" (see encode.go).
     if n > 0 && 1 + n < src.len() {
         dst.truncate(start + 1 + n);
@@ -628,19 +890,20 @@ pub(crate) fn encode_uncompressed(dst: &mut Vec<u8>, src: &[u8]) {
 /// and keeps its length: the bytes after the body are left from earlier
 /// blocks.  The encoders only write their output, so a stream reuses `dst`
 /// for every block without zeroing it again (Go's `Writer.encodeBlock` on its
-/// `obuf`).
+/// `obuf`). SIMD blocks take the options `opts`, which must be in range.
 pub(crate) fn encode_chunk_body(
     dst: &mut Vec<u8>,
     start: usize,
     src: &[u8],
     level: Level,
+    opts: &EncodeOptions,
 ) -> Result<usize, Error> {
     let max = max_encoded_len(src.len()).ok_or(Error::TooLarge)?;
     let end = start + max + ENCODE_SLACK;
     if dst.len() < end {
         dst.resize(end, 0);
     }
-    let n = encode_body(&mut dst[start..end], src, level);
+    let n = encode_body(&mut dst[start..end], src, level, opts);
     Ok(if n < src.len() { n } else { 0 })
 }
 
@@ -669,12 +932,14 @@ pub(crate) enum ChunkBlock {
 /// - `dst` grows to what the encoder needs past `start` and keeps its length: streams reuse it
 ///   without zeroing it again, as with [`encode_chunk_body`].
 /// - The writer computes the checksum or hash, of the block alone.
+/// - SIMD blocks take the options `opts`, which must be in range.
 pub(crate) fn encode_chunk_body_dict(
     dst: &mut Vec<u8>,
     start: usize,
     src: &[u8],
     dict: &Dict,
     level: Level,
+    opts: &EncodeOptions,
 ) -> Result<(usize, ChunkBlock), Error> {
     let cl = dict.content_size();
     debug_assert!(
@@ -682,19 +947,20 @@ pub(crate) fn encode_chunk_body_dict(
         "no content before the block"
     );
     if level.is_simd() {
-        let n = crate::dict::encode::encode_simd_chunk(dict, dst, start, src, level)?;
+        let n = crate::dict::encode::encode_simd_chunk(dict, dst, start, src, level, opts)?;
         return Ok((n, ChunkBlock::Simd));
     }
     if let Some(n) = crate::dict::encode::encode_minlz_chunk(dict, dst, start, src, level) {
         return Ok((n, ChunkBlock::MinLz));
     }
-    let n = encode_chunk_body(dst, start, &src[cl..], level)?;
+    let n = encode_chunk_body(dst, start, &src[cl..], level, opts)?;
     Ok((n, ChunkBlock::MinLz))
 }
 
-/// Writes `src` to `dst` as `varint(len) + body` at the classic levels, or as a SIMD block, and
-/// returns its size, or 0 if it doesn't compress into `dst` less its last [`ENCODE_SLACK`] bytes.
-fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
+/// Writes `src` to `dst` as `varint(len) + body` at the classic levels, or as a SIMD block with
+/// the options `opts`, and returns its size, or 0 if it doesn't compress into `dst` less its last
+/// [`ENCODE_SLACK`] bytes.
+fn encode_body(dst: &mut [u8], src: &[u8], level: Level, opts: &EncodeOptions) -> usize {
     let room = dst.len() - ENCODE_SLACK;
     let encode_block = match level {
         Level::SuperFast => encode_l0::encode_block,
@@ -710,7 +976,7 @@ fn encode_body(dst: &mut [u8], src: &[u8], level: Level) -> usize {
         | Level::SuperFastSimdDelta
         | Level::FastestSimdDelta
         | Level::BalancedSimdDelta => {
-            return simd::encode_block_simd(&mut dst[..room], src, level.into());
+            return simd::encode_block_simd(&mut dst[..room], src, level.into(), opts);
         }
     };
     let h = format::put_uvarint_at(dst, src.len() as u64);
@@ -867,5 +1133,7 @@ pub fn overlap_tail_block(offset: usize, length: usize, trailing: usize) -> (Vec
 
 #[cfg(test)]
 mod dict_tests;
+#[cfg(test)]
+mod opts_tests;
 #[cfg(test)]
 mod tests;

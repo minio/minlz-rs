@@ -114,14 +114,23 @@ impl GoEncoder {
 
     /// Returns `minlz.Encode` of `src` at Go's int `level`.
     fn encode(&self, src: &[u8], level: i32) -> Vec<u8> {
+        self.encode_opts(src, level, "")
+    }
+
+    /// Returns `minlz.EncodeOpt` of `src` at Go's int `level` with the options `opts`, keys of
+    /// Go's `mz -enc.opts` (see [`enc_opts`]).
+    fn encode_opts(&self, src: &[u8], level: i32, opts: &str) -> Vec<u8> {
         let (inp, outp) = (self.dir.join("in.bin"), self.dir.join("out.mzb"));
         std::fs::write(&inp, src).unwrap();
         let st = std::process::Command::new(&self.go)
-            .args(["enc", "-level", &level.to_string()])
+            .args(["enc", "-level", &level.to_string(), "-opts", opts])
             .args([&inp, &outp])
             .status()
             .expect("run MINLZ_SIMDGO");
-        assert!(st.success(), "simdgo enc -level {level}: {st}");
+        assert!(
+            st.success(),
+            "simdgo enc -level {level} -opts {opts:?}: {st}"
+        );
         std::fs::read(&outp).unwrap()
     }
 }
@@ -438,6 +447,7 @@ fn input(name: &str, text: &[u8]) -> Vec<u8> {
         "sparse" => r.sparse(size),
         "sawyer" => r.sawyer(text, size),
         "mixed" => r.mixed(text, size),
+        "dna" => r.dna(size),
         _ => r.period_runs(
             kind.strip_prefix("period")
                 .and_then(|p| p.parse().ok())
@@ -498,6 +508,23 @@ impl Rng {
             }
             for _ in 0..1 + self.intn(8) {
                 b.extend_from_slice(&p);
+            }
+        }
+        b.truncate(size);
+        b
+    }
+
+    /// Random bases, and after the first 1000 one time in 50 a copy of 20 to 399 earlier ones
+    /// instead.
+    fn dna(&mut self, size: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        while b.len() < size {
+            if b.len() > 1000 && self.intn(50) == 0 {
+                let n = 20 + self.intn(380);
+                let s = self.intn(b.len() - n);
+                b.extend_from_within(s..s + n);
+            } else {
+                b.push(b"ACGT"[self.intn(4)]);
             }
         }
         b.truncate(size);
@@ -614,6 +641,84 @@ fn rust_encodes_fixtures() {
     assert!(n > 50, "{n} fixtures");
 }
 
+/// The options that `opts`, keys of Go's `mz -enc.opts` comma separated, name: `key=step`, or
+/// a key alone for step 1 or on. The fixtures of `simd_opts.zip` name their option sets so.
+fn enc_opts(opts: &str) -> minlz::EncodeOptions {
+    let mut o = minlz::EncodeOptions::new();
+    for kv in opts.split(',') {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
+        let n: u8 = v.parse().unwrap();
+        o = match k {
+            "noov" => o.no_overlap(n),
+            "split" => o.split_long(n),
+            "maxlen" => o.max_length(n),
+            "ent" => o.entropy_limit(n),
+            "opcost" => o.op_cost(n),
+            "backref" => o.limit_back_ref(n),
+            "minmatch" => o.min_match(n),
+            "near" => o.near_align(n != 0),
+            "shape" => o.shape_tables(n != 0),
+            "nodelta" => o.delta(n == 0),
+            "bigchunks" => o.big_chunks(n != 0),
+            "smallchunks" => o.small_chunks(n != 0),
+            "lits" => o.literals_only(n != 0),
+            _ => panic!("option {k}"),
+        };
+    }
+    o
+}
+
+/// The Rust encoder writes the blocks of `simd_opts.zip`, Go's blocks with the option sets of
+/// its `TestEncodeOpt` at the SIMD levels, also with dictionaries, byte for byte.
+#[test]
+#[cfg_attr(miri, ignore = "MiB of encodes")]
+fn rust_encodes_opt_fixtures() {
+    let text = sawyer_text();
+    let zip = std::fs::read(manifest_dir().join("tests/fixtures/simd_opts.zip")).unwrap();
+    let files: std::collections::HashMap<String, Vec<u8>> =
+        unzip::unzip(&zip).into_iter().collect();
+    let manifest = std::str::from_utf8(&files["manifest.txt"]).unwrap();
+    let (mut dicts, mut inputs) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    let (mut got, mut n, mut bad) = (Vec::new(), 0, Vec::new());
+    for line in manifest.lines().filter(|l| !l.starts_with('#')) {
+        match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["dict", name, file] => {
+                dicts.insert(name, minlz::Dict::parse(&files[file]).unwrap());
+            }
+            ["block", name, level, opts, dict, size, file] => {
+                let src = inputs.entry(name).or_insert_with(|| input(name, &text));
+                let l = minlz::Level::try_from(level.parse::<i32>().unwrap()).unwrap();
+                let o = enc_opts(opts);
+                match dict {
+                    "-" => minlz::encode_opt(&mut got, src, l, &o),
+                    d => dicts[d].encode(&mut got, src, l, Some(&o)),
+                }
+                .unwrap();
+                let want = &files[file];
+                assert_eq!(want.len().to_string(), size, "{line}");
+                if got != *want {
+                    bad.push(format!(
+                        "{name} L{level} {opts} {dict}: {}",
+                        block_diff(&got, want)
+                    ));
+                }
+                n += 1;
+            }
+            _ => panic!("manifest line {line:?}"),
+        }
+    }
+    assert!(n > 750, "{n} blocks");
+    assert!(
+        bad.is_empty(),
+        "{} of {n} blocks differ:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
 /// Inputs for the Go cross check: the kinds of the fixtures and random mixtures of them, of sizes
 /// up to 2 MiB, and the benchmark files of `testdata/bench` (or `$MINLZ_TESTDATA/bench`).
 fn cross_inputs() -> Vec<(String, Vec<u8>)> {
@@ -653,6 +758,7 @@ fn cross_inputs() -> Vec<(String, Vec<u8>)> {
         "period32",
         "period33",
         "period100",
+        "dna",
     ] {
         for size in sizes {
             let name = format!("{kind}-{size}");
@@ -703,6 +809,53 @@ fn rust_encodes_as_go() {
     assert!(
         bad.is_empty(),
         "{} differences:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The Rust encoder writes the blocks of the Go helper with the option sets of `simd_opts.zip`
+/// at the SIMD levels, when `MINLZ_SIMDGO` is set, for the inputs of [`cross_inputs`] of each
+/// kind of 200000 bytes.
+#[test]
+fn rust_encodes_opts_as_go() {
+    let Some(go) = go_helper() else {
+        eprintln!("MINLZ_SIMDGO not set, skipping");
+        return;
+    };
+    let zip = std::fs::read(manifest_dir().join("tests/fixtures/simd_opts.zip")).unwrap();
+    let files: std::collections::HashMap<String, Vec<u8>> =
+        unzip::unzip(&zip).into_iter().collect();
+    let mut sets: Vec<&str> = std::str::from_utf8(&files["manifest.txt"])
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("block ")?.split_whitespace().nth(2))
+        .collect();
+    sets.sort_unstable();
+    sets.dedup();
+    let enc = GoEncoder::new(go, "rustopts");
+    let (mut got, mut bad, mut n) = (Vec::new(), Vec::new(), 0);
+    let inputs = cross_inputs();
+    let inputs = inputs.iter().filter(|(name, _)| name.ends_with("-200000"));
+    for (name, src) in inputs {
+        for opts in &sets {
+            for level in [4, 5, 6, 7, ULTRA, 260, 261, 262] {
+                let l = minlz::Level::try_from(level).unwrap();
+                minlz::encode_opt(&mut got, src, l, &enc_opts(opts)).unwrap();
+                let want = enc.encode_opts(src, level, opts);
+                if got != want {
+                    bad.push(format!(
+                        "{name} L{level} {opts}: {}",
+                        block_diff(&got, &want)
+                    ));
+                }
+                n += 1;
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {n} blocks differ:\n{}",
         bad.len(),
         bad.join("\n")
     );

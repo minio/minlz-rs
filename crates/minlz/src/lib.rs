@@ -122,8 +122,8 @@ pub mod xxh3;
 mod xxh3;
 
 pub use block::{
-    EncodeOptions, Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, decode, decoded_len,
-    encode, is_minlz, max_encoded_len, try_encode,
+    EncodeOptions, Level, MAX_BLOCK_SIZE, append_decoded, append_encoded, append_encoded_opt,
+    decode, decoded_len, encode, encode_opt, is_minlz, max_encoded_len, try_encode,
 };
 pub use dict::{Dict, MAX_DICT_CONTENT_SIZE};
 pub use error::Error;

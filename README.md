@@ -291,6 +291,58 @@ decompressed many times.  They are ports of Go's `LevelUltra` and
 `mz c --ultra` compresses with `Level::UltraSimd`, and
 `mz c --ultra --classic` with `Level::Ultra`.
 
+## Tuning decompression speed
+
+SIMD blocks can trade a larger output for faster decompression.
+`EncodeOptions` select the trade: `encode_opt` takes them for a block,
+`Dict::encode` for a block with a dictionary, and
+`WriterBuilder::encode_options` / `MtWriterBuilder::encode_options` for a
+stream.  The options are hints: levels they don't apply to ignore them.
+The output stays a regular SIMD block that every decoder reads.
+
+```rust
+use std::io::Write;
+use minlz::{encode_opt, EncodeOptions, Level};
+use minlz::stream::WriterBuilder;
+
+fn main() -> std::io::Result<()> {
+    let src = b"MinLZ compresses repeated text well. ".repeat(100);
+
+    let opts = EncodeOptions::new().shape_tables(true).split_long(1);
+    let mut block = Vec::new();
+    encode_opt(&mut block, &src, Level::BalancedSimd, &opts)?;
+
+    let mut w = WriterBuilder::new()
+        .level(Level::BalancedSimd)
+        .encode_options(EncodeOptions::new().entropy_limit(2).min_match(2))
+        .build(Vec::new())?;
+    w.write_all(&src)?;
+    w.finish()?;
+    Ok(())
+}
+```
+
+| Option | Steps | Effect |
+|---|--:|---|
+| `shape_tables(true)` | | Shapes the Huffman tables to decode faster. |
+| `split_long(n)` | 0-2 | Literal runs and matches of 33-63 bytes (1), or of any length over 32 (2), in parts of 32 bytes. |
+| `max_length(n)` | 0-3 | Literal runs and matches of at most 128 (1), 96 (2) or 64 bytes (3). |
+| `entropy_limit(n)` | 0-6 | Leaves data that compresses poorly uncompressed, and keeps Huffman tables longer. 6 compresses with matches only. |
+| `min_match(n)` | 0-5 | Matches of at least 5 bytes, and 6 from 1 KiB back (1), or of 6, 8, 10 or 12 bytes, 2 less where they repeat the last offset. |
+| `op_cost(n)` | 0-4 | Smallest and Ultra take fewer, longer matches. |
+| `no_overlap(n)` | 0-3 | Splits matches that overlap their own output at offsets below 16 (1), 32 (2) or 64 (3). |
+| `near_align(true)` | | Balanced, Smallest and Ultra avoid matches that some CPUs wait for. |
+| `limit_back_ref(n)` | 0-3 | Matches from at most 1 MiB (1), 256 KiB (2) or 64 KiB (3) back. |
+| `delta(false)` | | Smallest and Ultra don't store literals as differences, which decode slower. |
+| `big_chunks(true)` | | Chunks of up to 65535 operations instead of 32768. |
+| `small_chunks(true)` | | Chunks of up to 16384 operations instead of 32768. |
+| `literals_only(true)` | | Stores every byte as a literal: very fast to compress, but much larger. |
+
+A step out of range is an `InvalidInput` error, at any level.  Of
+`big_chunks` and `small_chunks`, the last one turned on applies.  These
+are ports of Go's encoder options; Go's README has their measurements.
+`mz c --enc.opts` takes them as Go's `mz` does.
+
 ## Dictionaries
 
 A small block compresses poorly on its own: there is little before it
@@ -901,7 +953,7 @@ mz c -2 input.json                     # compress to input.json.mz
 mz c --classic -2 input.json           # classic blocks, for v1.0 decoders
 mz d input.json.mz                     # decompress back to input.json
 mz cat input.json.mz                   # decompress to stdout
-mz bench -3 input.json                 # encode + decode N=5 times, print MB/s
+mz bench -3 input.json                 # time encode + decode, print MB/s
 mz d --offset=1G+nl input.json.mz      # seek to 1 GiB, advance to newline
 mz verify input.json.mz                # validate without writing output
 ```
@@ -913,8 +965,11 @@ As in Go's `cmd/mz`, compression writes SIMD blocks by default:
 blocks, which every MinLZ decoder can read: `Level::SuperFast` at
 `-xfast`, `Fastest` to `Smallest` at `-1` to `-3`, and `Ultra` at
 `--ultra`.
-`--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.  The
-default block size is 8 MiB, as in Go.  `mz --help` lists every flag.
+`--simd.delta` adds delta literals at `-xfast`, `-1` and `-2`.
+`--enc.opts` takes Go's options of SIMD blocks that trade size for
+decode speed, as comma-separated keys, such as
+`--enc.opts=split=1,shape`.  The default block size is 8 MiB, as in Go.
+`mz --help` lists every flag.
 
 Dictionaries work as in Go's mz, which also builds them (`mz dict build`;
 see [DICTIONARIES.md](https://github.com/minio/minlz/blob/main/DICTIONARIES.md)):
@@ -944,6 +999,7 @@ not:
   legacy magic.
 - Block search tables (`SPEC.md` §4.13), and with them `mz search`.
 - The `mz stats` and `mz d -block-debug` diagnostics.
+- `mz tune`, which times sets of `--enc.opts` on an input.
 - The `mz dict` commands, which build, inspect and convert
   dictionaries; `DictBuilder` builds them.
 

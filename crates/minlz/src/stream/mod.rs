@@ -81,6 +81,8 @@ pub use mt_reader::ConcurrentDecode;
 pub use mt_writer::{MtWriter, MtWriterBuilder};
 pub use reader::{Reader, ReaderBuilder, UserChunkCb};
 pub use seek::ReadSeeker;
+#[cfg(test)]
+pub(crate) use writer::tests::simd_test_data;
 pub use writer::{Writer, WriterBuilder, Written};
 
 #[cfg(test)]

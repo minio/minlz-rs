@@ -21,6 +21,10 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+use super::align::Aligner;
+use super::opts::{
+    BACK_REFS, ENTROPY_LIMIT, EntLimit, MAX_OPS, MIN_MATCH, MIN_REP_LESS, SPLIT, SPLIT_BELOW,
+};
 use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ENT_CODE, ENT_TOKS,
@@ -35,7 +39,7 @@ use crate::dict::encode::{
     SIMD_BETTER_64K, SIMD_BLOCK_64K, SIMD_FAST_64K, Setup, b_class_of, b_run, setup_for,
 };
 use crate::dict::{DictTables, PhraseChains, SIMD_DICT_BLOCK_TYPE, SIMD_PHRASE_BLOCK_TYPE};
-use crate::{Dict, Level, pivco};
+use crate::{Dict, EncodeOptions, Level, pivco};
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
 pub(crate) const LEVEL_SUPER_FAST: i32 = 4;
@@ -46,9 +50,16 @@ pub(crate) const LEVEL_ULTRA: i32 = 9;
 /// Go's `LevelSIMDDelta`, the flag of delta literals.
 pub(crate) const LEVEL_DELTA: i32 = 256;
 
-/// The chunk limit value of the header flags.
+/// The chunk limit value of the header flags, and CHUNK_OPS the operations of its chunks. With
+/// big_chunks, chunks have 2*CHUNK_OPS-1 operations, chunk limit BIG_CHUNK_LIMIT: the streams fill
+/// twice, see end_chunk. With small_chunks, chunks have SMALL_CHUNK_OPS, chunk limit
+/// SMALL_CHUNK_LIMIT: their tokens start at CHUNK_OPS-SMALL_CHUNK_OPS, so the parsers see the
+/// streams full where they end.
 const CHUNK_LIMIT: u8 = 5;
 pub(super) const CHUNK_OPS: usize = 1024 << CHUNK_LIMIT;
+const BIG_CHUNK_LIMIT: u8 = 6;
+const SMALL_CHUNK_LIMIT: u8 = 4;
+const SMALL_CHUNK_OPS: usize = 1024 << SMALL_CHUNK_LIMIT;
 /// A power of 2 that holds the raw offset bits of a chunk, at most 20 per operation.
 const RAW_SIZE: usize = 1 << 17;
 /// The longest literal run or match of an operation, with an escape.
@@ -145,6 +156,8 @@ pub(super) struct Coder {
     tmp: Box<[Table; 2]>,
     pub(super) hist: Box<[u64; 256]>,
     sample: Box<[u8; 4096]>,
+    /// Shapes new code lengths with shape_tables, made when first used.
+    shaper: Option<Box<pivco::Shaper>>,
 }
 
 /// The literal block splits: cuts, and for LevelSmallestSIMD the segment histograms and the
@@ -179,6 +192,22 @@ pub(super) struct Scratch {
     tok_tabs: Vec<usize>,
     split: LitSplit,
     pub(super) c: Coder,
+    /// The first fill of the streams of a big chunk (big_chunks), made when first used.
+    spill: Option<Box<Spill>>,
+}
+
+/// A big chunk (big_chunks): the streams of its first fill, and at its end the second after them.
+/// Go's `simdSpill`.
+struct Spill {
+    tok: Box<[u8; 2 * CHUNK_OPS]>,
+    ll: Box<[u8; 2 * CHUNK_OPS]>,
+    offc: Box<[u8; 2 * CHUNK_OPS]>,
+    esc: Box<[u8; 4 * CHUNK_OPS]>,
+    raw: Box<[u8; 2 * RAW_SIZE]>,
+    n_ll: usize,
+    n_offc: usize,
+    n_esc: usize,
+    n_raw: usize,
 }
 
 impl Scratch {
@@ -195,6 +224,7 @@ impl Scratch {
             chunk_recs: Vec::new(),
             tok_tabs: Vec::new(),
             split: LitSplit::default(),
+            spill: None,
             c: Coder {
                 pv: pivco::Encoder::default(),
                 cur: zeroed(),
@@ -202,9 +232,32 @@ impl Scratch {
                 tmp: zeroed(),
                 hist: zeroed(),
                 sample: zeroed(),
+                shaper: None,
             },
         })
     }
+}
+
+impl Spill {
+    fn new() -> Box<Self> {
+        Box::new(Spill {
+            tok: zeroed(),
+            ll: zeroed(),
+            offc: zeroed(),
+            esc: zeroed(),
+            raw: zeroed(),
+            n_ll: 0,
+            n_offc: 0,
+            n_esc: 0,
+            n_raw: 0,
+        })
+    }
+}
+
+/// Copies more to buf after its n bytes, and returns them all.
+fn join<'b>(buf: &'b mut [u8], n: usize, more: &[u8]) -> &'b [u8] {
+    buf[n..n + more.len()].copy_from_slice(more);
+    &buf[..n + more.len()]
 }
 
 /// Allocates `[T::default(); N]` on the heap: `Box::new` builds it on the stack first, and the
@@ -315,7 +368,7 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     pub(super) budget: bool,
     split_cost: isize,
     /// Where the current chunk starts.
-    chunk_pos: usize,
+    pub(super) chunk_pos: usize,
     /// Set when a delta literal of the chunk references an offset that the no-overlap flag would
     /// raise.
     delta_short: bool,
@@ -332,6 +385,40 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     /// The entries of the block, which make it of type 4.
     ents: usize,
     sink: PhantomData<Sk>,
+    /// The options of the block. reset sets what they ask for below, so encoders that tests set
+    /// up parse without them.
+    pub(super) opts: EncodeOptions,
+    /// Literal runs and matches of 33 to 32+split_len bytes take operations of 32 bytes
+    /// (split_long).
+    split_len: usize,
+    /// The limits of coded streams (entropy_limit).
+    ent: EntLimit,
+    /// The longest literal run or match of an operation (max_length), MAX_LONG without it.
+    pub(super) max_op: usize,
+    /// Set without delta literals and splits: fast and put_entry_lits take operations then.
+    pub(super) fast_ok: bool,
+    /// The largest offset of a match (limit_back_ref).
+    pub(super) back_ref: usize,
+    /// The shortest match the parsers take (min_match), and min_rep the shortest at the repeat
+    /// offset.
+    pub(super) min_match: usize,
+    pub(super) min_rep: usize,
+    /// Set with min_match(1): see too_short.
+    pub(super) min_near: bool,
+    /// Set if an option the parsers check applies: back_ref, min_match, near_align, no_overlap,
+    /// split_long or max_length. The parsers then take their instances with the checks, as the
+    /// checks cost the others 2-3% even behind one flag.
+    pub(super) parse_opts: bool,
+    /// The offset below which matches that overlap their output are split (no_overlap).
+    /// no_overlap is set when it is at least 32.
+    pub(super) split_below: usize,
+    /// n_tok less the operations of the chunk: tok_start, or 1-CHUNK_OPS in the second fill of a
+    /// big chunk.
+    tok0: isize,
+    /// Where the tokens of a chunk start: CHUNK_OPS-SMALL_CHUNK_OPS with small_chunks, else 0.
+    tok_start: usize,
+    /// Moves near matches that stall the decoder, with near_align.
+    pub(super) align: Aligner,
 }
 
 /// The parsers of the levels below Smallest, which take the tables of a dictionary's setup.
@@ -347,32 +434,40 @@ thread_local! {
     static ENCODERS: Cell<Option<Box<Scratch>>> = const { Cell::new(None) };
 }
 
-/// Encodes src to dst as a SIMD block without its indicator byte, and returns its size. It returns
-/// 0 if the block would not save the level's minimum, and at least [`MIN_SAVING`] bytes. Port of
-/// Go's `encodeBlockSIMD`.
-pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize {
+/// Encodes src to dst as a SIMD block without its indicator byte, with the options opts, and
+/// returns its size. It returns 0 if the block would not save the level's minimum, and at least
+/// [`MIN_SAVING`] bytes. Port of Go's `encodeBlockSIMD`.
+pub(crate) fn encode_block_simd(
+    dst: &mut [u8],
+    src: &[u8],
+    level: i32,
+    opts: &EncodeOptions,
+) -> usize {
     // No block this small saves MIN_SAVING bytes, and the parsers load 8 bytes at 1.
     if src.len() <= MIN_SAVING {
         return 0;
     }
-    encode_block_simd_dict::<()>(dst, src, level, None)
+    encode_block_simd_dict::<()>(dst, src, level, None, opts)
 }
 
 /// Encodes buf as [`encode_block_simd`] does src, as a block of type 2 that uses d, or of type 1
 /// without d. With d, buf is the content of d followed by the block, which must have more than
-/// [`MIN_SAVING`] bytes. Sk gets what the encoder does (see [`Sink`]). Go's `encodeBlockSIMDDict`.
+/// [`MIN_SAVING`] bytes. Sk gets what the encoder does (see [`Sink`]). opts are the options of the
+/// block, which must be in range. Go's `encodeBlockSIMDDict`.
 pub(crate) fn encode_block_simd_dict<Sk: Sink>(
     dst: &mut [u8],
     buf: &[u8],
     level: i32,
     d: Option<&Dict>,
+    opts: &EncodeOptions,
 ) -> usize {
     let s = ENCODERS.take().unwrap_or_else(Scratch::new);
-    let (s, n) = if level == LEVEL_ULTRA {
-        parse_ultra::encode::<Sk>(dst, buf, d, s)
+    // Ultra's sampling and fallback parse: with only literals there is nothing to parse.
+    let (s, n) = if level == LEVEL_ULTRA && !opts.lit_only {
+        parse_ultra::encode::<Sk>(dst, buf, d, s, opts)
     } else {
         let mut e = Encoder::<Sk>::with_scratch(dst, s);
-        e.dict = d;
+        (e.dict, e.opts, e.free_tables) = (d, *opts, level == LEVEL_ULTRA);
         e.parse(buf, level);
         let n = e.finish();
         (e.s, n)
@@ -478,6 +573,20 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             keys: false,
             ents: 0,
             sink: PhantomData,
+            opts: EncodeOptions::new(),
+            split_len: SPLIT[0],
+            ent: ENTROPY_LIMIT[0],
+            max_op: MAX_OPS[0],
+            fast_ok: true,
+            back_ref: BACK_REFS[0],
+            min_match: MIN_MATCH[0],
+            min_rep: 0,
+            min_near: false,
+            parse_opts: false,
+            split_below: SPLIT_BELOW[0],
+            tok0: 0,
+            tok_start: 0,
+            align: Aligner::default(),
         }
     }
 
@@ -489,6 +598,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         let n = src.len() - self.dict.map_or(0, Dict::content_size);
         assert!(n > MIN_SAVING);
         let delta = if level & LEVEL_DELTA != 0 { -1 } else { 0 };
+        // Smallest and Ultra try delta literals per chunk, unless the options say no.
+        let auto_delta = if self.opts.no_delta { 0 } else { 256 };
         self.split_lits = level == LEVEL_SMALLEST || level == LEVEL_ULTRA;
         (self.chains, self.keys) = (None, false);
         if let Some(p) = self.dict.and_then(Dict::phrases) {
@@ -499,7 +610,15 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             }
         }
         (self.fast_code, self.lit_save) = (0, 0);
-        (self.no_overlap, self.budget) = (self.knobs.no_overlap, false);
+        if self.opts.lit_only {
+            self.literals_only(src, level, n);
+            return;
+        }
+        // no_overlap splits every match below its offset that overlaps, whatever the operations
+        // cost.
+        let no_overlap = self.opts.no_overlap;
+        self.no_overlap = self.knobs.no_overlap || SPLIT_BELOW[no_overlap as usize] >= MAX_LEN;
+        self.budget = false;
         // After the content of a dictionary, at pos > 0, the tables come from the dictionary.
         // With a phrase book, the levels below Smallest take the parsers that look for entries,
         // also without content.
@@ -508,7 +627,10 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         match level & !LEVEL_DELTA {
             LEVEL_SUPER_FAST => {
                 (self.fast_code, self.lit_save) = (1, 4);
-                if delta == 0 {
+                // Without the option, it splits the matches below 32 that overlap while a chunk's
+                // budget lasts. Not with delta literals: the no-overlap flag raises their
+                // references, so a chunk can't drop it at the budget.
+                if delta == 0 && no_overlap == 0 {
                     (self.no_overlap, self.budget) = (true, !self.knobs.no_overlap);
                 }
                 self.reset(src, delta, n >> 3);
@@ -539,11 +661,11 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 }
             }
             LEVEL_ULTRA => {
-                self.reset(src, 256, 0);
+                self.reset(src, auto_delta, 0);
                 self.encode_block_ultra(src);
             }
             _ => {
-                self.reset(src, 256, 0);
+                self.reset(src, auto_delta, 0);
                 match dict {
                     Some(d) => {
                         let setup = setup_for(level_of(level), n);
@@ -556,7 +678,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 }
             }
         }
-        if self.n_tok > 0 {
+        if self.n_tok as isize > self.tok0 {
             self.end_chunk();
         }
         debug_assert_eq!(self.pos, src.len(), "operations do not cover the block");
@@ -655,7 +777,19 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.out.n = 0;
         self.out.limit = n as isize - MIN_SAVING.max(save) as isize;
         self.out.append_uvarint(typ << 24 | n as u64);
-        self.out.append(&[CHUNK_LIMIT]);
+        let o = self.opts;
+        // Literals only have no chunks.
+        let (limit, tok_start) = if o.lit_only {
+            (CHUNK_LIMIT, 0)
+        } else if o.big_chunks {
+            (BIG_CHUNK_LIMIT, 0)
+        } else if o.small_chunks {
+            (SMALL_CHUNK_LIMIT, CHUNK_OPS - SMALL_CHUNK_OPS)
+        } else {
+            (CHUNK_LIMIT, 0)
+        };
+        self.out.append(&[limit]);
+        (self.tok_start, self.tok0) = (tok_start, tok_start as isize);
         // Operations are fewer than n/2, so this bounds the chunks and literal blocks.
         // Each chunk can switch between plain and delta literals, which starts a literal block.
         let chunks = n / 2 / CHUNK_OPS + 2;
@@ -667,7 +801,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         s.switches.reserve(chunks + 2);
         s.lit_recs.clear();
         s.lit_recs.reserve(parts * (3 + 128));
-        (self.n_tok, self.n_ll, self.n_offc, self.n_esc) = (0, 0, 0, 0);
+        (self.n_tok, self.n_ll, self.n_offc, self.n_esc) = (tok_start, 0, 0, 0);
         (self.n_raw, self.n_lits, self.chunks, self.ents) = (0, 0, 0, 0);
         (self.op_lits, self.chunk_lits) = (0, 0);
         (self.acc, self.nacc, self.overlap, self.delta_short) = (0, 0, false, false);
@@ -675,6 +809,43 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         (self.src, self.tail, self.pos, self.rep) = (src, &[], s0, rep);
         self.delta_div = delta_div;
         s.c.have = [false; LITS + 1];
+        (self.split_len, self.ent) = (
+            SPLIT[o.split_long as usize],
+            ENTROPY_LIMIT[o.entropy as usize],
+        );
+        self.back_ref = BACK_REFS[o.back_ref as usize];
+        self.min_match = MIN_MATCH[o.min_match as usize];
+        self.min_rep = self.min_match.saturating_sub(MIN_REP_LESS);
+        self.min_near = o.min_match == 1;
+        self.parse_opts = o.back_ref != 0
+            || o.min_match != 0
+            || o.near_align
+            || o.split_long != 0
+            || o.max_len != 0
+            || o.no_overlap != 0;
+        self.max_op = MAX_OPS[o.max_len as usize];
+        self.fast_ok = delta_div == 0 && self.split_len == 0 && self.max_op == MAX_LONG;
+        self.align
+            .reset(self.back_ref, self.min_match, self.min_near);
+        self.split_below = SPLIT_BELOW[o.no_overlap as usize];
+        if self.no_overlap {
+            self.split_below = self.split_below.max(MAX_LEN);
+        }
+    }
+
+    /// Makes the block of src only literals (literals_only): with no operations, they all follow
+    /// the last one. The level sets how the literals are coded and what the block must save, as
+    /// for its parsers. n is the size the saving is of. Go's `literalsOnly`.
+    fn literals_only(&mut self, src: &'a [u8], level: i32, n: usize) {
+        let mut save = n >> 5;
+        match level & !LEVEL_DELTA {
+            LEVEL_SUPER_FAST => (self.fast_code, self.lit_save, save) = (1, 4, n >> 3),
+            LEVEL_FASTEST => (self.fast_code, self.lit_save) = (4096, 5),
+            LEVEL_SMALLEST | LEVEL_ULTRA => save = 0,
+            _ => {}
+        }
+        self.reset(src, 0, save);
+        self.emit_literals(&src[self.pos..]);
     }
 
     /// Adds the literals after the last operation.
@@ -687,9 +858,10 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
     // put_match, which must stay inlined to save the calls, and leave the others to the emitters.
 
     /// fast reports whether the plain literals src[from..base], and a match at offset that ends
-    /// at s, fit put_lits and put_match. Delta literals are rare, so they are left to the emitters.
+    /// at s, fit put_lits and put_match. Delta literals and splits are rare, so they are left to
+    /// the emitters. O is as one_op's.
     #[inline(always)]
-    pub(super) fn fast(
+    pub(super) fn fast<const O: bool>(
         &self,
         src: &[u8],
         from: usize,
@@ -697,19 +869,33 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         s: usize,
         offset: usize,
     ) -> bool {
-        self.delta_div == 0
+        self.fast_ok
             && base - from <= MAX_LONG
             && src.len() - from >= MAX_LEN
-            && self.one_op(offset, s - base)
+            && self.one_op::<O>(offset, s - base)
     }
 
     /// Reports whether put_match can add a match of length bytes at offset. None can for a sink
-    /// that takes copies, which the emitters report (Go's `copies`).
+    /// that takes copies, which the emitters report (Go's `copies`). Without O, the caller knows
+    /// that parse_opts is not set: split_below is 0 or 32, and operations are of up to MAX_LONG
+    /// bytes.
     #[inline(always)]
-    pub(super) fn one_op(&self, offset: usize, length: usize) -> bool {
+    pub(super) fn one_op<const O: bool>(&self, offset: usize, length: usize) -> bool {
+        let no_split = offset >= length || offset >= self.split_below;
         !(Sk::ON && Sk::copies())
-            && (length <= MAX_LEN && (offset >= length || !self.no_overlap)
-                || length <= MAX_LONG && offset >= MAX_LEN)
+            && if O {
+                no_split && (length <= MAX_LEN || self.one_len(length) && offset >= MAX_LEN)
+            } else {
+                length <= MAX_LEN && no_split || length <= MAX_LONG && offset >= MAX_LEN
+            }
+    }
+
+    /// Reports whether a literal run or match of n bytes fits one operation: at most max_op
+    /// bytes, and no split.
+    #[inline(always)]
+    fn one_len(&self, n: usize) -> bool {
+        // Most are short, and fit without loading the limits: max_op is at least 64.
+        n <= MAX_LEN || n <= self.max_op && n - (MAX_LEN + 1) >= self.split_len
     }
 
     /// Adds the symbol of a match offset, and returns its raw bits and their count for put_bits.
@@ -806,9 +992,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// Adds lits, then an operation that copies entry idx of the phrase book, of length bytes.
     pub(super) fn emit_entry_lits(&mut self, mut lits: &[u8], idx: usize, length: usize) {
-        while lits.len() > MAX_LONG {
-            self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
-            lits = &lits[MAX_LONG..];
+        if !self.one_len(lits.len()) {
+            lits = self.long_lits(lits);
         }
         let mut t = 0;
         if !lits.is_empty() {
@@ -835,9 +1020,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// Adds lits, then a match of length bytes at offset.
     pub(super) fn emit_copy_lits(&mut self, mut lits: &[u8], offset: usize, length: usize) {
-        while lits.len() > MAX_LONG {
-            self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
-            lits = &lits[MAX_LONG..];
+        if !self.one_len(lits.len()) {
+            lits = self.long_lits(lits);
         }
         if Sk::ON {
             self.copied(self.pos + lits.len(), offset, length, false);
@@ -846,7 +1030,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.rep = offset;
         let b = self.put_offset(offset);
         self.put_bits(b);
-        if lits.len() > MAX_LEN || length > MAX_LEN || self.no_overlap && offset < length {
+        if lits.len() > MAX_LEN || length > MAX_LEN || offset < length && offset < self.split_below
+        {
             self.emit_long(lits, prev, 0, length);
             return;
         }
@@ -869,14 +1054,16 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
 
     /// Adds lits, then a match of length bytes at the repeat offset.
     pub(super) fn emit_repeat_lits(&mut self, mut lits: &[u8], length: usize) {
-        while lits.len() > MAX_LONG {
-            self.emit_long(&lits[..MAX_LONG], self.rep, 1, 0);
-            lits = &lits[MAX_LONG..];
+        if !self.one_len(lits.len()) {
+            lits = self.long_lits(lits);
         }
         if Sk::ON {
             self.copied(self.pos + lits.len(), self.rep, length, true);
         }
-        if lits.len() > MAX_LEN || length > MAX_LEN || self.no_overlap && self.rep < length {
+        if lits.len() > MAX_LEN
+            || length > MAX_LEN
+            || self.rep < length && self.rep < self.split_below
+        {
             self.emit_long(lits, self.rep, 1, length);
             return;
         }
@@ -916,9 +1103,48 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         Sk::copy(pos, length, offset, repeat);
     }
 
-    /// Adds an operation with lits, at most MAX_LONG of them, and a match of length bytes at
-    /// self.rep, split into more operations if needed. t is the repeat bit of the operation, and
-    /// prev the repeat offset before it. The offset of the match must already be added.
+    /// Adds the literals src[lit..base] and a match of n bytes at offset off, or the repeat
+    /// offset if rep, which self.align may move. The parsers call it out of line, so the moves
+    /// cost nothing without near_align. Go's `emitNear`.
+    #[inline(never)]
+    pub(super) fn emit_near(
+        &mut self,
+        src: &[u8],
+        lit: usize,
+        base: usize,
+        off: usize,
+        n: usize,
+        rep: bool,
+    ) {
+        let (off, rep) = self.align.choose(src, lit, base, off, n, rep);
+        if rep {
+            self.emit_repeat_lits(&src[lit..base], n);
+        } else {
+            self.emit_copy_lits(&src[lit..base], off, n);
+        }
+        self.align.add(base, n, off);
+    }
+
+    /// Adds operations of only literals from lits, until the rest fits the operation of the match
+    /// after them, and returns the rest.
+    // Not inlined: the emitters that call it then save fewer registers.
+    #[inline(never)]
+    fn long_lits<'l>(&mut self, mut lits: &'l [u8]) -> &'l [u8] {
+        while !self.one_len(lits.len()) {
+            let mut n = self.max_op;
+            if lits.len().wrapping_sub(MAX_LEN + 1) < self.split_len {
+                n = MAX_LEN;
+            }
+            self.emit_long(&lits[..n], self.rep, 1, 0);
+            lits = &lits[n..];
+        }
+        lits
+    }
+
+    /// Adds an operation with lits, which fit one operation (one_len), and a match of length
+    /// bytes at self.rep, split into more operations if needed. t is the repeat bit of the
+    /// operation, and prev the repeat offset before it. The offset of the match must already be
+    /// added.
     fn emit_long(&mut self, lits: &[u8], prev: usize, mut t: u8, mut length: usize) {
         if !lits.is_empty() {
             let mut n = lits.len();
@@ -934,18 +1160,24 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             self.pos += lits.len();
         }
         let (mut step, mut split, offset) = (MAX_LEN, false, self.rep);
-        if self.rep >= MAX_LEN {
-            step = MAX_LONG;
-        } else if self.no_overlap && length != 0 {
-            if self.budget && self.split_cost > split_budget(self.n_tok) {
-                self.no_overlap = false;
-            } else {
-                (step, split) = (self.rep, true);
+        if length == 0 || self.rep >= self.split_below {
+            if self.rep >= MAX_LEN {
+                step = MAX_LONG;
             }
+        } else if self.budget && self.split_cost > split_budget(self.chunk_ops()) {
+            (self.no_overlap, self.split_below) = (false, 0);
+        } else {
+            (step, split) = (self.rep, true);
         }
         let mut cost = -(length.div_ceil(MAX_LEN) as isize);
         loop {
-            let n = length.min(step);
+            let mut n = length.min(step);
+            if !self.one_len(n) {
+                n = n.min(self.max_op);
+                if n - (MAX_LEN + 1) < self.split_len {
+                    n = MAX_LEN;
+                }
+            }
             if n > MAX_LEN {
                 self.s.esc[self.n_esc] = (n - MAX_LEN - 1) as u8;
                 self.n_esc += 1;
@@ -968,7 +1200,7 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     // without the split: they find most matches of short runs by it. An operation
                     // of no bytes sets it, while the chunk outputs more bytes than it has
                     // operations. Else the parsers take the multiple.
-                    if self.rep != offset && self.pos - self.chunk_pos > self.n_tok {
+                    if self.rep != offset && self.pos - self.chunk_pos > self.chunk_ops() {
                         let b = self.put_offset(offset);
                         self.put_bits(b);
                         self.rep = offset;
@@ -984,20 +1216,31 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 return;
             }
             t = 1;
-            if split && step < MAX_LEN && step < length {
+            if split
+                && step < length
+                && n == step
+                && (step < self.split_below || step < MAX_LEN && length > 2 * MAX_LEN)
+            {
                 // The output repeats every rep bytes, and now holds at least twice that, so twice
-                // the offset matches too.
+                // the offset matches too. A piece that split_long cut shorter than the offset
+                // doesn't; the next piece then can't overlap. Below 32, a long rest goes on
+                // doubling past split_below, to operations of up to 288 bytes.
                 self.rep *= 2;
                 let b = self.put_offset(self.rep);
                 self.put_bits(b);
                 (t, step) = (0, self.rep);
                 cost += 1;
-                if step >= MAX_LEN {
-                    step = MAX_LONG;
+                if step >= self.split_below {
+                    if step >= MAX_LEN {
+                        step = MAX_LONG;
+                    } else if length <= 2 * MAX_LEN {
+                        // The rest goes as without splits.
+                        step = MAX_LEN;
+                    }
                 }
             } else if step == MAX_LEN
                 && (self.knobs.long_runs && length > 2 * MAX_LEN
-                    || self.no_overlap && self.n_tok == 0)
+                    || self.no_overlap && self.n_tok as isize == self.tok0 && self.rep < MAX_LEN)
             {
                 // The output now holds 32 bytes of the period, so the first multiple of it from 32
                 // matches too, in operations of up to 288 bytes. A chunk that the budget stopped
@@ -1049,8 +1292,24 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         }
     }
 
-    /// Codes the streams of the current chunk to out and its record to chunk_recs.
+    /// Codes the streams of the current chunk to out and its record to chunk_recs. With
+    /// big_chunks, the first fill of the streams moves to the spill instead, and the second starts
+    /// at 1, so the chunk has 2*CHUNK_OPS-1 operations. The raw bits go on in acc.
     pub(super) fn end_chunk(&mut self) {
+        if self.opts.big_chunks && self.tok0 == 0 && self.n_tok == CHUNK_OPS {
+            let s = &mut *self.s;
+            let sp = s.spill.get_or_insert_with(Spill::new);
+            sp.tok[..CHUNK_OPS].copy_from_slice(&s.tok[..]);
+            sp.ll[..self.n_ll].copy_from_slice(&s.ll[..self.n_ll]);
+            sp.offc[..self.n_offc].copy_from_slice(&s.offc[..self.n_offc]);
+            sp.esc[..self.n_esc].copy_from_slice(&s.esc[..self.n_esc]);
+            sp.raw[..self.n_raw].copy_from_slice(&s.raw[..self.n_raw]);
+            (sp.n_ll, sp.n_offc, sp.n_esc, sp.n_raw) =
+                (self.n_ll, self.n_offc, self.n_esc, self.n_raw);
+            (self.n_tok, self.tok0) = (1, 1 - CHUNK_OPS as isize);
+            (self.n_ll, self.n_offc, self.n_esc, self.n_raw) = (0, 0, 0, 0);
+            return;
+        }
         while self.nacc > 0 {
             self.s.raw[self.n_raw] = self.acc as u8;
             self.n_raw += 1;
@@ -1080,15 +1339,36 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             let s = &mut *self.s;
             let (rec, size) = (s.chunk_recs.len(), self.out.n + s.chunk_recs.len());
             let (out, recs) = (&mut self.out, &mut s.chunk_recs);
+            let (n_tok, n_ll, n_offc, n_esc, n_raw) =
+                (self.n_tok, self.n_ll, self.n_offc, self.n_esc, self.n_raw);
+            let (tok, ll, offc, esc, raw) = match s.spill.as_deref_mut() {
+                // The second fill of a big chunk goes after the first, without its token at 0.
+                Some(sp) if self.tok0 < 0 => (
+                    join(&mut sp.tok[..], CHUNK_OPS, &s.tok[1..n_tok]),
+                    join(&mut sp.ll[..], sp.n_ll, &s.ll[..n_ll]),
+                    join(&mut sp.offc[..], sp.n_offc, &s.offc[..n_offc]),
+                    join(&mut sp.esc[..], sp.n_esc, &s.esc[..n_esc]),
+                    join(&mut sp.raw[..], sp.n_raw, &s.raw[..n_raw]),
+                ),
+                _ => (
+                    &s.tok[self.tok_start..n_tok],
+                    &s.ll[..n_ll],
+                    &s.offc[..n_offc],
+                    &s.esc[..n_esc],
+                    &s.raw[..n_raw],
+                ),
+            };
             let pc = PutCfg {
                 fast_code: self.fast_code,
                 lit_save: 0,
                 table_bits: tb,
+                ent: self.ent,
+                shape: self.opts.shape,
                 tabs: self.dict.and_then(Dict::tables),
                 tok4: self.ents > 0,
             };
             recs.push(flags);
-            let new = s.c.put::<Sk>(out, recs, TOK, &s.tok[..self.n_tok], pc);
+            let new = s.c.put::<Sk>(out, recs, TOK, tok, pc);
             // A token table of a block that may yet take entries.
             if let Some((at, mode)) = new
                 && self.ents == 0
@@ -1096,14 +1376,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             {
                 s.tok_tabs.push(at << 1 | (mode - CODE_LENS));
             }
-            s.c.put::<Sk>(out, recs, LL, &s.ll[..self.n_ll], pc);
-            s.c.put::<Sk>(out, recs, OFFC, &s.offc[..self.n_offc], pc);
-            s.c.put::<Sk>(out, recs, ESC, &s.esc[..self.n_esc], pc);
-            if out.room() < self.n_raw {
+            s.c.put::<Sk>(out, recs, LL, ll, pc);
+            s.c.put::<Sk>(out, recs, OFFC, offc, pc);
+            s.c.put::<Sk>(out, recs, ESC, esc, pc);
+            if out.room() < raw.len() {
                 out.limit = -1;
             } else {
-                out.append(&s.raw[..self.n_raw]);
-                put_uvarint(recs, (self.n_raw as u64) << 3);
+                out.append(raw);
+                put_uvarint(recs, (raw.len() as u64) << 3);
             }
             if self.delta_div > 0 && self.delta_chunk(self.out.n + self.s.chunk_recs.len() - size) {
                 self.s.chunk_recs[rec] |= 1;
@@ -1112,10 +1392,18 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                 }
             }
         }
-        (self.n_tok, self.n_ll, self.n_offc, self.n_esc, self.n_raw) = (0, 0, 0, 0, 0);
+        (self.n_tok, self.tok0) = (self.tok_start, self.tok_start as isize);
+        (self.n_ll, self.n_offc, self.n_esc, self.n_raw) = (0, 0, 0, 0);
         (self.overlap, self.delta_short) = (false, false);
-        (self.split_cost, self.no_overlap) = (0, self.no_overlap || self.budget);
-        self.chunk_pos = self.pos;
+        (self.split_cost, self.chunk_pos) = (0, self.pos);
+        if self.budget {
+            (self.no_overlap, self.split_below) = (true, MAX_LEN);
+        }
+    }
+
+    /// The operations of the current chunk.
+    pub(super) fn chunk_ops(&self) -> usize {
+        (self.n_tok as isize - self.tok0) as usize
     }
 
     /// finish codes the literals and completes the block. It returns its size, or 0 if it is too
@@ -1159,6 +1447,8 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
             fast_code: self.fast_code,
             lit_save: self.lit_save,
             table_bits: tb,
+            ent: self.ent,
+            shape: self.opts.shape,
             tabs: self.dict.and_then(Dict::tables),
             tok4: false,
         };
@@ -1193,9 +1483,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
         self.s.c.lit_bits(lits)
     }
 
-    /// Returns what a new table costs on top of its size.
+    /// Returns what a new table costs on top of its size. LevelUltraSIMD costs it nothing, unless
+    /// entropy_limit asks to trade size for decode time.
     pub(super) fn table_bits(&self) -> usize {
-        if self.free_tables { 0 } else { TABLE_BITS }
+        if self.free_tables && self.opts.entropy == 0 {
+            0
+        } else {
+            8 * self.ent.tab
+        }
     }
 
     /// Reports whether the literals, with the tail, can fit in room bytes.
@@ -1393,6 +1688,28 @@ impl Coder {
         need
     }
 
+    /// Reshapes the new code lengths tmp[0] of stream k, whose values are below syms, to decode
+    /// faster (shape_tables). Its unused values that may get codes are those valid in the stream.
+    /// Go's `shape`.
+    fn shape(&mut self, k: usize, syms: usize) {
+        let (lo, hi) = match k {
+            TOK => (0, 2 * CODE_BYTES[TOK]),
+            LL | OFFC => (1, syms),
+            _ => (0, syms),
+        };
+        // The counts above syms are those of earlier streams.
+        let mut h = *self.hist;
+        h[syms..].fill(0);
+        let t = &mut self.tmp[0];
+        if self
+            .shaper
+            .get_or_insert_default()
+            .shape(&h, &mut t.lens, lo, hi)
+        {
+            t.n = pack_nibbles(&mut t.b, &t.lens[..syms]);
+        }
+    }
+
     /// put appends the values v of stream k to out, and their entry to recs. k is DELTA for delta
     /// literals. It takes the smallest of storing v, the current table, the dictionary tables and
     /// new tables for v, which cost table_bits on top of their size.
@@ -1414,6 +1731,8 @@ impl Coder {
             fast_code,
             lit_save,
             table_bits,
+            ent,
+            shape,
             tabs,
             tok4,
         } = pc;
@@ -1427,12 +1746,15 @@ impl Coder {
             (syms, code_bytes) = (ENT_TOKS, ENT_TOKS / 2);
             (class_bytes, max_entropy) = (ENT_CLASS_BYTES, ENT_MAX_ENTROPY);
         }
-        // Coding v must take fewer bytes than limit.
-        let mut limit = v.len();
+        // Coding v must take fewer bytes than limit, which the entropy limit can make negative.
+        let mut limit = v.len() as isize;
         if k == LITS && lit_save > 0 {
-            limit -= v.len() >> lit_save;
+            limit -= (v.len() >> lit_save) as isize;
         }
-        let (mut best, mut best_bits) = (None, 8 * limit);
+        let ent_limit =
+            (v.len() as isize - ent.save as isize).min(((v.len() * ent.bits) >> 6) as isize);
+        limit = limit.min(ent_limit);
+        let (mut best, mut best_bits) = (None, 8 * limit.max(0) as usize);
         let block_bits = if fast_code != 0 {
             FAST_BLOCK_BITS
         } else {
@@ -1441,7 +1763,7 @@ impl Coder {
         // The tables of the dictionary for v: delta literals take those of the literals.
         let dict_tabs = tabs.map_or(&[][..], |t| t.stream(k));
         // As MIN_CODED, for block_bits. The escapes of a chunk can be more than a pivco block holds.
-        let coded = v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE;
+        let coded = limit > 0 && v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE;
         if coded {
             self.histogram(v, syms);
             if self.have[k]
@@ -1492,6 +1814,9 @@ impl Coder {
         }
         let room = out.room();
         if let Some(pick) = best {
+            if shape && matches!(pick, Pick::Tmp(0)) {
+                self.shape(k, syms);
+            }
             // Dictionary tables have no table bytes: they are built and shared, and never become
             // current.
             let (t, mode, n) = match pick {
@@ -1508,7 +1833,7 @@ impl Coder {
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
             if let Some(size) = t.block_size(&self.hist[..syms]).map(|b| hdr + b)
                 && size <= room
-                && size + n < limit
+                && ((size + n) as isize) < limit
             {
                 let o = &mut out.b[out.n..out.n + size];
                 if hdr > 0 {
@@ -1547,13 +1872,16 @@ impl Coder {
 }
 
 /// What put codes a stream with, besides the values: Encoder's fast_code, lit_save, what a new
-/// table costs on top of its size, the dictionary tables, if any, and whether tokens have the
-/// range of a block with entries.
+/// table costs on top of its size, the limits of entropy_limit, whether new code lengths are
+/// shaped (shape_tables), the dictionary tables, if any, and whether tokens have the range of a
+/// block with entries.
 #[derive(Clone, Copy)]
 struct PutCfg<'a> {
     fast_code: usize,
     lit_save: u32,
     table_bits: usize,
+    ent: EntLimit,
+    shape: bool,
     tabs: Option<&'a DictTables>,
     tok4: bool,
 }
@@ -1998,5 +2326,7 @@ pub(crate) mod model {
     }
 }
 
+#[cfg(test)]
+mod opts_tests;
 #[cfg(test)]
 mod tests;
