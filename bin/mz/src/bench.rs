@@ -264,7 +264,7 @@ fn runs_string(n: u32, each: Duration) -> String {
 
 /// `d` as Go's `time.Duration.String` prints it. Below a minute, `Debug` picks the same unit and
 /// fraction; from a minute, Go adds minutes and hours.
-fn go_duration(d: Duration) -> String {
+pub(crate) fn go_duration(d: Duration) -> String {
     let s = d.as_secs();
     if d.is_zero() {
         return "0s".into();

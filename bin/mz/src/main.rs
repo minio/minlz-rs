@@ -25,6 +25,7 @@ mod decompress;
 mod dict;
 mod enc_opts;
 mod io_util;
+mod tune;
 mod verify;
 
 use std::process::ExitCode;
@@ -42,6 +43,9 @@ Usage:
                                growing file, use `mz cat --follow`.
   mz verify <input>            Read and validate; no output.
   mz bench [options] <input>   Repeat compress/decompress and report throughput.
+  mz tune [options] <input...> Find the options of SIMD blocks that decode
+                               fastest for their size.  `mz tune --help`
+                               lists its options.
 
 If no subcommand is given, the input filename's extension decides:
   *.mz / *.mzb  -> decompress
@@ -72,8 +76,9 @@ Options (compress):
                       minmatch=0-5, nodelta, bigchunks, smallchunks, lits.
                       A key alone is step 1.  Of bigchunks and smallchunks,
                       the last applies.  Levels an option doesn't apply to
-                      ignore it.
-  --block-size N      Max block size (default 8M).  Units: K, M, G accepted.
+                      ignore it.  `mz tune` finds those that suit an input.
+  --block-size N, -bs N
+                      Max block size (default 8M).  Units: K, M, G accepted.
   --pad N             Pad total output to a multiple of N bytes.
   --block             Single-block mode (.mzb).  Loads entire input into memory.
   --index, --no-index Toggle seek-index appending (default: on).
@@ -120,6 +125,16 @@ Common options:
 
 fn main() -> ExitCode {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // As in Go, tune has a flag set of its own, after the CPU toggles that all commands take.
+    let args: Vec<String> = argv
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Ok((cpu_off, n)) = args::leading_cpu_flags(&args)
+        && args.get(n).is_some_and(|a| a == "tune")
+    {
+        return tune::main(&args[n + 1..], cpu_off);
+    }
     let cli = match args::parse(argv) {
         Ok(c) => c,
         Err(e) => {

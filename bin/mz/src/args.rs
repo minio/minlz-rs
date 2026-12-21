@@ -161,9 +161,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, ParseError
     let mut opts = Options::default();
     let mut input: Option<PathBuf> = None;
 
+    let mut flags_ended = false;
     while let Some(arg) = it.next() {
         let s = arg.to_string_lossy().to_string();
         if sub.is_none()
+            && !flags_ended
             && !s.starts_with('-')
             && let Some(parsed) = parse_subcommand(&s)
         {
@@ -171,8 +173,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Cli, ParseError
             alias = subcommand_alias(&s);
             continue;
         }
-        // As in Go's flag package, `-name` and `--name` are the same flag; `-` is stdin.
-        if s != "-"
+        // As in Go's flag package, `-name` and `--name` are the same flag, `-` is stdin, and
+        // `--` ends the flags.
+        if !flags_ended && s == "--" {
+            flags_ended = true;
+            continue;
+        }
+        if !flags_ended
+            && s != "-"
             && let Some(rest) = s.strip_prefix("--").or_else(|| s.strip_prefix('-'))
         {
             apply_long_flag(rest, &mut it, &mut opts)?;
@@ -319,6 +327,34 @@ fn check_dict(sub: Subcommand, opts: &Options) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// The `minlz::cpu` features that the `--avx2/--avx512/--neon` toggles at the start of args turn
+/// off, and the number of those toggles: Go's flags before a subcommand.
+pub fn leading_cpu_flags(args: &[String]) -> Result<(u32, usize), ParseError> {
+    let mut opts = Options::default();
+    let mut n = 0;
+    for a in args {
+        let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else {
+            break;
+        };
+        let (name, val) = flag
+            .split_once('=')
+            .map_or((flag, None), |(k, v)| (k, Some(v)));
+        let feature = match name {
+            "avx2" => cpu::AVX2,
+            "avx512" => cpu::AVX512,
+            "neon" => cpu::NEON,
+            _ => break,
+        };
+        set_cpu(
+            &mut opts,
+            feature,
+            val.map_or(Ok(true), |v| parse_bool(name, v))?,
+        );
+        n += 1;
+    }
+    Ok((cpu_mask(opts.cpu_off), n))
+}
+
 /// Widens the features `--avx2/--avx512/--neon=false` turned off to all the `minlz::cpu`
 /// features they cover. As in Go, AVX-512 needs AVX2, and the pivco kernels follow the exec
 /// tiers.
@@ -422,7 +458,7 @@ fn apply_long_flag<I: Iterator<Item = OsString>>(
         "avx2" => set_cpu(opts, cpu::AVX2, on()?),
         "avx512" => set_cpu(opts, cpu::AVX512, on()?),
         "neon" => set_cpu(opts, cpu::NEON, on()?),
-        "level" | "block-size" | "pad" | "o" | "output" | "bench" | "threads" | "cpu"
+        "level" | "block-size" | "bs" | "pad" | "o" | "output" | "bench" | "threads" | "cpu"
         | "offset" | "tail" | "dict" | "dict.dir" | "enc.opts" => {
             let val = match val {
                 Some(v) => v.to_owned(),
@@ -445,7 +481,8 @@ fn apply_long_flag<I: Iterator<Item = OsString>>(
 fn set_long_value(name: &str, val: &str, opts: &mut Options) -> Result<(), ParseError> {
     match name {
         "level" => opts.base = Some(parse_level(val)?),
-        "block-size" => {
+        // Go's mz c calls it -bs.
+        "block-size" | "bs" => {
             opts.block_size = Some(
                 parse_size(val)
                     .ok()
@@ -793,6 +830,8 @@ mod tests {
         let cli = parse_argv(&["--block-size", "64K", "--pad", "4096", "in.txt"]).unwrap();
         assert_eq!(cli.options.block_size, Some(64 << 10));
         assert_eq!(cli.options.padding, Some(4096));
+        let cli = parse_argv(&["c", "-bs=1M", "in.txt"]).unwrap();
+        assert_eq!(cli.options.block_size, Some(1 << 20));
     }
 
     #[test]
@@ -942,6 +981,34 @@ mod tests {
                 if s == "--enc.opts" && v == "split=9: must be 0 to 2"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn double_dash_ends_flags() {
+        let cli = parse_argv(&["c", "-2", "--", "-x"]).unwrap();
+        assert_eq!(cli.input, Some(PathBuf::from("-x")));
+        assert_eq!(cli.options.level, Some(Level::BalancedSimd));
+        assert!(matches!(
+            parse_argv(&["c", "--", "a", "-b"]),
+            Err(ParseError::TooManyInputs)
+        ));
+    }
+
+    #[test]
+    fn leading_cpu_toggles() {
+        const AVX512: u32 = cpu::AVX512 | cpu::PIVCO_AVX512 | cpu::PIVCO_HIST_AVX512;
+        let args = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (argv, want) in [
+            (
+                &["-avx512=false", "--neon", "tune", "-avx2=false"][..],
+                (AVX512, 2),
+            ),
+            (&["tune", "-avx2=false"], (0, 0)),
+            (&["-avx2=false", "-avx2"], (0, 2)),
+        ] {
+            assert_eq!(leading_cpu_flags(&args(argv)).unwrap(), want, "{argv:?}");
+        }
+        assert!(leading_cpu_flags(&args(&["-avx2=maybe", "tune"])).is_err());
     }
 
     #[test]
