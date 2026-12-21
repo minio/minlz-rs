@@ -33,7 +33,8 @@
 //! Other differences: the batched loops take Go's ADDS and CSEL from an `asm!` block, as LLVM
 //! adds and compares with 0; the flat loops' `raise` clamps to d itself instead of going to
 //! `clampcheck`; the stats sum with UADALP (see [`sums`]) and test the largest byte with UMAXV,
-//! which Go's assembler lacks.
+//! which Go's assembler lacks; the per-operation loops share [`copy_long`] with the batched
+//! ones, where Go's copy escaped lengths in 32-byte steps.
 //!
 //! The entry loops ([`batch_ent`], Go `functionEnt` in `_generate/simdneon`) run chunks of blocks
 //! of type 4 and, relocating, of blocks whose content stays in place, as the AVX2 ones do (see
@@ -130,6 +131,29 @@ unsafe fn perm(v: uint8x16x2_t, r: usize) -> uint8x16x2_t {
     }
 }
 
+/// Copies the bytes of an escaped length n after the first 32 from s to d (Go `copyLong`).
+/// Lengths up to 96 take one 64-byte copy and no loop, as the number of steps of one is hard
+/// to predict; longer ones go on in steps of 64 bytes. Each 32 bytes load after the previous
+/// store, as overlapping matches with offsets of 32 to 63 need.
+///
+/// # Safety
+///
+/// s and d have n bytes and 63 bytes after them, readable and writable.
+#[inline(always)]
+unsafe fn copy_long(s: *const u8, d: *mut u8, n: usize) {
+    // SAFETY: the caller's: each 64 bytes start below n, so they end at most 63 past it.
+    unsafe {
+        st32(d.add(32), ld32(s.add(32)));
+        st32(d.add(64), ld32(s.add(64)));
+        let mut i = 96;
+        while i < n {
+            st32(d.add(i), ld32(s.add(i)));
+            st32(d.add(i + 32), ld32(s.add(i + 32)));
+            i += 64;
+        }
+    }
+}
+
 /// The registers of an operation loop: Go's DST, LITS, RAW, ESCP, DP, LITP, LAST, POS and ST.
 struct Loop<'a> {
     dst: *mut u8,
@@ -213,19 +237,15 @@ impl<'a> Loop<'a> {
     /// an escape, and litlong copies the rest.
     #[inline(always)]
     unsafe fn lit_len(&mut self, mut len: usize) {
-        // SAFETY: the literals and their 32 bytes of slack are in lits and dst (rules 1, 2).
+        // SAFETY: the literals and the SLACK bytes after them are in lits and dst (rules 1, 2).
         unsafe {
             if len >= 33 {
-                // litlong: 32-byte steps after the first, (len-32+31)>>5 = (escape+32)>>5.
+                // litlong
                 cold();
                 let e = usize::from(*self.esc);
                 self.esc = self.esc.add(1);
                 len = 33 + e;
-                let (mut s, mut d) = (self.litp.add(32), self.dp.add(32));
-                for _ in 0..(e + 32) >> 5 {
-                    st32(d, ld32(s));
-                    (s, d) = (s.add(32), d.add(32));
-                }
+                copy_long(self.litp, self.dp, len);
             }
             self.dp = self.dp.add(len);
             self.litp = self.litp.add(len);
@@ -262,7 +282,7 @@ impl<'a> Loop<'a> {
     /// code alone out of the token word.
     #[inline(always)]
     unsafe fn copy<const FLAT: bool>(&mut self, ml: usize) {
-        // SAFETY: r <= d keeps the source in dst, and its 32 bytes end at most at dp + 32;
+        // SAFETY: r <= d keeps the source in dst, and its reads end no later than the stores;
         // rule 1 covers the stores. A raised r is at most 32, and FLAT operations start at 32
         // or later.
         unsafe {
@@ -309,11 +329,7 @@ impl<'a> Loop<'a> {
                 let e = usize::from(*self.esc);
                 self.esc = self.esc.add(1);
                 ml = 33 + e;
-                let (mut s, mut d) = (src.add(32), self.dp.add(32));
-                for _ in 0..(e + 32) >> 5 {
-                    st32(d, ld32(s));
-                    (s, d) = (s.add(32), d.add(32));
-                }
+                copy_long(src, self.dp, ml);
             }
             self.dp = self.dp.add(ml);
         }

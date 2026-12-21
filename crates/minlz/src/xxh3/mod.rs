@@ -348,6 +348,17 @@ trait Kernel {
         // SAFETY: the caller checked the unit's features.
         unsafe { Self::stripe(acc, p, k) }
     }
+    /// Adds the stripes of block b to acc, as [`blocks_acc`] does without [`Kernel::SPLIT`].
+    #[inline(always)]
+    unsafe fn block(acc: &mut Self::Acc, b: &[u8; BLOCK]) {
+        for (s, st) in b.as_chunks::<STRIPE>().0.iter().enumerate() {
+            // SAFETY: the caller checked the unit's features; prefetching never faults.
+            unsafe {
+                Self::prefetch(st.as_ptr().wrapping_add(BLOCK));
+                Self::stripe(acc, st, key(8 * s));
+            }
+        }
+    }
     unsafe fn scramble(acc: &mut Self::Acc);
     #[inline(always)]
     unsafe fn prefetch(_p: *const u8) {}
@@ -404,10 +415,7 @@ unsafe fn blocks_acc<K: Kernel>(acc: &mut K::Acc, p: &[u8], n: usize) {
         // SAFETY: the caller checked K's features; prefetching never faults.
         unsafe {
             if !K::SPLIT {
-                for (s, st) in b.as_chunks::<STRIPE>().0.iter().enumerate() {
-                    K::prefetch(st.as_ptr().wrapping_add(BLOCK));
-                    K::stripe(acc, st, key(8 * s));
-                }
+                K::block(acc, b);
                 K::scramble(acc);
                 continue;
             }
