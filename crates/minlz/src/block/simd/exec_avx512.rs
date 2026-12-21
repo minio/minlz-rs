@@ -261,24 +261,25 @@ unsafe fn resolve(
     esc
 }
 
-/// Copies the bytes of an escaped length 33+e after the first 32 from s to p, in 32-byte steps:
-/// (33+e-32+31)>>5 = (e+32)>>5 of them.
+/// Copies the bytes of an escaped length 33+e after the first 32 from s to p (Go
+/// `simdLongRest`): lengths up to 96 take one 64-byte copy and no loop, as the number of
+/// passes of one is hard to predict; longer ones go on in steps of 64 bytes. Each 32 bytes
+/// load after the previous store, as overlapping matches with offsets of 32 to 63 need.
 ///
 /// # Safety
-/// s and p have 33+e bytes and 32 bytes of slack, readable and writable.
+/// s and p have 33+e bytes and 63 bytes after them, readable and writable.
 #[inline]
 #[target_feature(enable = "avx2,bmi2,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,popcnt")]
-unsafe fn copy_tail(mut p: *mut u8, mut s: *const u8, e: usize) {
-    let mut k = (e + 32) >> 5;
-    loop {
-        // SAFETY: the caller's.
-        unsafe {
-            (p, s) = (p.add(32), s.add(32));
-            store32(p, load32(s));
-        }
-        k -= 1;
-        if k == 0 {
-            break;
+unsafe fn copy_tail(p: *mut u8, s: *const u8, e: usize) {
+    // SAFETY: the caller's: each 64 bytes start below 33+e, so they end at most 63 past it.
+    unsafe {
+        store32(p.add(32), load32(s.add(32)));
+        store32(p.add(64), load32(s.add(64)));
+        let mut i = 96;
+        while i < 33 + e {
+            store32(p.add(i), load32(s.add(i)));
+            store32(p.add(i + 32), load32(s.add(i + 32)));
+            i += 64;
         }
     }
 }
@@ -481,9 +482,9 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
         // need, and for delta references with a move.
         //
         // The operations keep the memory rules: they end SLACK bytes before the end of dst,
-        // each store ends at most SLACK bytes past its operation (32 bytes without wide),
-        // literals are readable SLACK bytes past those they use, the escapes are the run's, and
-        // offsets are at most the position, so sources are inside dst.
+        // each store ends at most SLACK bytes past its operation (32 without wide, but for
+        // escaped lengths), literals are readable SLACK bytes past those they use, the escapes
+        // are the run's, and offsets are at most the position, so sources are inside dst.
         macro_rules! delta_ref {
             ($check:literal) => {{
                 // The references use the offset from before this operation, clamped to the
@@ -553,7 +554,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                         // Escaped literal lengths are 33 plus an escape byte; the first 32
                         // literals are stored.
                         // SAFETY: the run has an escape for each literal length of 33, and the
-                        // literals and output of the operation, 33+e bytes, have 32 bytes of
+                        // literals and output of the operation, 33+e bytes, have SLACK bytes of
                         // slack.
                         let e = unsafe { *esc } as usize;
                         esc = unsafe { esc.add(1) };
@@ -633,7 +634,7 @@ unsafe fn exec<const DELTA: bool, const FLAT: bool, const ESC: u8>(
                                 st[3] = 1;
                             }
                             // SAFETY: the run has an escape for each match length code of 33,
-                            // and the match, 33+e bytes from d, has 32 bytes of slack; src is
+                            // and the match, 33+e bytes from d, has SLACK bytes of slack; src is
                             // before d.
                             let e = unsafe { *esc } as usize;
                             esc = unsafe { esc.add(1) };
