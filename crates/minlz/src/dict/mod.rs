@@ -510,11 +510,26 @@ impl Dict {
     pub(crate) fn is(&self, t: &DictTag) -> bool {
         self.inner.serial == t.0
     }
+
+    /// Estimates the memory of the dictionary as a reader parsed it (Go `dictHeld`): the stored
+    /// bytes, also without the comment if it has one, the comment, the content, the tables, and
+    /// the phrase book with the directory of all 65536 entry numbers.
+    pub(crate) fn held(&self) -> usize {
+        let d = &*self.inner;
+        512 + d.stored.len()
+            + d.bare.as_ref().map_or(0, |b| b.len())
+            + d.comment.len()
+            + d.content.buf.len()
+            + d.tables.as_ref().map_or(0, |_| 40 << 10)
+            + d.phrases
+                .as_ref()
+                .map_or(0, |p| p.buf.buf.len() + 4 * p.dir.len())
+    }
 }
 
 /// Tells a dictionary from others (see [`Dict::tag`]): a number that no other dictionary of the
 /// process gets, as 64 bits don't wrap.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DictTag(u64);
 
 fn corrupt() -> Error {

@@ -30,7 +30,9 @@ pub enum Error {
     /// the XXH3-64 hash of a SIMD chunk.  Equivalent to Go `ErrCRC`.
     Crc,
     /// A block's declared or actual uncompressed size, with the content of its dictionary,
-    /// exceeds the configured [`max_block_size`](super::ReaderBuilder::max_block_size).
+    /// exceeds the configured [`max_block_size`](super::ReaderBuilder::max_block_size), or the
+    /// output of [`append_to`](super::Reader::append_to) or
+    /// [`append_decompressed`](super::append_decompressed) would exceed its maximum.
     /// Equivalent to Go `ErrTooLarge`.
     TooLarge,
     /// The stream uses a feature the reader cannot handle: a reserved

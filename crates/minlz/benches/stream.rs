@@ -35,7 +35,9 @@ use std::io::Cursor;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use minlz::Level;
-use minlz::stream::{MtWriterBuilder, ReadSeeker, Reader, WriterBuilder};
+use minlz::stream::{
+    MtWriterBuilder, ReadSeeker, Reader, ReaderBuilder, WriterBuilder, append_decompressed,
+};
 
 fn load_twain() -> Vec<u8> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -150,6 +152,31 @@ fn bench_decode(c: &mut Criterion) {
     g.finish();
 }
 
+/// `stream_decode_into` — `read_exact` into a buffer that holds the output, so each `read`
+/// decodes a block straight into it.
+fn bench_decode_into(c: &mut Criterion) {
+    let twain = load_twain();
+    let sizes: &[(usize, &str)] = &[(100_000, "1e5"), (1_000_000, "1e6")];
+    let levels = [Level::Fastest, Level::Balanced, Level::BalancedSimd];
+
+    let mut g = c.benchmark_group("stream_decode_into");
+    g.measurement_time(Duration::from_secs(8));
+    g.warm_up_time(Duration::from_secs(2));
+    for (n, label) in sizes {
+        let src = expand(&twain, *n);
+        g.throughput(Throughput::Bytes(*n as u64));
+        for &level in &levels {
+            let stream = encode_stream(&src, level);
+            let id = BenchmarkId::new(*label, level_label(level));
+            g.bench_with_input(id, &stream, |b, stream| {
+                let mut out = vec![0; src.len()];
+                b.iter(|| Reader::new(&stream[..]).read_exact(&mut out).unwrap());
+            });
+        }
+    }
+    g.finish();
+}
+
 fn bench_encode_mt(c: &mut Criterion) {
     let twain = load_twain();
     // MT shines on larger inputs.  5e6 ≈ a few blocks per thread on
@@ -205,6 +232,51 @@ fn bench_decode_mt(c: &mut Criterion) {
                     let _ = reader
                         .decode_concurrent(Vec::<u8>::new(), concurrency)
                         .unwrap();
+                });
+            });
+        }
+    }
+    g.finish();
+}
+
+/// `stream_append_mt` — `append_decompressed`, `append_to` and `decode_concurrent` on every core,
+/// the inputs of `stream_decode_mt`, into a `Vec` with room for the output. One reader, reset
+/// for each run, keeps its buffers.
+fn bench_append_mt(c: &mut Criterion) {
+    let twain = load_twain();
+    let sizes: &[(usize, &str)] = &[(5_000_000, "5e6"), (50_000_000, "5e7")];
+    let levels = [Level::SuperFast, Level::Fastest, Level::Balanced];
+    let mut g = c.benchmark_group("stream_append_mt");
+    g.measurement_time(Duration::from_secs(8));
+    g.warm_up_time(Duration::from_secs(2));
+    for (n, label) in sizes {
+        let src = expand(&twain, *n);
+        g.throughput(Throughput::Bytes(*n as u64));
+        for &level in &levels {
+            let stream = encode_stream(&src, level);
+            let mut out = Vec::with_capacity(src.len());
+            let id = BenchmarkId::new(format!("{label}/append_decompressed"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    append_decompressed(&mut out, &stream, None, 0, ReaderBuilder::new()).unwrap();
+                });
+            });
+            let mut r = Reader::new(&stream[..]);
+            let id = BenchmarkId::new(format!("{label}/append_to"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    r.reset(&stream[..]);
+                    r.append_to(&mut out, None, 0).unwrap();
+                });
+            });
+            let id = BenchmarkId::new(format!("{label}/decode_concurrent"), level_label(level));
+            g.bench_function(id, |b| {
+                b.iter(|| {
+                    out.clear();
+                    r.reset(&stream[..]);
+                    r.decode_concurrent(&mut out, 0).unwrap();
                 });
             });
         }
@@ -277,8 +349,10 @@ criterion_group!(
     benches,
     bench_encode,
     bench_decode,
+    bench_decode_into,
     bench_encode_mt,
     bench_decode_mt,
+    bench_append_mt,
     bench_index_seek_random,
 );
 criterion_main!(benches);

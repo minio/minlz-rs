@@ -142,7 +142,7 @@ impl<R: Read + Seek> Reader<R> {
         self.r.seek(SeekFrom::Start(c))?;
         (self.dict, self.want_dict) = (d, false);
         (self.max_block, self.simd) = (s.max_block_size(), s.simd());
-        (self.header_read, self.expect_eof, self.jumped) = (true, true, !exact);
+        (self.header_read, self.started, self.expect_eof, self.jumped) = (true, true, true, !exact);
         self.stream_start = if exact { u..=u } else { 0..=u };
         self.start_at(u);
         Ok(())
@@ -159,7 +159,7 @@ impl<R: Read + Seek> Reader<R> {
         self.simd = true;
         self.max_block = self.max_block_user;
         self.stream_start = 0..=u;
-        (self.header_read, self.expect_eof, self.jumped) = (true, true, true);
+        (self.header_read, self.started, self.expect_eof, self.jumped) = (true, true, true, true);
         // Until the next identifier there is no dictionary, so blocks that use one are corrupt
         // (`SPEC_DICT.md` 3.4: entries of a 0x40 index).
         (self.dict, self.want_dict) = (None, false);
@@ -303,6 +303,10 @@ fn is_dict_missing(e: &io::Error) -> bool {
 /// is only checked to lie between the size decoded from the index entry to there and the
 /// uncompressed offset there.
 ///
+/// A read into a buffer that holds a whole block decodes the block straight into it, and the
+/// reader doesn't keep the block, so a seek back into it goes through the index: the block is
+/// read and decoded again.
+///
 /// `ReadSeeker` implements [`Read`] (forwarded to the inner reader) and
 /// [`Seek`] (interpreted as uncompressed offsets, never compressed).  See
 /// [`ReadSeeker::read_at`] for the [`std::io::Read`] + offset hybrid.
@@ -334,7 +338,7 @@ fn is_dict_missing(e: &io::Error) -> bool {
 /// ```
 pub struct ReadSeeker<R: Read + Seek> {
     /// Its `seeking` holds the index.
-    reader: Reader<R>,
+    pub(super) reader: Reader<R>,
 }
 
 impl<R: Read + Seek> ReadSeeker<R> {
@@ -491,12 +495,14 @@ impl<R: Read + Seek> ReadSeeker<R> {
 
         // Inside the current block, or at its end where the source already is. Before the reader
         // has read from the source, the source may be anywhere: with `ignore_stream_id` it has
-        // `header_read` from the start, so it also needs a decoded block.
+        // `header_read` from the start, so it must also hold a block or be past offset 0. An
+        // index jump, a skip that ends at a block boundary, or a block read straight into the
+        // caller's buffer, leaves no decoded block with the source at the next chunk.
         let block_start = self.reader.block_start;
         let block_end = block_start + self.reader.decoded.len() as u64;
         if in_block
             && self.reader.header_read
-            && !self.reader.decoded.is_empty()
+            && (!self.reader.decoded.is_empty() || block_start > 0)
             && (block_start..=block_end).contains(&abs_off)
         {
             self.reader.decoded_pos = (abs_off - block_start) as usize;
@@ -600,9 +606,10 @@ impl<R: Read + Seek> Seek for ReadSeeker<R> {
     /// * [`SeekFrom::End`] — relative to `index.total_uncompressed`;
     ///   requires the latter to be known (not `-1`).
     ///
-    /// Fast path: when the target lands inside the currently-decoded
-    /// block, no underlying I/O is performed — the read position is
-    /// adjusted in place.
+    /// Fast path: when the target lands inside the decoded block, or at
+    /// the position the source is already at, as at the end of the block
+    /// or after an earlier seek, the source isn't sought — the read
+    /// position is adjusted in place.
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.seek_uncompressed(pos)
     }

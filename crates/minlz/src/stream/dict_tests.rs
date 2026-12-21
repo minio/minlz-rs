@@ -30,6 +30,7 @@ use super::format::{
 };
 use super::{
     Error, MIN_USER_NON_SKIPPABLE_CHUNK, MtWriterBuilder, Reader, ReaderBuilder, WriterBuilder,
+    append_decompressed,
 };
 use crate::Error as BlockError;
 use crate::block::{self, Level};
@@ -241,7 +242,8 @@ pub(super) fn reader<'a>(stream: &'a [u8], dicts: &[Dict]) -> Reader<&'a [u8]> {
 }
 
 /// Checks that `stream` decodes to `want` with `dicts` from the application: with Read,
-/// decode_concurrent, and skips past blocks they don't decode (Go `testDictRead`).
+/// decode_concurrent, append_decompressed, append_to, and skips past blocks they don't decode
+/// (Go `testDictRead`).
 fn check_read(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
     let mut got = Vec::new();
     let res = reader(stream, dicts).read_to_end(&mut got);
@@ -257,6 +259,20 @@ fn check_read(name: &str, stream: &[u8], want: &[u8], dicts: &[Dict]) {
         let res = reader(stream, dicts).decode_concurrent(&mut got, threads);
         res.unwrap_or_else(|e| panic!("{name}: decode_concurrent({threads}): {e}"));
         assert!(got == want, "{name}: decode_concurrent({threads})");
+    }
+    let mut got = Vec::new();
+    let b = ReaderBuilder::new().dicts(dicts.iter().cloned());
+    append_decompressed(&mut got, stream, None, 4, b)
+        .unwrap_or_else(|e| panic!("{name}: append_decompressed: {e}"));
+    assert!(got == want, "{name}: append_decompressed");
+    // After reset, append_to decodes SIMD blocks with a dictionary in the buffers it kept.
+    let mut r = reader(stream, dicts);
+    for api in ["append_to", "append_to after reset"] {
+        r.reset(stream);
+        let mut got = Vec::new();
+        r.append_to(&mut got, None, 4)
+            .unwrap_or_else(|e| panic!("{name}: {api}: {e}"));
+        assert!(got == want, "{name}: {api}");
     }
     for off in [want.len() / 3, want.len().saturating_sub(1)] {
         let mut r = reader(stream, dicts);
@@ -293,8 +309,9 @@ pub(super) fn is_missing(e: &io::Error, id: u64) -> bool {
         && matches!(stream_err(e), Some(&Error::DictMissing(m)) if m == id)
 }
 
-/// Checks that Read, decode_concurrent and Skip of `stream` fail as `want` says, with readers of
-/// `builder` (Go `testDictErr`). Skips don't decode the blocks they skip, but check the chunks.
+/// Checks that Read, decode_concurrent, append_to, append_decompressed and Skip of `stream` fail
+/// as `want` says, with readers of `builder` (Go `testDictErr`). Skips don't decode the blocks
+/// they skip, but check the chunks.
 pub(super) fn check_err(
     name: &str,
     stream: &[u8],
@@ -307,6 +324,11 @@ pub(super) fn check_err(
         (
             "decode_concurrent",
             r().decode_concurrent(io::sink(), 2).map(drop),
+        ),
+        ("append_to", r().append_to(&mut Vec::new(), None, 2)),
+        (
+            "append_decompressed",
+            append_decompressed(&mut Vec::new(), stream, None, 2, builder()),
         ),
         ("skip", r().skip(1 << 40)),
     ] {
