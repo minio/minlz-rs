@@ -361,13 +361,13 @@ are ports of Go's encoder options; Go's README has their measurements.
 `mz tune` finds the options and block size that decompress your data
 fastest for their size, on the CPU it runs on, as Go's `mz tune` does:
 
-```
+```text
 mz tune [options] <input...>
 ```
 
 For example, on silesia.tar on a Ryzen 9 9950X, which took 14 minutes:
 
-```
+```text
 $ mz tune silesia.tar
 Tuning on 128.00 MiB of silesia.tar, in blocks of 8M down to 1M. Decoders: AVX-512, timed on CPU 4.
 Keep the machine otherwise idle until tuning is done: other work skews the timings.
