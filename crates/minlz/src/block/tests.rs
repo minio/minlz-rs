@@ -1763,7 +1763,7 @@ fn encode_chunk_body_reuses_dirty_buffer() {
 fn decode_chunk_body_to_slice() {
     let src: Vec<u8> = (0..3000).map(|i| (i / 7 % 11) as u8).collect();
     let mut body = Vec::new();
-    let n = encode_chunk_body(&mut body, 0, &src, Level::Balanced).unwrap();
+    let n = encode_chunk_body(&mut body, 0, &src, Level::Balanced, &EncodeOptions::new()).unwrap();
     assert!(n > 0);
     for cut in [n, n - 1, n / 2] {
         let b = &body[..cut];
