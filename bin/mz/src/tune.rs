@@ -1599,14 +1599,13 @@ fn tune_command(p: &Point, inputs: &[String]) -> String {
     if p.steps != Steps::default() {
         cmd.push(format!("-enc.opts={}", p.steps));
     }
-    // Options end at the first input, unless it reads as one. tune opens "-" as a file, which
-    // mz c takes as stdin.
-    for (i, input) in inputs.iter().enumerate() {
-        let input = if input == "-" { "./-" } else { input };
-        if i == 0 && input.starts_with('-') {
-            cmd.push("--".into());
-        }
-        cmd.push(shell_arg(input));
+    // mz c also reads options after an input, so -- goes first if any input reads as one: a
+    // file named -rm would remove the input. tune opens "-" as a file, which mz c takes as stdin.
+    if inputs.iter().any(|i| i != "-" && i.starts_with('-')) {
+        cmd.push("--".into());
+    }
+    for input in inputs {
+        cmd.push(shell_arg(if input == "-" { "./-" } else { input }));
     }
     cmd.join(" ")
 }
@@ -1655,24 +1654,28 @@ fn glob(dir: &str, elems: &[&str], out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else {
         return;
     };
-    let mut names: Vec<(String, bool)> = entries
+    // Each name, whether it is a directory, and whether it is one but not a link to one.
+    let mut names: Vec<(String, bool, bool)> = entries
         .filter_map(Result::ok)
         .map(|d| {
+            let real = d.file_type().is_ok_and(|t| t.is_dir());
             (
                 d.file_name().to_string_lossy().into_owned(),
                 d.path().is_dir(),
+                real,
             )
         })
         .collect();
     names.sort();
     if e == "**" {
         glob(dir, rest, out);
-        for (name, _) in names.iter().filter(|n| n.1) {
+        // Not into links, as Go's filepath.Walk: a link to a directory above would never end.
+        for (name, ..) in names.iter().filter(|n| n.2) {
             glob(&format!("{dir}{name}/"), elems, out);
         }
         return;
     }
-    for (name, is_dir) in names {
+    for (name, is_dir, _) in names {
         if !matches(e, &name) {
             continue;
         }
@@ -1863,7 +1866,13 @@ mod tests {
             (
                 p(Level::UltraSimd, 1 << 20, none),
                 &["-", "-x"],
-                "mz c -ultra -bs=1M ./- -x".into(),
+                "mz c -ultra -bs=1M -- ./- -x".into(),
+            ),
+            // mz c reads options after an input too: a file named -rm would remove a.
+            (
+                p(Level::BalancedSimd, 8 << 20, none),
+                &["a", "-rm"],
+                "mz c -2 -bs=8M -- a -rm".into(),
             ),
             // mz c reads options up to the first input.
             (
@@ -2081,6 +2090,29 @@ mod tests {
         assert_eq!(got("s*/?.txt").unwrap(), ["sub/d.txt"]);
         assert!(got("*.none").is_err());
         assert_eq!(got("plain").unwrap(), ["plain"]);
+        // ** doesn't follow a link to a directory, which here would loop.
+        let up = dir.join("sub/up");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&dir, &up);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&dir, &up);
+        #[cfg(not(any(unix, windows)))]
+        let linked: io::Result<()> = Err(io::ErrorKind::Unsupported.into());
+        match linked {
+            Ok(()) => {
+                let want = ["a.txt", "b.txt", "sub/d.txt", "sub/deep/e.txt"];
+                assert_eq!(got("**/*.txt").unwrap(), want);
+                assert_eq!(
+                    got("sub/up/?.txt").unwrap(),
+                    ["sub/up/a.txt", "sub/up/b.txt"]
+                );
+                #[cfg(windows)]
+                std::fs::remove_dir(&up).unwrap();
+                #[cfg(not(windows))]
+                std::fs::remove_file(&up).unwrap();
+            }
+            Err(e) => eprintln!("link skipped: {e}"),
+        }
         for f in files {
             std::fs::remove_file(dir.join(f)).unwrap();
         }
