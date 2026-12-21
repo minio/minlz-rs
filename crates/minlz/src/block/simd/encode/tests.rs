@@ -1615,6 +1615,39 @@ fn ultra_emit_min_match() {
     }
 }
 
+/// A match that no_overlap splits keeps the multiple of its offset as the repeat offset when its
+/// last piece ends a chunk, which can't start with an operation of no bytes to set it back.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn ultra_split_ends_chunk() {
+    // Each match takes 3 operations: 40 bytes, 160 at offset 80, and none at 40. The 32768th,
+    // which ends the first chunk, is a piece of 160 bytes.
+    let mut src = Rng(1).random(40);
+    for i in 40..40 + 11000 * 200 {
+        src.push(src[i - 40]);
+    }
+    let seqs: Vec<_> = (0..11000)
+        .map(|i| Seq {
+            ll: if i == 0 { 40 } else { 0 },
+            off: 40,
+            ml: 200,
+        })
+        .collect();
+    let mut block = vec![0; max_encoded_len(src.len()).unwrap()];
+    let mut e = Encoder::new(&mut block[1..]);
+    e.opts = EncodeOptions::new().no_overlap(3);
+    e.reset(&src, 0, 0);
+    e.emit_ultra(&src, &seqs);
+    e.end_chunk();
+    let (size, chunks) = (e.finish(), e.chunks);
+    let got = decode_simd_block_strict(&block[..size + 1]);
+    assert!(
+        chunks == 2 && got.as_ref() == Ok(&src),
+        "block in {chunks} chunks: {:?}",
+        got.err()
+    );
+}
+
 /// TestUltraMatchToEnd parses blocks that end in a run which also occurs shortly before, so the
 /// 3-byte hash and the tree both find a match to the end of the block. Under Miri, it checks the
 /// unchecked loads of the 3-byte hash, which simd_encode_short doesn't reach.

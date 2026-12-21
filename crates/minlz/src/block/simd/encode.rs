@@ -368,7 +368,7 @@ pub(crate) struct Encoder<'a, Sk = ()> {
     pub(super) budget: bool,
     split_cost: isize,
     /// Where the current chunk starts.
-    chunk_pos: usize,
+    pub(super) chunk_pos: usize,
     /// Set when a delta literal of the chunk references an offset that the no-overlap flag would
     /// raise.
     delta_short: bool,

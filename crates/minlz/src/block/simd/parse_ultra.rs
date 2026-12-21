@@ -250,7 +250,14 @@ impl<'a, Sk: Sink> Encoder<'a, Sk> {
                     self.align.add(base + n, ml - n, rep_after(off, ml));
                 }
             }
-            debug_assert_eq!(self.rep, rep_after(off, ml), "ultra: repeat offset");
+            // A split match whose last piece ends a chunk keeps the multiple of its offset: the new
+            // chunk can't start with an operation of no bytes to set it back.
+            debug_assert!(
+                self.rep == rep_after(off, ml) || self.pos == self.chunk_pos,
+                "ultra: repeat offset {}, parsed {}",
+                self.rep,
+                rep_after(off, ml)
+            );
             lit = anchor;
         }
         if lit < src.len() {
