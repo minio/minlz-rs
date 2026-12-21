@@ -465,7 +465,8 @@ fn run(f: Flags, inputs: &[String], cpu_off: u32) -> io::Result<()> {
     }
     let levels: Vec<Level> = t.names.iter().map(|n| n.0).collect();
     let (rows, base) = t.tune(&levels)?;
-    t.print(&rows, &base, &inputs);
+    // The example compresses the first input, as mz c takes one.
+    t.print(&rows, &base, &inputs[0]);
     Ok(())
 }
 
@@ -1510,8 +1511,8 @@ impl Tuner {
         }
     }
 
-    /// Prints the points, against base, and how to compress inputs with one of them.
-    fn print(&self, front: &[Point], base: &Point, inputs: &[String]) {
+    /// Prints the points, against base, and how to compress input with one of them.
+    fn print(&self, front: &[Point], base: &Point, input: &str) {
         let mut s = format!("\n{:<6} {:>8} {:>8}", "level", "size", "+size");
         for tier in &self.tiers {
             s += &format!(" {:>15}", format!("decode {tier}").trim());
@@ -1545,7 +1546,7 @@ impl Tuner {
         // The third row usually carries options, without costing much size.
         s += &format!(
             "\nTo use a row, copy its last column into mz c, leaving -enc.opts out for (none), for example:\n$ {}\n",
-            tune_command(&front[front.len().min(3) - 1], inputs)
+            tune_command(&front[front.len().min(3) - 1], input)
         );
         print!("{s}");
     }
@@ -1580,8 +1581,8 @@ fn human_size(b: usize) -> String {
     }
 }
 
-/// The mz c command that compresses inputs as p does, as a shell takes it.
-fn tune_command(p: &Point, inputs: &[String]) -> String {
+/// The mz c command that compresses input as p does, as a shell takes it.
+fn tune_command(p: &Point, input: &str) -> String {
     // Not the level as given: it can be an alias that mz c doesn't take.
     let level = match p.level {
         Level::SuperFastSimd => "xfast",
@@ -1599,14 +1600,12 @@ fn tune_command(p: &Point, inputs: &[String]) -> String {
     if p.steps != Steps::default() {
         cmd.push(format!("-enc.opts={}", p.steps));
     }
-    // mz c also reads options after an input, so -- goes first if any input reads as one: a
-    // file named -rm would remove the input. tune opens "-" as a file, which mz c takes as stdin.
-    if inputs.iter().any(|i| i != "-" && i.starts_with('-')) {
+    // Options end at the input, unless it reads as one. tune opens "-" as a file, which mz c
+    // takes as stdin.
+    if input != "-" && input.starts_with('-') {
         cmd.push("--".into());
     }
-    for input in inputs {
-        cmd.push(shell_arg(if input == "-" { "./-" } else { input }));
-    }
+    cmd.push(shell_arg(if input == "-" { "./-" } else { input }));
     cmd.join(" ")
 }
 
@@ -1851,48 +1850,49 @@ mod tests {
         };
         let p = |level, bs, steps| Point::new(level, steps, bs);
         let none = Steps::default();
-        for (p, inputs, want) in [
+        for (p, input, want) in [
             (
                 p(Level::BalancedSimd, 8 << 20, none),
-                &["silesia.tar"][..],
+                "silesia.tar",
                 "mz c -2 -bs=8M silesia.tar".to_string(),
             ),
             (
                 p(Level::SuperFastSimd, 64 << 10, st),
-                &["a", "b"],
-                "mz c -xfast -bs=64K -enc.opts=split=1,shape a b".into(),
+                "a",
+                "mz c -xfast -bs=64K -enc.opts=split=1,shape a".into(),
             ),
             // tune opens "-" as a file, which mz c takes as stdin.
             (
                 p(Level::UltraSimd, 1 << 20, none),
-                &["-", "-x"],
-                "mz c -ultra -bs=1M -- ./- -x".into(),
+                "-",
+                "mz c -ultra -bs=1M ./-".into(),
             ),
-            // mz c reads options after an input too: a file named -rm would remove a.
-            (
-                p(Level::BalancedSimd, 8 << 20, none),
-                &["a", "-rm"],
-                "mz c -2 -bs=8M -- a -rm".into(),
-            ),
-            // mz c reads options up to the first input.
+            // Options end at the input, unless it reads as one.
             (
                 p(Level::FastestSimd, 1 << 20, none),
-                &["-x", "-y"],
-                "mz c -1 -bs=1M -- -x -y".into(),
+                "-x",
+                "mz c -1 -bs=1M -- -x".into(),
             ),
             (
                 p(Level::SmallestSimd, 1 << 20, none),
-                &["a b", "a$b", "it's", "dir/f-1.2_x+y,z@h:p"],
-                format!(
-                    "mz c -3 -bs=1M {} dir/f-1.2_x+y,z@h:p",
-                    quote(r"'a b' 'a$b' 'it'\''s'", r#""a b" "a$b" "it's""#)
-                ),
+                "a b",
+                format!("mz c -3 -bs=1M {}", quote("'a b'", r#""a b""#)),
             ),
         ] {
-            let inputs: Vec<String> = inputs.iter().map(|s| s.to_string()).collect();
-            assert_eq!(tune_command(&p, &inputs), want, "{inputs:?}");
+            assert_eq!(tune_command(&p, input), want, "{input:?}");
         }
-        assert_eq!(shell_arg(r"C:\data\x"), quote(r"'C:\data\x'", r"C:\data\x"));
+        for (s, posix, windows) in [
+            ("a$b", "'a$b'", r#""a$b""#),
+            ("it's", r"'it'\''s'", r#""it's""#),
+            (
+                "dir/f-1.2_x+y,z@h:p",
+                "dir/f-1.2_x+y,z@h:p",
+                "dir/f-1.2_x+y,z@h:p",
+            ),
+            (r"C:\data\x", r"'C:\data\x'", r"C:\data\x"),
+        ] {
+            assert_eq!(shell_arg(s), quote(posix, windows), "{s:?}");
+        }
     }
 
     /// Go's `TestTuneFrontier`: of the same blocks, the point with the fewest options, and a
