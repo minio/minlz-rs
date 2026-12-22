@@ -22,6 +22,12 @@ use std::os::unix::fs::symlink;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file as symlink;
 use std::path::{Path, PathBuf};
+
+/// Other targets, such as wasm32-wasip1, skip the cases with symlinks.
+#[cfg(not(any(unix, windows)))]
+fn symlink(_: impl AsRef<Path>, _: impl AsRef<Path>) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -889,13 +895,16 @@ fn block_stdin_oversize_fails_without_buffering_all() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn mz");
-    let mut stdin = child.stdin.take().unwrap();
-    let chunk = vec![0u8; 1 << 20];
-    let mut written = 0usize;
-    while written < 128 << 20 && stdin.write_all(&chunk).is_ok() {
-        written += chunk.len();
-    }
-    drop(stdin);
+    // stdin closes at the end of the block.
+    let written = {
+        let mut stdin = child.stdin.take().unwrap();
+        let chunk = vec![0u8; 1 << 20];
+        let mut written = 0usize;
+        while written < 128 << 20 && stdin.write_all(&chunk).is_ok() {
+            written += chunk.len();
+        }
+        written
+    };
     assert!(!child.wait().unwrap().success());
     assert!(
         written < 32 << 20,
@@ -912,14 +921,17 @@ fn block_decompress_stdin_oversize_fails_without_buffering_all() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn mz");
-    let mut stdin = child.stdin.take().unwrap();
-    // Zeros form a valid literal block (0x00, size 0), so only a read bound can stop it.
-    let chunk = vec![0u8; 1 << 20];
-    let mut written = 0usize;
-    while written < 128 << 20 && stdin.write_all(&chunk).is_ok() {
-        written += chunk.len();
-    }
-    drop(stdin);
+    // stdin closes at the end of the block.
+    let written = {
+        let mut stdin = child.stdin.take().unwrap();
+        // Zeros form a valid literal block (0x00, size 0), so only a read bound can stop it.
+        let chunk = vec![0u8; 1 << 20];
+        let mut written = 0usize;
+        while written < 128 << 20 && stdin.write_all(&chunk).is_ok() {
+            written += chunk.len();
+        }
+        written
+    };
     assert!(!child.wait().unwrap().success());
     assert!(
         written < 32 << 20,

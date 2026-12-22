@@ -19,8 +19,8 @@ use minlz::EncodeOptions;
 type Setter = fn(EncodeOptions, u8) -> EncodeOptions;
 
 /// The keys of `--enc.opts`, the largest step of each (0 for an option without steps), and the
-/// setter of its step. Of `bigchunks` and `smallchunks`, the setters keep the last one on.
-const KEYS: [(&str, u8, Setter); 13] = [
+/// setter of its step.
+pub const KEYS: [(&str, u8, Setter); 13] = [
     ("noov", 3, EncodeOptions::no_overlap),
     ("split", 2, EncodeOptions::split_long),
     ("maxlen", 3, EncodeOptions::max_length),
@@ -36,10 +36,68 @@ const KEYS: [(&str, u8, Setter); 13] = [
     ("lits", 0, |o, n| o.literals_only(n > 0)),
 ];
 
+/// The indexes in [`KEYS`] of `bigchunks` and `smallchunks`, which exclude each other.
+const CHUNK_KEYS: [usize; 2] = [10, 11];
+
+/// A step of each option of [`KEYS`], 0 for off (Go's `encSteps`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Steps(pub [u8; KEYS.len()]);
+
+impl Steps {
+    /// Sets option i to step n. A chunk size that is on turns the other off, as the library
+    /// takes the last.
+    pub fn set(&mut self, i: usize, n: u8) {
+        self.0[i] = n;
+        if let Some(j) = CHUNK_KEYS.iter().position(|&k| k == i)
+            && n > 0
+        {
+            self.0[CHUNK_KEYS[1 - j]] = 0;
+        }
+    }
+
+    /// The options of the steps.
+    pub fn opts(self) -> EncodeOptions {
+        KEYS.iter()
+            .zip(self.0)
+            .filter(|&(_, n)| n > 0)
+            .fold(EncodeOptions::new(), |o, ((_, _, set), n)| set(o, n))
+    }
+
+    /// How many options the steps set, and the sum of their steps.
+    pub fn count(self) -> (usize, usize) {
+        let on = self.0.iter().filter(|&&n| n > 0);
+        (on.clone().count(), on.map(|&n| usize::from(n)).sum())
+    }
+}
+
+/// The steps as `--enc.opts` takes them, or `(none)`.
+impl std::fmt::Display for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s: Vec<String> = KEYS
+            .iter()
+            .zip(self.0)
+            .filter(|&(_, n)| n > 0)
+            .map(|((key, max, _), n)| match max {
+                0 => key.to_string(),
+                _ => format!("{key}={n}"),
+            })
+            .collect();
+        match s.is_empty() {
+            true => f.write_str("(none)"),
+            false => f.write_str(&s.join(",")),
+        }
+    }
+}
+
 /// Parses an `--enc.opts` value, such as `split=1,ent=2,shape`, as Go's `parseEncOpts`: a key
 /// alone is step 1, and a key may be given once.
 pub fn parse(s: &str) -> Result<EncodeOptions, String> {
-    let (mut opts, mut seen) = (EncodeOptions::new(), 0u16);
+    parse_steps(s).map(Steps::opts)
+}
+
+/// [`parse`], returning the steps.
+pub fn parse_steps(s: &str) -> Result<Steps, String> {
+    let (mut steps, mut seen) = (Steps::default(), 0u16);
     for kv in s.split(',').map(str::trim).filter(|kv| !kv.is_empty()) {
         let (k, v) = match kv.split_once('=') {
             Some((k, v)) => (k.trim(), Some(v.trim())),
@@ -53,8 +111,7 @@ pub fn parse(s: &str) -> Result<EncodeOptions, String> {
             return Err(format!("{k} given twice"));
         }
         seen |= 1 << i;
-        let (_, max, set) = KEYS[i];
-        let top = max.max(1);
+        let top = KEYS[i].1.max(1);
         let n = match v {
             None => 1,
             // Go's strconv.ParseUint takes no sign.
@@ -64,9 +121,9 @@ pub fn parse(s: &str) -> Result<EncodeOptions, String> {
                 .filter(|&n| n <= top && !v.starts_with('+'))
                 .ok_or_else(|| format!("{kv}: must be 0 to {top}"))?,
         };
-        opts = set(opts, n);
+        steps.set(i, n);
     }
-    Ok(opts)
+    Ok(steps)
 }
 
 #[cfg(test)]
@@ -121,6 +178,25 @@ mod tests {
         ] {
             assert_eq!(parse(s), want.map_err(String::from), "{s:?}");
         }
+    }
+
+    /// Steps print as `--enc.opts` takes them, in the order of [`KEYS`].
+    #[test]
+    fn steps_print_as_parsed() {
+        assert_eq!(CHUNK_KEYS.map(|i| KEYS[i].0), ["bigchunks", "smallchunks"]);
+        assert_eq!(Steps::default().to_string(), "(none)");
+        for s in [
+            "split=1,shape",
+            "noov=3,ent=6,near,minmatch=5,smallchunks",
+            "lits",
+        ] {
+            let st = parse_steps(s).unwrap();
+            assert_eq!(
+                (st.to_string(), st.opts()),
+                (s.to_string(), parse(s).unwrap())
+            );
+        }
+        assert_eq!(parse_steps("split=2,ent=3,shape").unwrap().count(), (3, 6));
     }
 
     /// The largest step of each key is the library's.

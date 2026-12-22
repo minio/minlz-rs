@@ -29,8 +29,10 @@ for random access).  The format is specified in the Go repository's
   `UltraSimd` (9), the first three also with delta literals.  See
   [SIMD blocks](#simd-blocks) and [Ultra levels](#ultra-levels).
 - **SIMD decoding** — AVX-512 or AVX2 on x86-64 and NEON on aarch64,
-  picked at runtime by CPU feature detection, with portable code on
-  every other target.
+  picked at runtime by CPU feature detection, and SIMD128 on wasm32
+  when built with `-C target-feature=+simd128` (see
+  [WebAssembly](#webassembly)), with portable code on every other
+  target.
 - **Block codec** — `encode` / `decode` / `try_encode` / `append_encoded`
   / `append_decoded` / `decoded_len` / `is_minlz` / `max_encoded_len`.
   Blocks are capped at 8 MiB per the spec.  The decoders read classic
@@ -54,7 +56,7 @@ for random access).  The format is specified in the Go repository's
 - **CRC32C and XXH3** — CRC32C is hardware-accelerated on x86_64
   (SSE4.2) and aarch64 (CRC32 extension), with a portable table
   fallback.  XXH3-64 is built in (AVX-512, AVX2 or SSE2 on x86_64,
-  NEON on aarch64), so the crate has no dependencies.
+  NEON on aarch64, SIMD128 on wasm32), so the crate has no dependencies.
 - **Safe public API** — no public function is `unsafe`, but the hot
   paths use `unsafe` inside: the classic block decoder and encoders, the
   SIMD encoders' parsers (unchecked loads with `debug_assert!`ed
@@ -352,6 +354,109 @@ A step out of range is an `InvalidInput` error, at any level.  Of
 `big_chunks` and `small_chunks`, the last one turned on applies.  These
 are ports of Go's encoder options; Go's README has their measurements.
 `mz c --enc.opts` takes them as Go's `mz` does.
+
+<details>
+<summary>Finding the options for your data with <code>mz tune</code></summary>
+
+`mz tune` finds the options and block size that decompress your data
+fastest for their size, on the CPU it runs on, as Go's `mz tune` does:
+
+```text
+mz tune [options] <input...>
+```
+
+For example, on silesia.tar on a Ryzen 9 9950X, which took 14 minutes:
+
+```text
+$ mz tune silesia.tar
+Tuning on 128.00 MiB of silesia.tar, in blocks of 8M down to 1M. Decoders: AVX-512, timed on CPU 4.
+Keep the machine otherwise idle until tuning is done: other work skews the timings.
+Enter stops the search and prints the table of the steps taken so far.
+
+level 2, step 1a: shape, size +0.22%, decode +8.6% (+0.22%, +4.4% this step)
+level 2, step 1b: split=1, size +0.50%, decode +10.2% (+0.50%, +5.1% this step)
+level 2, step 2a (from 1b): split=1,shape, size +0.73%, decode +12.8% (+0.23%, +2.4% this step)
+level 2, step 2b (from 1a): near,shape, size +0.82%, decode +13.1% (+0.60%, +4.6% this step)
+...
+
+level      size    +size          decode  +decode      encode  -bs  -enc.opts
+2        32.89%   +0.00%       7894 MB/s    +0.0%    313 MB/s   8M  (none)
+2        32.96%   +0.22%       8173 MB/s    +3.5%    309 MB/s   8M  shape
+2        33.13%   +0.73%       8581 MB/s    +8.7%    286 MB/s   8M  split=1,shape
+2        33.44%   +1.69%       9117 MB/s   +15.5%    264 MB/s   8M  split=1,maxlen=2,near,shape,bigchunks
+2        35.06%   +6.60%      10406 MB/s   +31.8%    273 MB/s   8M  noov=2,split=2,ent=2,near,shape,minmatch=2,bigchunks
+2        37.84%  +15.07%      11956 MB/s   +51.5%    269 MB/s   8M  noov=3,split=2,ent=3,near,shape,backref=1,minmatch=2,bigchunks
+2        41.58%  +26.44%      14008 MB/s   +77.5%    286 MB/s   8M  noov=3,split=2,ent=4,near,shape,minmatch=3,bigchunks
+2        48.85%  +48.54%      17141 MB/s  +117.1%    182 MB/s   4M  noov=2,split=2,ent=5,near,minmatch=4
+
+To use a row, copy its last column into mz c, leaving -enc.opts out for (none), for example:
+$ mz c -2 -bs=8M -enc.opts=split=1,shape silesia.tar
+```
+
+It takes the first 128 MiB of the input (`-sample`, 0 for all of it)
+and, for each level, starts without options in blocks of `-bs` (8 MiB).
+It then takes one step at a time: an option step, or half the block
+size, down to `-bs.min` (1 MiB).  Each step is the one that gains the
+most decompression speed for its size, timed against the step before,
+until no step gains `-min` percent (2).  A step that gains it, or nearly
+does, is timed again at once, in `-passes` (2) in all, each keeping its
+best speed, as the best of many timings is often a lucky one.  It also
+drops options that stopped paying, and follows the best `-beam` (2)
+combinations at a time.  Their lines name them 1a, 1b and so on:
+`step 2a (from 1b)` continues 1b, and a step without `from` continues
+the one of its letter.  When it stops, it says why: no step gained
+`-min` percent (with the most one did), or the steps that did didn't
+when timed again (with both timings), and whether steps were left out
+by `-max`.
+
+At the end it times the encodings that no other beats on both size and
+speed again, and prints the fastest within a size cost over the
+smallest of 0.25, 0.5, 1, 2, 4, 8, 16 and 32% and `-max` (50%).  The
+first row can already carry options, where they make the output
+smaller.  `+size` and `+decode` are against the level without options
+(the smallest, with more levels), also when it isn't a row.  Of
+encodings with the same output, it shows the one with the fewest
+options.  Enter stops the search and prints the table of the steps
+taken so far, where Go's takes Ctrl-C; Ctrl-C exits.  Leave the machine
+otherwise idle while it runs: other work skews the timings.
+
+Each row is a complete setting: use the level, `-bs` and `-enc.opts` of
+a row with `mz c`, without `-enc.opts` for `(none)`, for example
+`mz c -2 -bs=2M -enc.opts=split=1,maxlen=3,shape file`, or the matching
+`EncodeOptions`.
+
+| Option     | Default | Meaning                                                                                           |
+|------------|---------|---------------------------------------------------------------------------------------------------|
+| `-level`   | 2       | Levels to tune: xfast, 1, 2, 3 or ultra, comma-separated, as the options of `mz c`.               |
+| `-bs`      | 8M      | The largest block size.                                                                           |
+| `-bs.min`  | 1M      | The smallest block size to try.                                                                   |
+| `-sample`  | 128M    | How much of the input to tune on. 0 takes all of it.                                              |
+| `-tiers`   |         | Decoders to time: avx512, avx2. By default the one this CPU uses.                                 |
+| `-min`     | 2       | The least decompression speed gain in percent a step must give.                                   |
+| `-max`     | 50      | The largest size increase in percent to try.                                                      |
+| `-time`    | 125ms   | The least time of each timing sample. Longer is more precise.                                     |
+| `-passes`  | 2       | Times a step that gains `-min`, or nearly does, is timed. 1 times each step once.                 |
+| `-beam`    | 2       | Combinations to climb from at a time. More can find options that only pay together, in more time. |
+| `-cpu`     | all     | Threads to compress with.                                                                         |
+| `-all`     |         | Print every encoding that no other beats, not only the fastest within each size cost.             |
+| `-q`, `-v` |         | Don't print progress, or print every step tried.                                                  |
+
+Speeds are per thread: decompression is timed on one, which Windows and
+Linux keep on one CPU for the whole run, and compression sums the time
+of its threads.  Data decompressed on other CPUs may favor other
+options: `-tiers avx512,avx2` tunes for both x86-64 decoders, and
+`mz tune` built for wasm32 tunes for the runtime that runs it (see
+[WebAssembly](#webassembly)).
+
+The options as `-enc.opts` keys: `noov=0-3` (`no_overlap`), `split=0-2`
+(`split_long`), `maxlen=0-3` (`max_length`), `ent=0-6`
+(`entropy_limit`), `opcost=0-4` (`op_cost`), `near` (`near_align`),
+`shape` (`shape_tables`), `backref=0-3` (`limit_back_ref`),
+`minmatch=0-5` (`min_match`), `nodelta` (`delta(false)`), `bigchunks`,
+`smallchunks` and `lits` (`literals_only`).  A key alone is step 1.  Of
+`bigchunks` and `smallchunks`, the last applies.
+
+</details>
 
 ## Dictionaries
 
@@ -945,6 +1050,128 @@ and with its pending [PR #35](https://github.com/zeebo/xxh3/pull/35),
 which speeds up its AVX2 and AVX-512 loops.  The XXH3 figures are
 AVX-512; on AVX2, Rust is 0.97–0.99× of master and 0.91–0.96× of #35.
 
+#### WebAssembly
+
+The crate builds for `wasm32` targets.  Built with
+`RUSTFLAGS="-C target-feature=+simd128"`, it uses SIMD128 for the SIMD
+blocks' operation loops and entropy-coding kernels, and for XXH3;
+current browsers, Node.js and wasmtime all run SIMD128.  On the
+real-world files, SIMD blocks decode at 3.9–4.8 GB/s in V8 and
+wasmtime, 0.4× native speed and 2.0–2.6× faster than Snappy; classic
+blocks decode slower than Snappy there, so prefer SIMD blocks in wasm.
+
+<details>
+<summary><b>WebAssembly benchmarks</b></summary>
+
+The `cross_codec` harness built with SIMD128 for `wasm32-wasip1`, in V8
+(Node.js 22.19) and wasmtime 53 on the same CPU, in MB/s.  zstd is left
+out: it is C, and building it for wasm needs a WASI C toolchain.
+
+**Snappy benchmark set, geomean across 11 files**
+
+| Codec                | Avg ratio | V8 encode | V8 decode | wasmtime encode | wasmtime decode |
+|----------------------|----------:|----------:|----------:|----------------:|----------------:|
+| **minlz-1**          | **2.78x** |   **859** | **1 634** |         **851** |       **1 381** |
+| **minlz-2**          | **3.12x** |   **587** | **1 572** |         **570** |       **1 264** |
+| **minlz-3**          | **3.40x** |    **93** | **1 590** |          **76** |       **1 325** |
+| **minlz-simd-xfast** | **3.07x** | **1 273** | **4 644** |       **1 267** |       **5 080** |
+| **minlz-simd-1**     | **3.41x** | **1 007** | **3 910** |         **996** |       **4 170** |
+| **minlz-simd-2**     | **3.62x** |   **610** | **3 682** |         **609** |       **3 925** |
+| **minlz-simd-3**     | **3.95x** |   **123** | **4 310** |         **117** |       **4 608** |
+| snappy               |     2.17x |     1 123 |     2 069 |           1 099 |           1 922 |
+| lz4_flex             |     2.18x |     1 205 |     7 265 |           1 128 |           7 369 |
+| gzip-1               |     2.50x |       267 |       373 |             256 |             359 |
+
+**Real-world workloads, first 128 MiB of each (geomean across 5 files)**
+
+| Codec                | Avg ratio | V8 encode | V8 decode | wasmtime encode | wasmtime decode |
+|----------------------|----------:|----------:|----------:|----------------:|----------------:|
+| **minlz-1**          | **4.30x** |   **873** | **1 512** |         **878** |       **1 382** |
+| **minlz-2**          | **4.72x** |   **586** | **1 439** |         **568** |       **1 294** |
+| **minlz-3**          | **5.40x** |    **85** | **1 529** |          **73** |       **1 399** |
+| **minlz-simd-xfast** | **4.87x** | **1 237** | **4 418** |       **1 242** |       **4 824** |
+| **minlz-simd-1**     | **5.31x** | **1 070** | **4 012** |       **1 078** |       **4 283** |
+| **minlz-simd-2**     | **5.65x** |   **665** | **3 870** |         **669** |       **4 115** |
+| **minlz-simd-3**     | **6.59x** |   **123** | **4 028** |         **118** |       **4 216** |
+| snappy               |     3.13x |     1 040 |     1 958 |           1 031 |           1 876 |
+| lz4_flex             |     3.36x |       967 |     5 004 |             908 |           5 238 |
+| gzip-1               |     3.69x |       345 |       453 |             329 |             432 |
+
+Against native code (AVX-512) on the same 128 MiB inputs, wasm runs
+SIMD blocks at 0.65–0.80× native encode speed and 0.39–0.44× native
+decode speed, and classic blocks at 0.60–0.82× and 0.38–0.45×.
+Snappy, `lz4_flex` and gzip lose less: 0.73–0.85× encode and
+0.63–0.88× decode.  In wasm, SIMD blocks still decode 2.0–2.6× faster
+than Snappy, and at 0.77–0.92× the speed of `lz4_flex`, which
+compresses less (3.36× here, 3.44× natively).  `minlz-simd-xfast`
+encodes 1.2–1.4× faster than both.  Classic blocks decode 22–31%
+slower than Snappy, so prefer SIMD blocks in wasm.  The two runtimes
+encode MinLZ at the same speed within 4%, except `minlz-3`, which is
+14% slower in wasmtime; wasmtime decodes SIMD blocks 5–9% faster than
+V8 and classic blocks 6–10% slower.
+
+Without `+simd128`, SIMD blocks decode 2.8–4.8× slower and encode up
+to 1.9× slower, and in wasmtime delta literals decode at only
+180–230 MB/s; classic blocks and the other codecs run within 6% of the
+SIMD128 build.
+
+The options of [Tuning decompression speed](#tuning-decompression-speed)
+make blocks decode faster in wasm too, though not always by the same
+steps.  Eight sets that `mz tune` picked on AVX-512, from `shape` to
+`split=2,ent=5,near,minmatch=4,bigchunks` (0.2–34% larger), made V8
+decode level 2 2.6–51% faster on three 64 MiB inputs (a log, a CSV and
+a binary file), against 3.1–63% natively.  But `split=2,near` gained
+nothing in wasm over `split=1`, and `maxlen=3` made V8 decode 4%
+slower, where native code gained 5%.  `mz tune` built for wasm times the
+decoder of the runtime that runs it; see below.
+
+</details>
+
+<details>
+<summary><b>WebAssembly methodology</b></summary>
+
+Each file runs in a new process pinned to one CPU, and each figure is
+the best of 2 runs of 3 iterations.  In a process that had already run
+the other files, V8 encoded at the Smallest levels up to 1.9× slower.
+V8 runs with `--no-liftoff`, which compiles optimized code up front
+instead of after warm-up.  Rust 1.99.  `_helpers/run_wasi.mjs` runs the
+harness under Node's WASI:
+
+```sh
+cd _helpers/cross_codec
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1
+W=target/wasm32-wasip1/release/cross_codec.wasm
+# Name files, not directories: Node's WASI can't list them on Windows.
+node --no-liftoff ../run_wasi.mjs $W DIR --limit 128M --csv /d/v8.csv /d/FILE...
+wasmtime run --dir DIR::/d $W --limit 128M --csv /d/wasmtime.csv /d/FILE...
+./target/release/cross_codec --report DIR/v8.csv DIR/wasmtime.csv
+```
+
+</details>
+
+<details>
+<summary><b>Running <code>mz</code> in wasm</b></summary>
+
+Build `mz` for wasm32-wasip1 with SIMD128, and run it with wasmtime or
+Node.js; `mz tune` built so times the decoder of the runtime that runs
+it:
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p minio-mz --target wasm32-wasip1
+MZ=target/wasm32-wasip1/release/mz.wasm
+wasmtime run --dir . $MZ tune -level 1,2 input.json
+node --no-liftoff _helpers/run_wasi.mjs $MZ . tune -level 1,2 /d/input.json
+```
+
+`mz.wasm` reads and writes files in the directories it is given: with
+wasmtime `--dir`, under their own names, and with `run_wasi.mjs`, the
+directory after the module, as `/d`.  The other commands run the same
+way, such as `mz.wasm c` and `bench`.  wasm32-wasip1 has no threads, so
+mz runs on one; without `+simd128`, SIMD blocks decode several times
+slower, as above.
+
+</details>
+
 ## CLI: `mz`
 
 The `mz` binary at `bin/mz/` is the MinLZ command-line tool.  Its
@@ -966,6 +1193,7 @@ mz cat input.json.mz                   # decompress to stdout
 mz bench -3 input.json                 # time encode + decode, print MB/s
 mz d --offset=1G+nl input.json.mz      # seek to 1 GiB, advance to newline
 mz verify input.json.mz                # validate without writing output
+mz tune input.json                     # find the --enc.opts that decode it fastest
 ```
 
 As in Go's `cmd/mz`, compression writes SIMD blocks by default:
@@ -1009,7 +1237,6 @@ not:
   legacy magic.
 - Block search tables (`SPEC.md` §4.13), and with them `mz search`.
 - The `mz stats` and `mz d -block-debug` diagnostics.
-- `mz tune`, which times sets of `--enc.opts` on an input.
 - The `mz dict` commands, which build, inspect and convert
   dictionaries; `DictBuilder` builds them.
 

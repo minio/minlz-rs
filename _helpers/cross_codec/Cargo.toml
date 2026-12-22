@@ -13,6 +13,9 @@ minlz = { package = "minio-minlz", path = "../../crates/minlz" }
 snap = "1"
 lz4_flex = { version = "0.11", default-features = false, features = ["frame", "std"] }
 flate2 = "1"
+
+# zstd is C: building it for wasm needs a WASI C toolchain.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd = "0.13"
 
 [workspace]

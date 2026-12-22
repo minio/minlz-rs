@@ -132,11 +132,14 @@ impl Codec {
                 w.write_all(src)?;
                 w.finish()
             }
+            #[cfg(not(target_family = "wasm"))]
             Codec::Zstd1 => {
                 let mut w = zstd::stream::write::Encoder::new(out, 1)?;
                 w.write_all(src)?;
                 w.finish()
             }
+            #[cfg(target_family = "wasm")]
+            Codec::Zstd1 => unreachable!(),
         }
     }
 
@@ -149,7 +152,10 @@ impl Codec {
             Codec::Snappy => to_vec(snap::read::FrameDecoder::new(enc), cap),
             Codec::Lz4 => to_vec(lz4_flex::frame::FrameDecoder::new(enc), cap),
             Codec::Gzip1 => to_vec(flate2::read::GzDecoder::new(enc), cap),
+            #[cfg(not(target_family = "wasm"))]
             Codec::Zstd1 => to_vec(zstd::stream::read::Decoder::new(enc)?, cap),
+            #[cfg(target_family = "wasm")]
+            Codec::Zstd1 => unreachable!(),
         }
     }
 
@@ -177,7 +183,10 @@ impl Codec {
             Codec::Snappy => io::copy(&mut snap::read::FrameDecoder::new(enc), sink),
             Codec::Lz4 => io::copy(&mut lz4_flex::frame::FrameDecoder::new(enc), sink),
             Codec::Gzip1 => io::copy(&mut flate2::read::GzDecoder::new(enc), sink),
+            #[cfg(not(target_family = "wasm"))]
             Codec::Zstd1 => io::copy(&mut zstd::stream::read::Decoder::new(enc)?, sink),
+            #[cfg(target_family = "wasm")]
+            Codec::Zstd1 => unreachable!(),
         }
     }
 }
@@ -391,6 +400,7 @@ fn run(args: &Args) -> io::Result<()> {
     let codecs: Vec<Codec> = Codec::all()
         .filter(|c| match c {
             Codec::MinLzMt(_) => args.mt_threads > 0,
+            Codec::Zstd1 => !args.mt_only && cfg!(not(target_family = "wasm")),
             _ => !args.mt_only,
         })
         .collect();
