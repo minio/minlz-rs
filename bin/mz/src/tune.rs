@@ -1632,14 +1632,11 @@ fn expand_files(args: &[String]) -> io::Result<Vec<String>> {
         };
         let dir = p[..wild].rfind(is_sep).map_or(0, |i| i + 1);
         let elems: Vec<&str> = p[dir..].split(is_sep).collect();
-        let mut found = Vec::new();
-        glob(&p[..dir], &elems, &mut found)?;
-        if found.is_empty() {
+        let n = files.len();
+        glob(&p[..dir], &elems, &mut HashSet::new(), &mut files)?;
+        if files.len() == n {
             return Err(io::Error::other(format!("no files matched {p}")));
         }
-        // Once each, as Go's filepathx: ** can reach a file more than one way, as in a/**/**/f.
-        let mut seen = HashSet::new();
-        files.extend(found.into_iter().filter(|f| seen.insert(f.clone())));
     }
     Ok(files)
 }
@@ -1651,40 +1648,57 @@ fn is_sep(c: char) -> bool {
 /// Appends to out the paths under dir, empty or ending in a separator, that match elems. A
 /// directory it can't read is an error, as in Go's `**`: tuning on part of the input would
 /// mislead.
-fn glob(dir: &str, elems: &[&str], out: &mut Vec<String>) -> io::Result<()> {
+fn glob(
+    dir: &str,
+    elems: &[&str],
+    entered: &mut HashSet<(String, usize)>,
+    out: &mut Vec<String>,
+) -> io::Result<()> {
     let Some((&e, rest)) = elems.split_first() else {
         return Ok(());
     };
+    // ** can come to a directory more than one way, as in a/**/**/f. Once lists each file once,
+    // as Go's filepathx does.
+    if !entered.insert((dir.to_string(), elems.len())) {
+        return Ok(());
+    }
     let path = if dir.is_empty() { "." } else { dir };
     let err = |e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}"));
-    // Each name, whether it is a directory, and whether it is one but not a link to one.
     let mut names = Vec::new();
     for d in std::fs::read_dir(path).map_err(err)? {
         let d = d.map_err(err)?;
-        let real = d.file_type().map_err(err)?.is_dir();
-        names.push((
-            d.file_name().to_string_lossy().into_owned(),
-            d.path().is_dir(),
-            real,
-        ));
+        let t = d.file_type().map_err(err)?;
+        names.push((d.file_name().to_string_lossy().into_owned(), t));
     }
-    names.sort();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
     if e == "**" {
-        glob(dir, rest, out)?;
+        glob(dir, rest, entered, out)?;
         // Not into links, as Go's filepath.Walk: a link to a directory above would never end.
-        for (name, ..) in names.iter().filter(|n| n.2) {
-            glob(&format!("{dir}{name}/"), elems, out)?;
+        for (name, _) in names.iter().filter(|n| n.1.is_dir()) {
+            glob(&format!("{dir}{name}/"), elems, entered, out)?;
         }
         return Ok(());
     }
-    for (name, is_dir, _) in names {
+    for (name, t) in names {
         if !matches(e, &name) {
             continue;
         }
+        let p = format!("{dir}{name}");
         if rest.is_empty() {
-            out.push(format!("{dir}{name}"));
-        } else if is_dir {
-            glob(&format!("{dir}{name}/"), rest, out)?;
+            out.push(p);
+            continue;
+        }
+        // A link to nothing is no directory, but one it can't follow is as a directory it can't
+        // read.
+        let is_dir = t.is_dir()
+            || t.is_symlink()
+                && match std::fs::metadata(&p) {
+                    Ok(m) => m.is_dir(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(io::Error::new(e.kind(), format!("{p}: {e}"))),
+                };
+        if is_dir {
+            glob(&format!("{p}/"), rest, entered, out)?;
         }
     }
     Ok(())
@@ -2132,6 +2146,22 @@ mod tests {
             let (res, root) = (got("**/*.txt"), std::fs::read_dir(&deep).is_ok());
             std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(root || res.is_err_and(|e| e.to_string().contains("deep")));
+            // So is a link it can't follow, but a link to nothing is no directory.
+            let (hide, gone, link) = (dir.join("hide"), dir.join("sub/gone"), dir.join("sub/in"));
+            std::fs::create_dir_all(hide.join("deep")).unwrap();
+            std::os::unix::fs::symlink(dir.join("none"), &gone).unwrap();
+            std::os::unix::fs::symlink(hide.join("deep"), &link).unwrap();
+            assert_eq!(got("sub/*/?.txt").unwrap(), ["sub/deep/e.txt"]);
+            std::fs::set_permissions(&hide, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let (res, root) = (got("sub/*/?.txt"), std::fs::metadata(&link).is_ok());
+            std::fs::set_permissions(&hide, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(root || res.is_err_and(|e| e.to_string().contains("sub/in")));
+            for p in [&gone, &link] {
+                std::fs::remove_file(p).unwrap();
+            }
+            for p in [hide.join("deep"), hide] {
+                std::fs::remove_dir(p).unwrap();
+            }
         }
         for f in files {
             std::fs::remove_file(dir.join(f)).unwrap();
