@@ -1632,11 +1632,14 @@ fn expand_files(args: &[String]) -> io::Result<Vec<String>> {
         };
         let dir = p[..wild].rfind(is_sep).map_or(0, |i| i + 1);
         let elems: Vec<&str> = p[dir..].split(is_sep).collect();
-        let n = files.len();
-        glob(&p[..dir], &elems, &mut files)?;
-        if files.len() == n {
+        let mut found = Vec::new();
+        glob(&p[..dir], &elems, &mut found)?;
+        if found.is_empty() {
             return Err(io::Error::other(format!("no files matched {p}")));
         }
+        // Once each, as Go's filepathx: ** can reach a file more than one way, as in a/**/**/f.
+        let mut seen = HashSet::new();
+        files.extend(found.into_iter().filter(|f| seen.insert(f.clone())));
     }
     Ok(files)
 }
@@ -1699,51 +1702,49 @@ fn matches(pattern: &str, name: &str) -> bool {
         *i += 1;
         c
     }
-    fn m(p: &[char], n: &[char]) -> bool {
-        let Some((&c, rest)) = p.split_first() else {
-            return n.is_empty();
-        };
-        match c {
-            '*' => (0..=n.len()).any(|i| m(rest, &n[i..])),
-            '?' => !n.is_empty() && m(rest, &n[1..]),
+    // Where the token of p at i ends, if it matches c.
+    fn one(p: &[char], mut i: usize, c: char) -> Option<usize> {
+        match *p.get(i)? {
+            '?' => Some(i + 1),
             '[' => {
-                let Some((&x, n)) = n.split_first() else {
-                    return false;
-                };
-                let neg = rest.first() == Some(&'^');
-                let (mut i, mut hit) = (usize::from(neg), false);
-                loop {
-                    match rest.get(i) {
-                        None => return false,
-                        Some(']') if i > usize::from(neg) => break,
-                        _ => {}
-                    }
-                    let Some(lo) = quoted(rest, &mut i) else {
-                        return false;
-                    };
-                    let hi = match rest.get(i) {
-                        Some('-') if rest.get(i + 1) != Some(&']') => {
+                i += 1;
+                let neg = p.get(i) == Some(&'^');
+                i += usize::from(neg);
+                let (start, mut hit) = (i, false);
+                while p.get(i)? != &']' || i == start {
+                    let lo = quoted(p, &mut i)?;
+                    let hi = match p.get(i) {
+                        Some('-') if p.get(i + 1) != Some(&']') => {
                             i += 1;
-                            let Some(hi) = quoted(rest, &mut i) else {
-                                return false;
-                            };
-                            hi
+                            quoted(p, &mut i)?
                         }
                         _ => lo,
                     };
-                    hit |= lo <= x && x <= hi;
+                    hit |= lo <= c && c <= hi;
                 }
-                hit != neg && m(&rest[i + 1..], n)
+                (hit != neg).then_some(i + 1)
             }
-            _ => {
-                let mut i = 0;
-                let lit = quoted(p, &mut i);
-                lit.is_some() && n.first().copied() == lit && m(&p[i..], &n[1..])
-            }
+            _ => (quoted(p, &mut i)? == c).then_some(i),
         }
     }
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    m(&p, &n)
+    // On a mismatch only the last * takes one more character. Every other token takes one, so
+    // the earlier stars can't do better, and retrying them all is exponential in the stars.
+    let (mut pi, mut ni, mut star) = (0, 0, None);
+    loop {
+        if p.get(pi) == Some(&'*') {
+            pi += 1;
+            star = Some((pi, ni));
+        } else if pi == p.len() && ni == n.len() {
+            return true;
+        } else if let Some(next) = n.get(ni).and_then(|&c| one(&p, pi, c)) {
+            (pi, ni) = (next, ni + 1);
+        } else if let Some((sp, sn)) = star.filter(|&(_, sn)| sn < n.len()) {
+            (pi, ni, star) = (sp, sn + 1, Some((sp, sn + 1)));
+        } else {
+            return false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2061,10 +2062,13 @@ mod tests {
             ("[]", "]", false),
             ("a*b*c", "aXbYc", true),
             ("a*b*c", "aXbY", false),
+            ("*ab", "aaab", true),
             ("", "", true),
         ] {
             assert_eq!(matches(p, n), want, "{p:?} {n:?}");
         }
+        // Trying every split for each * would not finish.
+        assert!(!matches(&("*a".repeat(20) + "b"), &"a".repeat(40)));
     }
 
     #[test]
@@ -2086,6 +2090,10 @@ mod tests {
         assert_eq!(got("*.txt").unwrap(), ["a.txt", "b.txt"]);
         assert_eq!(
             got("**/*.txt").unwrap(),
+            ["a.txt", "b.txt", "sub/d.txt", "sub/deep/e.txt"]
+        );
+        assert_eq!(
+            got("**/**/*.txt").unwrap(),
             ["a.txt", "b.txt", "sub/d.txt", "sub/deep/e.txt"]
         );
         assert_eq!(got("s*/?.txt").unwrap(), ["sub/d.txt"]);
